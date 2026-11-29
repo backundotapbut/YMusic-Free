@@ -1,0 +1,512 @@
+package com.ymusicfree
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.AppContainer
+import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.data.model.Track
+import com.ymusicfree.ui.PlaylistPickerItem
+import com.ymusicfree.ui.PlaylistPickerState
+import com.ymusicfree.ui.components.CoverArt
+import com.ymusicfree.ui.components.FullscreenPlayer
+import com.ymusicfree.ui.components.LocalTrackMenuOpener
+import com.ymusicfree.ui.components.LoginSheet
+import com.ymusicfree.ui.components.MiniPlayer
+import com.ymusicfree.ui.components.PlaylistPickerOverlay
+import com.ymusicfree.ui.components.TrackInfoOverlay
+import com.ymusicfree.ui.components.TrackMenuOverlay
+import com.ymusicfree.ui.components.glassSurface
+import com.ymusicfree.ui.screens.DetailScreen
+import com.ymusicfree.ui.screens.HomeScreen
+import com.ymusicfree.ui.screens.PlaylistsScreen
+import com.ymusicfree.ui.screens.SearchScreen
+import com.ymusicfree.ui.screens.SettingsScreen
+import com.ymusicfree.ui.theme.GlassStyle
+import com.ymusicfree.ui.theme.LocalGlassStyle
+import com.ymusicfree.ui.theme.TextSecondary
+import com.ymusicfree.ui.theme.YMusicFreeTheme
+import kotlinx.coroutines.delay
+
+@UnstableApi
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: PlayerViewModel by viewModels()
+
+    private val permissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+            runCatching { (application as App).container.audioEnergy.start() }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val wanted = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
+        permissions.launch(wanted.toTypedArray())
+
+        setContent {
+            AppRoot(viewModel)
+        }
+    }
+}
+
+private enum class Tab(val label: String, val icon: ImageVector) {
+    Home("Главная", Icons.Filled.Home),
+    Playlists("Плейлисты", Icons.AutoMirrored.Filled.QueueMusic),
+    Search("Поиск", Icons.Filled.Search),
+    Settings("Настройки", Icons.Filled.Settings),
+}
+
+@UnstableApi
+@Composable
+fun AppRoot(viewModel: PlayerViewModel) {
+    var tab by remember { mutableStateOf(Tab.Home) }
+    var loginDismissed by remember { mutableStateOf(false) }
+
+    val fullscreen by viewModel.fullscreen.collectAsStateWithLifecycle()
+    val detail by viewModel.detail.collectAsStateWithLifecycle()
+    val openedPlaylist by viewModel.openedPlaylist.collectAsStateWithLifecycle()
+
+    val menuTrack by viewModel.menuTrack.collectAsStateWithLifecycle()
+    val playlistPickerState by viewModel.playlistPicker.collectAsStateWithLifecycle()
+    val infoTrack by viewModel.infoTrack.collectAsStateWithLifecycle()
+
+    BackHandler(
+        enabled = fullscreen || detail.route != null || openedPlaylist != null || tab != Tab.Home,
+    ) {
+        when {
+            fullscreen -> viewModel.closeFullscreen()
+            detail.route != null -> viewModel.closeDetail()
+            openedPlaylist != null -> viewModel.closePlaylist()
+            tab != Tab.Home -> tab = Tab.Home
+        }
+    }
+
+    val current by viewModel.currentTrack.collectAsStateWithLifecycle()
+    val auth by viewModel.auth.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
+    val position by viewModel.positionMs.collectAsStateWithLifecycle()
+    val duration by viewModel.durationMs.collectAsStateWithLifecycle()
+    val liked by viewModel.likedIds.collectAsStateWithLifecycle()
+    val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
+    val source by viewModel.queueSource.collectAsStateWithLifecycle()
+    val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val banner by viewModel.banner.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
+    val musicLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
+    val playlistLoading by viewModel.playlistLoading.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+
+    // Реальная высота мини-плеера и нижней навигации. Меняется при включении/
+    // выключении прогресса в мини-плеере, поэтому меню нельзя сдвигать фиксированным отступом.
+    var bottomBarContentHeightPx by remember { mutableStateOf(0) }
+
+    val showLoading = musicLoading || playlistsLoading || playlistLoading || detail.loading
+
+    // Диалог входа (LampSync-токен / OAuth Device Flow) должен перекрывать волну,
+    // поэтому волна скрывается на время его показа.
+    val showLogin = auth.deviceCode != null || (!auth.hasToken && !loginDismissed)
+
+    LaunchedEffect(banner) {
+        if (banner != null) {
+            delay(4000)
+            viewModel.dismissBanner()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            runCatching { viewModel.container.audioEnergy.start() }
+        }
+    }
+
+    // Сброс флага "вход закрыт", когда токен пропадает (выход из аккаунта),
+    // чтобы окно входа показалось снова на главной странице листа.
+    LaunchedEffect(auth.hasToken) {
+        if (!auth.hasToken) {
+            loginDismissed = false
+        }
+    }
+
+    // Закрываем контекстное меню, если текущий трек сменился пока оно открыто.
+    // Реагируем только на смену current, а не на открытие меню для другого трека:
+    // иначе меню для неиграющего трека закрывалось бы сразу после открытия.
+    LaunchedEffect(current?.id) {
+        if (menuTrack != null && current != null && current?.id != menuTrack?.id) {
+            viewModel.closeTrackMenu()
+        }
+    }
+
+    val activity = context as? ComponentActivity
+    DisposableEffect(settings.keepScreenOn) {
+        if (settings.keepScreenOn) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    val glassStyle = GlassStyle(
+        enabled = settings.themeGlass,
+        alpha = (settings.glassAlpha / 100f).coerceIn(0.02f, 0.45f),
+        corner = settings.cornerRadius.dp,
+    )
+
+    val bgColor = if (settings.themeLight) Color.White else Color.Black
+
+    YMusicFreeTheme(
+        darkTheme = !settings.themeLight,
+    ) {
+        CompositionLocalProvider(LocalTrackMenuOpener provides { track ->
+            viewModel.openTrackMenu(track)
+        }) {
+            CompositionLocalProvider(LocalGlassStyle provides glassStyle) {
+                Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
+                    Scaffold(
+                        containerColor = bgColor,
+                        bottomBar = { if (fullscreen) null else Column(
+                            modifier = Modifier.navigationBarsPadding()
+                        ) {
+                                Column(
+                                    modifier = Modifier.onSizeChanged {
+                                        bottomBarContentHeightPx = it.height
+                                    },
+                                ) {
+                                current?.let { track ->
+                                    MiniPlayer(
+                                        track = track,
+                                        isPlaying = isPlaying,
+                                        positionMs = position,
+                                        durationMs = duration,
+                                        isLiked = liked.contains(track.id),
+                                        sourceTitle = source.title.ifBlank { source.kind.name },
+                                        showProgress = settings.showMiniProgress,
+                                        onToggle = viewModel::toggle,
+                                        onNext = viewModel::next,
+                                        onPrevious = viewModel::previous,
+                                        canPrevious = position > 5000 || viewModel.hasPreviousTrack(),
+                                        onExpand = viewModel::openFullscreen,
+                                        onLike = viewModel::toggleLike,
+                                        onDownload = { viewModel.download(track) },
+                                        onSeek = viewModel::seekTo,
+                                        downloadsInProgress = viewModel.downloadsInProgress.value,
+                                        downloadProgress = viewModel.downloadProgress.value,
+                                        isDownloaded = track.id in downloadedIds,
+                                    )
+                                }
+                                GlassNavBar(
+                                    current = tab,
+                                    onSelect = {
+                                        viewModel.closeDetail()
+                                        tab = it
+                                    },
+                                )
+                                }
+                            }
+                        },
+                    ) { padding ->
+                        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+                            when (tab) {
+                                Tab.Home -> HomeScreen(
+                                    viewModel = viewModel,
+                                    onOpenFullscreen = viewModel::openFullscreen,
+                                    onOpenPlaylists = { tab = Tab.Playlists },
+                                    waveVisible = !fullscreen &&
+                                        !showLogin &&
+                                        detail.route == null &&
+                                        openedPlaylist == null &&
+                                        menuTrack == null &&
+                                        playlistPickerState.track == null &&
+                                        infoTrack == null,
+                                )
+                                Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
+                                Tab.Search -> SearchScreen(viewModel = viewModel)
+                                Tab.Settings -> SettingsScreen(viewModel = viewModel)
+                            }
+                            if (detail.route != null) {
+                                DetailScreen(
+                                    viewModel = viewModel,
+                                    onClose = viewModel::closeDetail,
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showLoading,
+                            enter = fadeIn(animationSpec = tween(150)),
+                            exit = fadeOut(animationSpec = tween(300)),
+                            modifier = Modifier.align(Alignment.TopCenter),
+                        ) {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .statusBarsPadding(),
+                                color = MaterialTheme.colorScheme.primary,
+                                trackColor = Color.Transparent,
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = banner != null,
+                            enter = slideInVertically { -it } + fadeIn(),
+                            exit = slideOutVertically { -it } + fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                        ) {
+                            val message = banner
+                            if (message != null) {
+                                BannerCard(
+                                    message = message,
+                                    isError = error != null,
+                                    onDismiss = viewModel::dismissBanner,
+                                )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = fullscreen,
+                            enter = fadeIn(animationSpec = tween(durationMillis = 250)),
+                            exit = fadeOut(animationSpec = tween(durationMillis = 250)),
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            FullscreenPlayer(
+                                viewModel = viewModel,
+                                onClose = viewModel::closeFullscreen,
+                            )
+                        }
+
+                        val showLogin = auth.deviceCode != null || (!auth.hasToken && !loginDismissed)
+                        if (showLogin) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .padding(16.dp)
+                                    .widthIn(max = 520.dp),
+                            ) {
+                                LoginSheet(
+                                    state = auth,
+                                    onStart = viewModel::startLogin,
+                                    onToken = viewModel::loginWithToken,
+                                    onDismiss = {
+                                        loginDismissed = true
+                                        viewModel.dismissLogin()
+                                    },
+                                    onCancelWaiting = {
+                                        loginDismissed = false
+                                        viewModel.dismissLogin()
+                                    },
+                                )
+                            }
+                        }
+
+                        val showMenu = menuTrack != null
+                        val showPicker = playlistPickerState.track != null
+                        val showInfo = infoTrack != null
+                        // Отступ снизу для шторок: ровно высота мини-плеера и навигации,
+                        // измеренная на лету. Так меню не уезжает под мини-плеер ни с
+                        // включённой шкалой прогресса, ни без неё.
+                        val bottomBarHeight = with(density) { bottomBarContentHeightPx.toDp() }
+                        val menuBottomPadding = if (fullscreen) 0.dp else bottomBarHeight
+                        if (showMenu) {
+                            menuTrack?.let { track ->
+                                val isLiked = liked.contains(track.id)
+                                val isDownloaded = downloadedIds.contains(track.id)
+                                val progress = viewModel.downloadProgress.value[track.id] ?: 0f
+                                TrackMenuOverlay(
+                                    track = track,
+                                    isLiked = isLiked,
+                                    isDownloaded = isDownloaded,
+                                    downloadProgress = if (progress > 0f) progress else null,
+                                    isSpoofed = viewModel.hasPlayerReplacement(track.id),
+                                    bottomPadding = menuBottomPadding,
+                                    onDismiss = viewModel::closeTrackMenu,
+                                    onPlayNext = { viewModel.playNext(track) },
+                                    onAddToQueue = { viewModel.addToQueue(track) },
+                                    onAddToPlaylist = { viewModel.openPlaylistPicker(track) },
+                                    onToggleLike = { viewModel.toggleLike(track) },
+                                    onDownload = { viewModel.download(track) },
+                                    onDeleteDownload = { viewModel.deleteDownload(track.id) },
+                                    onShare = { viewModel.shareTrack(track) },
+                                    onInfo = { viewModel.showTrackInfo(track) },
+                                    onOpenAlbum = { viewModel.openAlbumForTrack(track) },
+                                    onOpenArtist = { viewModel.openArtistForTrack(track) },
+                                    onPlayOriginal = { viewModel.playTrackOriginal(track) },
+                                    onPlayWaveFromTrack = { viewModel.playWaveFromTrack(track.id, track.title, track.cover) },
+                                )
+                            }
+                        }
+                        if (showPicker) {
+                            PlaylistPickerOverlay(
+                                state = playlistPickerState,
+                                onDismiss = viewModel::closePlaylistPicker,
+                                onToggle = viewModel::togglePlaylistMembership,
+                                bottomPadding = menuBottomPadding,
+                            )
+                        }
+                        if (showInfo) {
+                            infoTrack?.let { track ->
+                                TrackInfoOverlay(
+                                    track = track,
+                                    isDownloaded = downloadedIds.contains(track.id),
+                                    onDismiss = viewModel::dismissTrackInfo,
+                                    onOpenAlbum = { viewModel.openAlbumForTrack(track) },
+                                    onOpenArtist = { viewModel.openArtistForTrack(track) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Стеклянная нижняя навигация. */
+@Composable
+private fun GlassNavBar(
+    current: Tab,
+    onSelect: (Tab) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .glassSurface(shape = RoundedCornerShape(26.dp), strength = 1.7f)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Tab.entries.forEach { entry ->
+            val selected = entry == current
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
+                    .clickable { onSelect(entry) }
+                    .padding(vertical = 6.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(
+                    imageVector = entry.icon,
+                    contentDescription = entry.label,
+                    tint = if (selected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        TextSecondary
+                    },
+                )
+                Text(
+                    text = entry.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        TextSecondary
+                    },
+                )
+            }
+        }
+    }
+}
+
+/** Всплывающая стеклянная плашка с сообщением. */
+@Composable
+private fun BannerCard(
+    message: String,
+    isError: Boolean,
+    onDismiss: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color.Black.copy(alpha = 0.86f))
+            .glassSurface(shape = RoundedCornerShape(18.dp), strength = 1.6f)
+            .clickable { onDismiss() }
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Start,
+        )
+    }
+}

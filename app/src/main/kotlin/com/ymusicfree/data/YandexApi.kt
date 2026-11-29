@@ -1,0 +1,649 @@
+package com.ymusicfree.data
+
+import android.util.Base64
+import com.ymusicfree.data.model.Album
+import com.ymusicfree.data.model.Artist
+import com.ymusicfree.data.model.Cover
+import com.ymusicfree.data.model.Playlist
+import com.ymusicfree.data.model.SearchBundle
+import com.ymusicfree.data.model.Track
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/** Элемент очереди станции: трек + его позиционная метка. */
+@Serializable
+data class SequenceItem(
+    val id: Long = 0,
+    val track: Track? = null,
+)
+
+@Serializable
+data class StationTracksResult(
+    @SerialName("batchId") val batchId: String = "",
+    val sequence: List<SequenceItem> = emptyList(),
+)
+
+/** История/очередь трека в плейлисте. */
+@Serializable
+data class PlaylistTrackItem(
+    val id: Long = 0,
+    val albumId: Long? = null,
+    val track: Track? = null,
+)
+
+@Serializable
+data class PlaylistDetail(
+    val kind: Long = 0,
+    val uid: Long = 0,
+    val title: String = "",
+    val description: String? = null,
+    val trackCount: Int = 0,
+    val cover: Cover? = null,
+    val tracks: List<PlaylistTrackItem> = emptyList(),
+)
+
+@Serializable
+data class DownloadInfo(
+    val codec: String = "",
+    val bitrateInKbps: Int = 0,
+    val downloadInfoUrl: String = "",
+    val preview: Boolean = false,
+)
+
+@Serializable
+data class LyricsInfo(
+    @SerialName("lyric_id") val lyricId: Long = 0,
+    val download_url: String = "",
+    val writers: List<String> = emptyList(),
+)
+
+/** Альбом вместе с треками (для страницы альбома). */
+data class AlbumWithTracks(
+    val album: Album,
+    val tracks: List<Track>,
+)
+
+/** История suggest-элемента. */
+@Serializable
+data class SuggestItem(
+    val type: String = "",
+    val title: String? = null,
+)
+
+@Serializable
+data class SuggestResponse(
+    val best: JsonObject? = null,
+    val suggestions: List<SuggestItem> = emptyList(),
+)
+
+/**
+ * Клиент публичного API Яндекс.Музыки.
+ *
+ * Отличия от python-библиотеки yandex_music, которые важно сохранить:
+ *  - feedback и настройки станции отправляются JSON-телом (form-data даёт 400/415);
+ *  - continuation очереди шлёт только `queue`, без `settings2`;
+ *  - get-file-info оборачивает ответ в `result.downloadInfo`.
+ */
+class YandexApi(
+    private val tokenProvider: () -> String?,
+    private val baseUrl: String = "https://api.music.yandex.net",
+    /** Вызывается при сетевой ошибке (например, слабом сигнале), чтобы перевести приложение в оффлайн. */
+    var onConnectionLost: (() -> Unit)? = null,
+    /** Вызывается при любом успешном сетевом запросе, чтобы вернуть приложение в онлайн. */
+    var onConnectionAlive: (() -> Unit)? = null,
+) {
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    val json = Json {
+        ignoreUnknownKeys = true
+        coerceInputValues = true
+        isLenient = true
+        explicitNulls = false
+    }
+
+    // ── Базовые запросы ────────────────────────────────────────────────
+
+    /** Строит запрос по абсолютному URL (вызывающий код собирает его сам). */
+    private fun request(url: String): Request.Builder =
+        Request.Builder()
+            .url(url)
+            .header("Authorization", "OAuth " + (tokenProvider() ?: ""))
+            .header("Accept", "application/json")
+            .header("x-yandex-music-client", DESKTOP_CLIENT)
+
+    /** Возвращает содержимое поля `result` (Яндекс оборачивает ответы в него). */
+    private suspend fun get(path: String, params: Map<String, String> = emptyMap()): JSONObject? =
+        withContext(Dispatchers.IO) {
+            val url = buildString {
+                append(baseUrl).append(path)
+                if (params.isNotEmpty()) {
+                    append('?')
+                    append(params.entries.joinToString("&") { "${it.key}=${it.value.urlEncode()}" })
+                }
+            }
+            val body = retry("GET $path") {
+                Http.client.newCall(request(url).build()).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("HTTP ${response.code} on GET $path")
+                    response.body?.string() ?: ""
+                }
+            } ?: run { onConnectionLost?.invoke(); return@withContext null }
+            // Любой успешный сетевой запрос означает, что соединение живо.
+            onConnectionAlive?.invoke()
+            val obj = JSONObject(body)
+            if (obj.has("result")) {
+                val element = obj.get("result")
+                if (element is JSONObject) element else JSONObject().put("value", element)
+            } else {
+                obj
+            }
+        }
+
+    private suspend fun post(
+        path: String,
+        params: Map<String, String> = emptyMap(),
+        rawJson: String? = null,
+        form: Map<String, String> = emptyMap(),
+        noBody: Boolean = false,
+    ): String? = withContext(Dispatchers.IO) {
+        val url = buildString {
+            append(baseUrl).append(path)
+            if (params.isNotEmpty()) {
+                append('?')
+                append(params.entries.joinToString("&") { "${it.key}=${it.value.urlEncode()}" })
+            }
+        }
+        val builder = request(url).apply {
+            when {
+                noBody -> post(byteArrayOf().toRequestBody(null))
+                rawJson != null -> post(rawJson.toRequestBody(jsonMediaType))
+                form.isNotEmpty() -> {
+                    val formBody = FormBody.Builder()
+                    form.forEach { (key, value) -> formBody.add(key, value) }
+                    post(formBody.build())
+                }
+                else -> post("".toRequestBody(null))
+            }
+        }
+        val result = retry("POST $path") {
+            Http.client.newCall(builder.build()).execute().use { response ->
+                val text = response.body?.string() ?: ""
+                if (!response.isSuccessful) {
+                    throw IOException("HTTP ${response.code} on POST $path: ${text.take(200)}")
+                }
+                text
+            }
+        }
+        if (result == null) onConnectionLost?.invoke()
+        else onConnectionAlive?.invoke()
+        return@withContext result
+    }
+
+    private suspend fun <T> retry(name: String, attempts: Int = 4, block: suspend () -> T): T? {
+        var lastError: Exception? = null
+        repeat(attempts) { index ->
+            try {
+                return block()
+            } catch (error: IOException) {
+                lastError = error
+                if (index == attempts - 1) return null
+                kotlinx.coroutines.delay(600L * (index + 1))
+            }
+        }
+        throw lastError ?: IOException("unknown error in $name")
+    }
+
+    private fun String.urlEncode(): String =
+        java.net.URLEncoder.encode(this, "UTF-8")
+
+    // ── Аккаунт ───────────────────────────────────────────────────────
+
+    suspend fun accountUid(): Long? {
+        val result = get("/account/status") ?: return null
+        val account = result.optJSONObject("account") ?: return null
+        return account.optLong("uid").takeIf { it != 0L }
+    }
+
+    /** Проверка реального соединения с Яндексом. */
+    suspend fun checkConnection(): Boolean = runCatching {
+        val result = get("/account/status") ?: return false
+        result.optJSONObject("account") != null
+    }.getOrDefault(false)
+
+    // ── Моя волна ─────────────────────────────────────────────────────
+
+    suspend fun stationTracks(station: String, queue: Long? = null): StationTracksResult? {
+        val params = if (queue != null) mapOf("queue" to queue.toString()) else mapOf("settings2" to "true")
+        val result = get("/rotor/station/$station/tracks", params) ?: return null
+        return decode(result, StationTracksResult.serializer())
+    }
+
+    /**
+     * Feedback-событие. Без этих событий очередь перестаёт генерировать новые треки.
+     * `totalPlayedSeconds` обязателен для skip/dislike/trackFinished.
+     */
+    suspend fun feedback(
+        station: String,
+        batchId: String,
+        type: String,
+        trackId: Long,
+        totalPlayedSeconds: Int? = null,
+        from: String? = null,
+    ): Boolean {
+        val payload = JSONObject()
+            .put("type", type)
+            .put("timestamp", System.currentTimeMillis() / 1000)
+            .put("trackId", trackId.toString())
+        if (totalPlayedSeconds != null) payload.put("totalPlayedSeconds", totalPlayedSeconds)
+        if (from != null) payload.put("from", from)
+        val response = post("/rotor/station/$station/feedback", mapOf("batch-id" to batchId), rawJson = payload.toString())
+        return response?.contains("ok") == true
+    }
+
+    suspend fun feedbackRadioStarted(station: String, batchId: String, from: String? = null): Boolean {
+        val payload = JSONObject()
+            .put("type", "radioStarted")
+            .put("timestamp", System.currentTimeMillis() / 1000)
+        if (from != null) payload.put("from", from)
+        val response = post("/rotor/station/$station/feedback", mapOf("batch-id" to batchId), rawJson = payload.toString())
+        return response?.contains("ok") == true
+    }
+
+    /** Настройки станции (GET /info): там лежат допустимые значения фильтров. */
+    suspend fun stationInfo(station: String): JSONObject? {
+        val result = get("/rotor/station/$station/info") ?: return null
+        val array = result.optJSONArray("value") ?: return null
+        return array.optJSONObject(0)?.optJSONObject("station")
+    }
+
+    suspend fun setStationSettings(
+        station: String,
+        moodEnergy: String,
+        diversity: String,
+        language: String,
+    ): Boolean {
+        val payload = JSONObject()
+            .put("moodEnergy", moodEnergy)
+            .put("diversity", diversity)
+            .put("language", language)
+            .put("type", "rotor")
+        val response = post("/rotor/station/$station/settings3", rawJson = payload.toString())
+        return response?.contains("ok") == true
+    }
+
+    // ── Плейлисты ─────────────────────────────────────────────────────
+
+    suspend fun playlists(uid: Long): List<Playlist> {
+        val result = get("/users/$uid/playlists/list") ?: return emptyList()
+        // Ответ — массив внутри result; get() обернул его в {"value": ...}
+        val array = JSONArray(result.optString("value"))
+        return (0 until array.length()).mapNotNull { index ->
+            decode(array.getJSONObject(index), Playlist.serializer())
+        }
+    }
+
+    suspend fun playlist(uid: Long, kind: Long): PlaylistDetail? {
+        val result = get("/users/$uid/playlists/$kind") ?: return null
+        return decode(result, PlaylistDetail.serializer())
+    }
+
+    /**
+     * Состав нескольких плейлистов одним запросом.
+     *
+     * Ответ содержит только id треков (без полных метаданных), этого достаточно,
+     * чтобы показать галочки «уже в плейлисте» и не дёргать API на каждый плейлист.
+     */
+    suspend fun playlistsWithTracks(uid: Long, kinds: List<Long>): List<PlaylistDetail> {
+        if (kinds.isEmpty()) return emptyList()
+        val body = post(
+            path = "/users/$uid/playlists",
+            params = mapOf(
+                "kinds" to kinds.joinToString(","),
+                "with-tracks" to "true",
+            ),
+            noBody = true,
+        ) ?: return emptyList()
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return emptyList()
+        val array = root.optJSONArray("result") ?: return emptyList()
+        val details = mutableListOf<PlaylistDetail>()
+        (0 until array.length()).forEach { index ->
+            val item = array.optJSONObject(index) ?: return@forEach
+            val kind = item.optLong("kind") ?: return@forEach
+            val tracksArray = item.optJSONArray("tracks") ?: return@forEach
+            val tracks = (0 until tracksArray.length()).mapNotNull { tIndex ->
+                val tObj = tracksArray.optJSONObject(tIndex) ?: return@mapNotNull null
+                decode(tObj, Track.serializer())
+            }
+            details.add(PlaylistDetail(
+                kind = kind,
+                uid = uid,
+                title = item.optString("title", ""),
+                trackCount = tracks.size,
+                tracks = tracks.map { PlaylistTrackItem(it.id, null, it) },
+            ))
+        }
+        return details
+    }
+
+    suspend fun playlistInsertTrack(uid: Long, kind: Long, trackId: Long, albumId: Long, at: Int): Boolean {
+        val diff = JSONArray()
+            .put(JSONObject().put("op", "insert").put("at", at).put("insert", JSONObject().put("id", trackId).put("album_id", albumId)))
+        val payload = JSONObject()
+            .put("diff", diff.toString())
+            .put("revision", 1)
+        return post("/users/$uid/playlists/$kind/change", rawJson = payload.toString()) != null
+    }
+
+    suspend fun playlistDeleteTrack(uid: Long, kind: Long, trackId: Long, albumId: Long, at: Int): Boolean {
+        val diff = JSONArray()
+            .put(
+                JSONObject().put("op", "delete").put("at", at)
+                    .put("delete", JSONObject().put("id", trackId).put("album_id", albumId)),
+            )
+        val payload = JSONObject()
+            .put("diff", diff.toString())
+            .put("revision", 1)
+        return post("/users/$uid/playlists/$kind/change", rawJson = payload.toString()) != null
+    }
+
+    // ── Треки ─────────────────────────────────────────────────────────
+
+    suspend fun tracks(ids: List<Long>): List<Track> {
+        if (ids.isEmpty()) return emptyList()
+        // Яндекс API ожидает track-ids как query-параметр, а не в пути URL.
+        val result = get("/tracks", mapOf("track-ids" to ids.joinToString(","), "with-positions" to "false")) ?: return emptyList()
+        val array = JSONArray(result.optString("value"))
+        return (0 until array.length()).mapNotNull { index ->
+            decode(array.getJSONObject(index), Track.serializer())
+        }
+    }
+
+    suspend fun likeTrack(trackId: Long, uid: Long): Boolean =
+        post("/users/$uid/likes/tracks/add", form = mapOf("track-id" to trackId.toString())) != null
+
+    suspend fun unlikeTrack(trackId: Long, uid: Long): Boolean =
+        post("/users/$uid/likes/tracks/remove?track-id=$trackId", noBody = true) != null
+
+    /**
+     * Идентификаторы лайкнутых треков с пагинацией.
+     *
+     * Ответ: `{"result":{"library":{"tracks":[{"id":"123","albumId":"456"}]}}}`.
+     * Раньше код читал `result.value` и всегда получал пустой список — из-за
+     * этого иконка лайка не загоралась.
+     */
+    suspend fun likedTrackIds(uid: Long, offset: Int = 0, limit: Int = 50): List<Long> = withContext(Dispatchers.IO) {
+        val result = get("/users/$uid/likes/tracks", mapOf("offset" to offset.toString(), "limit" to limit.toString())) ?: return@withContext emptyList()
+        val array = result.optJSONObject("library")?.optJSONArray("tracks") ?: return@withContext emptyList()
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            item.optString("id").toLongOrNull() ?: item.optLong("id").takeIf { it != 0L }
+        }
+    }
+
+    /**
+     * Все id лайкнутых треков.
+     *
+     * Сервер может игнорировать offset или ограничивать limit, поэтому идём
+     * страницами и останавливаемся, когда страница пустая или перестала
+     * добавлять новые id. Это защищает от бесконечного повтора первой страницы.
+     */
+    suspend fun allLikedTrackIds(uid: Long, pageSize: Int = 100): List<Long> {
+        val all = LinkedHashSet<Long>()
+        var offset = 0
+        repeat(200) {
+            val page = likedTrackIds(uid, offset, pageSize)
+            if (page.isEmpty()) return all.toList()
+            val before = all.size
+            all.addAll(page)
+            if (all.size == before) return all.toList()
+            offset += page.size
+        }
+        return all.toList()
+    }
+
+    /** Полные треки «Мне нравится» (через /tracks небольшими чанками). */
+    suspend fun likedTracks(uid: Long, limit: Int = 300): List<Track> {
+        val ids = allLikedTrackIds(uid).take(limit)
+        if (ids.isEmpty()) return emptyList()
+        val byId = mutableMapOf<Long, Track>()
+        // Чанки по 50 — иначе URL /tracks?id=... становится слишком длинным и API возвращает ошибку.
+        ids.chunked(50).forEach { chunk ->
+            runCatching { tracks(chunk) }.getOrDefault(emptyList()).forEach { byId[it.id] = it }
+        }
+        return ids.mapNotNull { byId[it] }
+    }
+
+    /** Полные треки «Мне нравится» по конкретным ID (для постраничной загрузки). */
+    suspend fun likedTracksByIds(uid: Long, ids: List<Long>): List<Track> {
+        if (ids.isEmpty()) return emptyList()
+        val byId = mutableMapOf<Long, Track>()
+        ids.chunked(50).forEach { chunk ->
+            runCatching { tracks(chunk) }.getOrDefault(emptyList()).forEach { byId[it.id] = it }
+        }
+        return ids.mapNotNull { byId[it] }
+    }
+
+    suspend fun downloadInfo(trackId: Long): List<DownloadInfo> {
+        val result = get("/tracks/$trackId/download-info") ?: return emptyList()
+        val array = JSONArray(result.optString("value"))
+        return (0 until array.length()).mapNotNull { index ->
+            decode(array.getJSONObject(index), DownloadInfo.serializer())
+        }
+    }
+
+    /**
+     * Прямая ссылка на файл через `get-file-info`.
+     *
+     * Важно: ответ обёрнут в `result.downloadInfo` (а не лежит в корне).
+     * Именно из-за этого раньше поток не запускался и не было звука.
+     */
+    suspend fun getFileInfoUrls(
+        trackId: Long,
+        quality: String = "hq",
+        codec: String = "mp3",
+    ): List<String> = withContext(Dispatchers.IO) {
+        val timestamp = System.currentTimeMillis() / 1000
+        val message = "$timestamp$trackId$quality$codec$TRANSPORT"
+        val sign = hmacBase64(message, STREAM_SIGN_KEY)
+        val url = "https://api.music.yandex.net/get-file-info?" +
+            "trackId=$trackId&ts=$timestamp&quality=$quality&codecs=$codec" +
+            "&transports=$TRANSPORT&sign=${sign.urlEncode()}"
+        try {
+            Http.client.newCall(
+                request(url)
+                    .header("x-yandex-music-without-invocation-info", "1")
+                    .build(),
+            ).execute().use { response ->
+                if (!response.isSuccessful) return@withContext emptyList()
+                val body = response.body?.string() ?: return@withContext emptyList()
+                val root = JSONObject(body)
+                val info = root.optJSONObject("result")?.optJSONObject("downloadInfo")
+                    ?: root.optJSONObject("downloadInfo")
+                    ?: return@withContext emptyList()
+                val urls = info.optJSONArray("urls") ?: return@withContext emptyList()
+                (0 until urls.length())
+                    .map { urls.optString(it) }
+                    .filter { it.startsWith("http") }
+            }
+        } catch (error: IOException) {
+            emptyList()
+        }
+    }
+
+    suspend fun streamUrl(trackId: Long, quality: String = "hq", codec: String = "mp3"): String? =
+        getFileInfoUrls(trackId, quality, codec).firstOrNull()
+
+    /**
+     * Резервный путь: XML из download-info.
+     * В XML тег называется `ts` (не `timestamp`), а `path` уже содержит `s`.
+     */
+    suspend fun directLink(downloadInfoUrl: String, codec: String): String? = withContext(Dispatchers.IO) {
+        val xml = retry("download-info xml") {
+            Http.downloadClient.newCall(request(downloadInfoUrl).build()).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code} on download-info")
+                response.body?.string() ?: ""
+            }
+        } ?: return@withContext null
+
+        runCatching {
+            val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+            val document = factory.newDocumentBuilder().parse(xml.byteInputStream())
+            document.documentElement.normalize()
+            fun value(vararg tags: String): String? {
+                for (tag in tags) {
+                    val nodes = document.getElementsByTagName(tag)
+                    if (nodes.length > 0) {
+                        val text = nodes.item(0).textContent?.trim()
+                        if (!text.isNullOrBlank()) return text
+                    }
+                }
+                return null
+            }
+            val host = value("host") ?: return@runCatching null
+            val path = value("path") ?: return@runCatching null
+            val ts = value("ts", "timestamp") ?: return@runCatching null
+            // path начинается с "/" и уже содержит секрет.
+            "https://$host/get-$codec/$ts$path"
+        }.getOrNull()
+    }
+
+    // ── Поиск ─────────────────────────────────────────────────────────
+
+    /** Поиск треков, исполнителей и альбомов одним запросом. */
+    suspend fun searchBundle(text: String): SearchBundle? {
+        val result = get(
+            "/search",
+            mapOf(
+                "text" to text,
+                "type" to "all",
+                "page" to "0",
+                "nocorrect" to "false",
+                "playlist-in-best" to "true",
+            ),
+        ) ?: return null
+
+        fun <T> section(
+            name: String,
+            serializer: kotlinx.serialization.KSerializer<T>,
+        ): Pair<List<T>, Int> {
+            val section = result.optJSONObject(name) ?: return emptyList<T>() to 0
+            val total = section.optInt("total", 0)
+            val array = section.optJSONArray("results") ?: return emptyList<T>() to total
+            val items = (0 until array.length()).mapNotNull { index ->
+                decode(array.getJSONObject(index), serializer)
+            }
+            return items to total
+        }
+
+        val (tracks, tracksTotal) = section("tracks", Track.serializer())
+        val (artists, artistsTotal) = section("artists", Artist.serializer())
+        val (albums, albumsTotal) = section("albums", Album.serializer())
+        return SearchBundle(
+            tracks = tracks,
+            artists = artists,
+            albums = albums,
+            tracksTotal = tracksTotal,
+            artistsTotal = artistsTotal,
+            albumsTotal = albumsTotal,
+        )
+    }
+
+    suspend fun suggest(text: String): SuggestResponse? {
+        val result = get("/search/suggest", mapOf("text" to text)) ?: return null
+        return decode(result, SuggestResponse.serializer())
+    }
+
+    // ── Исполнители и альбомы ─────────────────────────────────────────
+
+    suspend fun artistTracks(artistId: Long, page: Int = 0, pageSize: Int = 50): List<Track> {
+        val result = get(
+            "/artists/$artistId/tracks",
+            mapOf("page" to page.toString(), "page-size" to pageSize.toString()),
+        ) ?: return emptyList()
+        val array = result.optJSONArray("tracks") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { index ->
+            decode(array.getJSONObject(index), Track.serializer())
+        }
+    }
+
+    suspend fun artistInfo(artistId: Long): Artist? {
+        val result = get("/artists/$artistId/brief-info") ?: return null
+        val artist = result.optJSONObject("artist") ?: return null
+        return decode(artist, Artist.serializer())
+    }
+
+    suspend fun albumWithTracks(albumId: Long): AlbumWithTracks? {
+        val result = get("/albums/$albumId/with-tracks") ?: return null
+        val album = decode(result, Album.serializer()) ?: return null
+        val volumes = result.optJSONArray("volumes") ?: JSONArray()
+        val tracks = mutableListOf<Track>()
+        for (volumeIndex in 0 until volumes.length()) {
+            val volume = volumes.optJSONArray(volumeIndex) ?: continue
+            for (trackIndex in 0 until volume.length()) {
+                decode(volume.getJSONObject(trackIndex), Track.serializer())?.let { tracks += it }
+            }
+        }
+        return AlbumWithTracks(album, tracks)
+    }
+
+    // ── Тексты песен ──────────────────────────────────────────────────
+
+    suspend fun lyricsInfo(trackId: Long): LyricsInfo? {
+        val sign = SignRequest.forTrack(trackId, System.currentTimeMillis() / 1000)
+        val result = get(
+            "/tracks/$trackId/lyrics",
+            mapOf("format" to "LRC", "timeStamp" to sign.timestamp.toString(), "sign" to sign.value),
+        ) ?: return null
+        return decode(result, LyricsInfo.serializer())
+    }
+
+    suspend fun lyricsText(url: String): String? = withContext(Dispatchers.IO) {
+        retry("lyrics download") {
+            Http.downloadClient.newCall(request(url).build()).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("HTTP ${response.code} on lyrics")
+                response.body?.string()
+            }
+        }
+    }
+
+    // ── Утилиты ───────────────────────────────────────────────────────
+
+    private fun <T> decode(obj: JSONObject, serializer: kotlinx.serialization.KSerializer<T>): T? =
+        runCatching { json.decodeFromString(serializer, obj.toString()) }.getOrNull()
+
+    companion object {
+        private const val DESKTOP_CLIENT = "YandexMusicDesktopAppWindows/5.0.0"
+        private const val TRANSPORT = "raw"
+
+        /** Ключ подписи эндпоинта потока (win32-клиент). */
+        const val STREAM_SIGN_KEY = "kzqU4XhfCaY6B6JTHODeq5"
+
+        fun hmacBase64(message: String, key: String): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
+            // Клиенты Яндекса отбрасывают последний символ base64.
+            return Base64.encodeToString(digest, Base64.NO_WRAP).dropLast(1)
+        }
+
+        /** Обложки Яндекса приходят с шаблоном `%%` вместо размера. */
+        fun coverUrl(uri: String?, size: Int = 400): String? {
+            if (uri.isNullOrBlank()) return null
+            val normalized = if (uri.startsWith("http")) uri else "https://$uri"
+            return normalized.replace("%%", "${size}x$size")
+        }
+    }
+}

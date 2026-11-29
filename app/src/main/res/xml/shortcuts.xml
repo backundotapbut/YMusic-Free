@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher_foreground"
+        android:shortcutId="wave"
+        android:shortcutShortLabel="@string/nav_home">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.ymusicfree.MainActivity"
+            android:targetPackage="com.ymusicfree" />
+    </shortcut>
+</shortcuts>

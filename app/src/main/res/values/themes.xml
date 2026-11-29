@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.YMusicFree" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/ps_bg</item>
+        <item name="android:navigationBarColor">@color/ps_bg</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@color/ps_bg</item>
+    </style>
+</resources>

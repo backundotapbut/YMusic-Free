@@ -1,0 +1,234 @@
+package com.ymusicfree.data.model
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+
+/** Минимальная модель трека: ровно те поля, которые использует UI. */
+@Serializable
+data class Artist(
+    val id: Long = 0,
+    val name: String = "",
+    val cover: Cover? = null,
+    val ogImage: String? = null,
+    val genres: List<String> = emptyList(),
+    val counts: ArtistCounts? = null,
+) {
+    /** Обложка артиста: cover.uri или ogImage. */
+    val coverUri: String?
+        get() = cover?.uri ?: ogImage
+}
+
+@Serializable
+data class ArtistCounts(
+    val tracks: Int = 0,
+    val directAlbums: Int = 0,
+    val alsoAlbums: Int = 0,
+    val alsoTracks: Int = 0,
+)
+
+@Serializable
+data class Cover(val uri: String = "", val type: String? = null)
+
+@Serializable
+data class Album(
+    val id: Long = 0,
+    val title: String = "",
+    val year: Int? = null,
+    val coverUri: String? = null,
+    val ogImage: String? = null,
+    val type: String? = null,
+    val trackCount: Int = 0,
+    val artists: List<Artist> = emptyList(),
+) {
+    val cover: String?
+        get() = coverUri ?: ogImage
+
+    val artistNames: String
+        get() = artists.joinToString(", ") { it.name }
+}
+
+/** Громкость/энергия трека по данным Яндекса (r128). */
+@Serializable
+data class R128(
+    val i: Float = 0f,
+    val tp: Float = 0f,
+)
+
+/** Производные цвета обложки, которые отдаёт Яндекс. */
+@Serializable
+data class DerivedColors(
+    val average: String? = null,
+    val waveText: String? = null,
+    val miniPlayer: String? = null,
+    val accent: String? = null,
+)
+
+@Serializable
+data class Track(
+    val id: Long = 0,
+    val title: String = "",
+    val available: Boolean = true,
+    val durationMs: Long = 0,
+    val artists: List<Artist> = emptyList(),
+    val albums: List<Album> = emptyList(),
+    val coverUri: String? = null,
+    val ogImage: String? = null,
+    val trackSource: String? = null,
+    val error: String? = null,
+    val r128: R128? = null,
+    @SerialName("derivedColors") val derivedColors: DerivedColors? = null,
+) {
+    val artistNames: String
+        get() = artists.joinToString(", ") { it.name }.ifEmpty { "Неизвестный исполнитель" }
+
+    val cover: String?
+        get() = coverUri ?: ogImage ?: albums.firstOrNull()?.coverUri
+
+    val durationSec: Int
+        get() = (durationMs / 1000).toInt()
+
+    val album: Album?
+        get() = albums.firstOrNull()
+
+    val albumId: Long?
+        get() = album?.id?.takeIf { it != 0L }
+
+    val albumTitle: String?
+        get() = album?.title?.takeIf { it.isNotBlank() }
+
+    /** Условная «энергия» трека 0..1: громкость + длительность как эвристика. */
+    val energy: Float
+        get() {
+            val loudness = r128?.i ?: 0f
+            // r128.i обычно -20..-4 dB. Приводим к 0..1.
+            val byLoudness = ((loudness + 20f) / 16f).coerceIn(0f, 1f)
+            val byLength = (durationMs / 1000f / 300f).coerceIn(0f, 1f)
+            return (byLoudness * 0.75f + byLength * 0.25f).coerceIn(0.15f, 1f)
+        }
+}
+
+@Serializable
+data class Playlist(
+    val kind: Long = 0,
+    val uid: Long = 0,
+    val title: String = "",
+    val description: String? = null,
+    val trackCount: Int = 0,
+    val revision: Int = 0,
+    val owner: PlaylistOwner? = null,
+    val cover: Cover? = null,
+) {
+    /** Служебный флаг для виртуального плейлиста «Мне нравится». */
+    val isLiked: Boolean
+        get() = kind == LIKED_KIND
+
+    companion object {
+        /** Отрицательный kind не пересекается с реальными плейлистами Яндекса. */
+        const val LIKED_KIND = -1L
+    }
+}
+
+@Serializable
+data class PlaylistOwner(val uid: Long = 0, val login: String = "", val name: String = "")
+
+@Serializable
+data class PlaylistsResponse(val result: List<Playlist> = emptyList())
+
+/** Ответ users-playlists-list убран в result:[...] с разной глубиной, парсим вручную при надобности. */
+
+@Serializable
+data class SearchTracks(
+    val id: Long = 0,
+    val title: String = "",
+    val available: Boolean = true,
+    val durationMs: Long = 0,
+    val artists: List<Artist> = emptyList(),
+    val albums: List<Album> = emptyList(),
+    val coverUri: String? = null,
+)
+
+@Serializable
+data class SearchResult(
+    val best: JsonObject? = null,
+    val tracks: SearchSection? = null,
+    val artists: SearchSection? = null,
+    val albums: SearchSection? = null,
+    val playlists: SearchSection? = null,
+)
+
+@Serializable
+data class SearchSection(
+    val total: Int = 0,
+    val results: JsonElement? = null,
+)
+
+@Serializable
+data class SuggestionsItem(
+    val type: String = "",
+    val title: String? = null,
+    val id: String? = null,
+)
+
+@Serializable
+data class Suggestions(
+    val best: JsonObject? = null,
+    val suggestions: List<SuggestionsItem> = emptyList(),
+)
+
+/** Полный результат поиска: треки, исполнители, альбомы. */
+data class SearchBundle(
+    val tracks: List<Track> = emptyList(),
+    val artists: List<Artist> = emptyList(),
+    val albums: List<Album> = emptyList(),
+    val tracksTotal: Int = 0,
+    val artistsTotal: Int = 0,
+    val albumsTotal: Int = 0,
+)
+
+/** Откуда сейчас играет очередь — для подписи на главной и в мини-плеере. */
+@Serializable
+enum class QueueKind {
+    WAVE,
+    LIKED,
+    PLAYLIST,
+    ALBUM,
+    ARTIST,
+    SEARCH,
+    DOWNLOADED,
+    OTHER,
+}
+
+@Serializable
+data class QueueSource(
+    val kind: QueueKind = QueueKind.OTHER,
+    val title: String = "",
+    val subtitle: String? = null,
+    val coverUri: String? = null,
+)
+
+/** ── Подмены FckCensor ───────────────────────────────────────────────── */
+
+/** Тип спуфа: подмена метаданных трека/альбома/артиста. */
+data class SpoofData(
+    val id: String,
+    val title: String? = null,
+    val artists: List<Artist>? = null,
+    val coverUri: String? = null,
+    val error: String? = null,
+    val available: Boolean? = null,
+)
+
+/** Тип записи в tracks (локальная или удалённая замена аудио). */
+sealed interface AudioSource {
+    data class Remote(val url: String) : AudioSource
+    data class LocalFile(val path: String) : AudioSource
+    data object Original : AudioSource
+}
+
+/** Приоритет подмены: local — локальный файл первым, remote — интернет первым. */
+enum class ReplacementPriority { LOCAL, REMOTE }
+
+/** Исключение: для трека подмены отключены совсем. */
+data class ReplacementException(val trackId: String)

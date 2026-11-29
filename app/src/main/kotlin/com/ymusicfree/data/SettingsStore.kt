@@ -1,0 +1,226 @@
+package com.ymusicfree.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import java.io.File
+
+/** Поведение при потере интернета. */
+enum class OfflineBehaviour {
+    RANDOM_DOWNLOADED,
+    PAUSE,
+    ONLY_DOWNLOADED,
+}
+
+/** Что делать, когда очередь закончилась. */
+enum class QueueEndBehaviour {
+    /** Продолжить «Моей волной» (онлайн), при отсутствии сети — офлайн-сценарий. */
+    WAVE,
+
+    /** Сразу применить офлайн-сценарий. */
+    OFFLINE,
+
+    /** Просто остановиться. */
+    PAUSE,
+
+    /** Повторить очередь с начала. */
+    REPEAT,
+}
+
+/** Приоритет подмен аудио: локальный файл или удалённый источник. */
+enum class ReplacementPrioritySetting {
+    LOCAL,
+    REMOTE,
+}
+
+/** Стиль отрисовки волны. */
+enum class WaveStyle {
+    BARS,
+    LINE,
+    BOTH,
+}
+
+data class AppSettings(
+    val censorshipBypassEnabled: Boolean = true,
+    val censorshipRemoteEnabled: Boolean = true,
+    val censorshipLocalEnabled: Boolean = true,
+    val censorshipPriority: ReplacementPrioritySetting = ReplacementPrioritySetting.LOCAL,
+    val censorshipOriginalsSaved: Boolean = false,
+    val censorshipShowIndicator: Boolean = true,
+    val offlineBehaviour: OfflineBehaviour = OfflineBehaviour.RANDOM_DOWNLOADED,
+    val queueEndBehaviour: QueueEndBehaviour = QueueEndBehaviour.WAVE,
+    val preloadEnabled: Boolean = true,
+    val preloadCount: Int = 3,
+    val downloadQuality: String = "hq",
+    val downloadWifiOnly: Boolean = false,
+    val waveEnabled: Boolean = true,
+    val waveColorSource: String = "cover",
+    val waveSensitivity: Float = 1.0f,
+    val waveEnergy: Float = 1.0f,      // сила реакции на энергию трека (0..2)
+    val waveSize: Float = 100f,        // размер волны в процентах (50..200)
+    val waveStyle: WaveStyle = WaveStyle.BOTH,
+    val waveMood: String = "active",
+    val waveDiversity: String = "favorite",
+    val waveLanguage: String = "any",
+    val audioQuality: String = "hq",
+    val station: String = "user:onyourwave",
+    val syncLyrics: Boolean = true,
+    val lyricsSource: String = "auto",
+    val autoLoadLyrics: Boolean = true,
+    val themeGlass: Boolean = true,
+    val glassAlpha: Int = 10,
+    val cornerRadius: Int = 18,
+    val reduceMotion: Boolean = false,
+    val showMiniProgress: Boolean = true,
+    val seekStepSeconds: Int = 10,
+    val keepScreenOn: Boolean = false,
+    val downloadPath: String = "",
+    val autoplayOnLaunch: Boolean = false,
+    /** Максимальное количество одновременно скачиваемых треков. */
+    val maxConcurrentDownloads: Int = 3,
+    /** Ручной офлайн-режим: если пользователь включил сам — автовозврат в онлайн заблокирован. */
+    val manualOffline: Boolean = false,
+    /** Светлая тема интерфейса. */
+    val themeLight: Boolean = false,
+) {
+    /** Код качества для get-file-info. */
+    val streamQuality: String
+        get() = when (audioQuality) {
+            "normal" -> "normal"
+            "high" -> "high"
+            "lossless" -> "lossless"
+            else -> "hq"
+        }
+}
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
+
+/** Настройки приложения: цензура/офлайн/предзагрузка/волна/лирика/оформление. */
+class SettingsStore(private val context: Context) {
+
+    private object Keys {
+        val CENSOR_BYPASS = booleanPreferencesKey("censor_bypass")
+        val CENSOR_REMOTE = booleanPreferencesKey("censor_remote")
+        val CENSOR_LOCAL = booleanPreferencesKey("censor_local")
+        val CENSOR_PRIORITY = stringPreferencesKey("censor_priority")
+        val CENSOR_SAVE_ORIGINALS = booleanPreferencesKey("censor_save_originals")
+        val CENSOR_SHOW_INDICATOR = booleanPreferencesKey("censor_show_indicator")
+        val OFFLINE_BEHAVIOUR = stringPreferencesKey("offline_behaviour")
+        val QUEUE_END = stringPreferencesKey("queue_end")
+        val PRELOAD_ENABLED = booleanPreferencesKey("preload_enabled")
+        val PRELOAD_COUNT = intPreferencesKey("preload_count")
+        val DOWNLOAD_QUALITY = stringPreferencesKey("download_quality")
+        val DOWNLOAD_WIFI_ONLY = booleanPreferencesKey("download_wifi_only")
+        val WAVE_ENABLED = booleanPreferencesKey("wave_enabled")
+        val WAVE_COLOR_SOURCE = stringPreferencesKey("wave_color_source")
+        val WAVE_SENSITIVITY = intPreferencesKey("wave_sensitivity")
+        val WAVE_ENERGY = intPreferencesKey("wave_energy")
+        val WAVE_SIZE = intPreferencesKey("wave_size")
+        val WAVE_STYLE = stringPreferencesKey("wave_style")
+        val AUDIO_QUALITY = stringPreferencesKey("audio_quality")
+        val STATION = stringPreferencesKey("station")
+        val WAVE_DIVERSITY = stringPreferencesKey("wave_diversity")
+        val WAVE_MOOD = stringPreferencesKey("wave_mood")
+        val WAVE_LANGUAGE = stringPreferencesKey("wave_language")
+        val SYNC_LYRICS = booleanPreferencesKey("sync_lyrics")
+        val LYRICS_SOURCE = stringPreferencesKey("lyrics_source")
+        val AUTO_LOAD_LYRICS = booleanPreferencesKey("auto_load_lyrics")
+        val THEME_GLASS = booleanPreferencesKey("theme_glass")
+        val GLASS_ALPHA = intPreferencesKey("glass_alpha")
+        val CORNER_RADIUS = intPreferencesKey("corner_radius")
+        val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
+        val SHOW_MINI_PROGRESS = booleanPreferencesKey("show_mini_progress")
+        val SEEK_STEP = intPreferencesKey("seek_step")
+        val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        val DOWNLOAD_PATH = stringPreferencesKey("download_path")
+        val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
+        val AUTOPLAY_ON_LAUNCH = booleanPreferencesKey("autoplay_on_launch")
+        val MANUAL_OFFLINE = booleanPreferencesKey("manual_offline")
+        val THEME_LIGHT = booleanPreferencesKey("theme_light")
+    }
+
+    val flow: Flow<AppSettings> = context.dataStore.data.map { prefs -> read(prefs) }
+
+    suspend fun current(): AppSettings = flow.first()
+
+    private fun read(prefs: Preferences): AppSettings {
+        fun bool(key: Preferences.Key<Boolean>, default: Boolean): Boolean =
+            prefs[key] ?: default
+
+        fun int(key: Preferences.Key<Int>, default: Int): Int = prefs[key] ?: default
+
+        fun str(key: Preferences.Key<String>, default: String): String = prefs[key] ?: default
+
+        return AppSettings(
+            censorshipBypassEnabled = bool(Keys.CENSOR_BYPASS, true),
+            censorshipRemoteEnabled = bool(Keys.CENSOR_REMOTE, true),
+            censorshipLocalEnabled = bool(Keys.CENSOR_LOCAL, true),
+            censorshipPriority = runCatching {
+                ReplacementPrioritySetting.valueOf(str(Keys.CENSOR_PRIORITY, "LOCAL"))
+            }.getOrDefault(ReplacementPrioritySetting.LOCAL),
+            censorshipOriginalsSaved = bool(Keys.CENSOR_SAVE_ORIGINALS, false),
+            censorshipShowIndicator = bool(Keys.CENSOR_SHOW_INDICATOR, true),
+            offlineBehaviour = runCatching {
+                OfflineBehaviour.valueOf(str(Keys.OFFLINE_BEHAVIOUR, "RANDOM_DOWNLOADED"))
+            }.getOrDefault(OfflineBehaviour.RANDOM_DOWNLOADED),
+            queueEndBehaviour = runCatching {
+                QueueEndBehaviour.valueOf(str(Keys.QUEUE_END, "WAVE"))
+            }.getOrDefault(QueueEndBehaviour.WAVE),
+            preloadEnabled = bool(Keys.PRELOAD_ENABLED, true),
+            preloadCount = int(Keys.PRELOAD_COUNT, 3),
+            downloadQuality = str(Keys.DOWNLOAD_QUALITY, "hq"),
+            downloadWifiOnly = bool(Keys.DOWNLOAD_WIFI_ONLY, false),
+            waveEnabled = bool(Keys.WAVE_ENABLED, true),
+            waveColorSource = str(Keys.WAVE_COLOR_SOURCE, "cover"),
+            waveSensitivity = int(Keys.WAVE_SENSITIVITY, 100) / 100f,
+            waveEnergy = int(Keys.WAVE_ENERGY, 100).coerceIn(0, 200) / 100f,
+            waveSize = int(Keys.WAVE_SIZE, 100).coerceIn(50, 200).toFloat(),
+            waveStyle = runCatching {
+                WaveStyle.valueOf(str(Keys.WAVE_STYLE, "BOTH"))
+            }.getOrDefault(WaveStyle.BOTH),
+            audioQuality = str(Keys.AUDIO_QUALITY, "hq"),
+            station = str(Keys.STATION, "user:onyourwave"),
+            waveDiversity = str(Keys.WAVE_DIVERSITY, "favorite"),
+            waveMood = str(Keys.WAVE_MOOD, "active"),
+            waveLanguage = str(Keys.WAVE_LANGUAGE, "any"),
+            syncLyrics = bool(Keys.SYNC_LYRICS, true),
+            lyricsSource = str(Keys.LYRICS_SOURCE, "auto"),
+            autoLoadLyrics = bool(Keys.AUTO_LOAD_LYRICS, true),
+            themeGlass = bool(Keys.THEME_GLASS, true),
+            glassAlpha = int(Keys.GLASS_ALPHA, 10),
+            cornerRadius = int(Keys.CORNER_RADIUS, 18),
+            reduceMotion = bool(Keys.REDUCE_MOTION, false),
+            showMiniProgress = bool(Keys.SHOW_MINI_PROGRESS, true),
+            seekStepSeconds = int(Keys.SEEK_STEP, 10),
+            keepScreenOn = bool(Keys.KEEP_SCREEN_ON, false),
+            downloadPath = str(Keys.DOWNLOAD_PATH, ""),
+            autoplayOnLaunch = bool(Keys.AUTOPLAY_ON_LAUNCH, false),
+            maxConcurrentDownloads = int(Keys.MAX_CONCURRENT_DOWNLOADS, 3).coerceAtLeast(1),
+            manualOffline = bool(Keys.MANUAL_OFFLINE, false),
+            themeLight = bool(Keys.THEME_LIGHT, false),
+        )
+    }
+
+    suspend fun update(transform: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
+        context.dataStore.edit(transform)
+    }
+
+    companion object {
+        /** Папка скачанных треков. */
+        fun downloadsDir(context: Context): File = File(context.filesDir, "downloads").apply { mkdirs() }
+
+        /** Папка локальных подмен FckCensor (аудио-файлы). */
+        fun replacementsDir(context: Context): File = File(context.filesDir, "replacements").apply { mkdirs() }
+
+        /** Папка экспорта/импорта конфигов FckCensor. */
+        fun configDir(context: Context): File = File(context.filesDir, "configs").apply { mkdirs() }
+    }
+}

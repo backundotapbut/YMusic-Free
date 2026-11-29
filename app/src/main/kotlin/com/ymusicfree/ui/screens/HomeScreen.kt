@@ -1,0 +1,518 @@
+package com.ymusicfree.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.data.model.QueueKind
+import com.ymusicfree.data.model.QueueSource
+import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.VibeWave
+import com.ymusicfree.ui.components.glassSurface
+import com.ymusicfree.ui.components.rememberCoverPaletteForTrack
+import com.ymusicfree.ui.theme.TextSecondary
+
+/**
+ * Главная: большая аудио-реактивная волна вместо «окна текущего трека»,
+ * фильтры волны, подпись источника очереди и очередь.
+ */
+@UnstableApi
+@Composable
+fun HomeScreen(
+    viewModel: PlayerViewModel,
+    onOpenFullscreen: () -> Unit,
+    onOpenPlaylists: () -> Unit,
+    waveVisible: Boolean = true,
+) {
+    val current by viewModel.currentTrack.collectAsStateWithLifecycle()
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
+    val loading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val queue by viewModel.queue.collectAsStateWithLifecycle()
+    val offline by viewModel.isOffline.collectAsStateWithLifecycle()
+    val liked by viewModel.likedIds.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
+    val source by viewModel.queueSource.collectAsStateWithLifecycle()
+    val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val level by viewModel.audioLevel.collectAsStateWithLifecycle()
+    val bands by viewModel.audioBands.collectAsStateWithLifecycle()
+    val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
+    val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
+    val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
+
+    val palette = rememberCoverPaletteForTrack(current)
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(horizontal = 16.dp),
+        contentPadding = PaddingValues(bottom = 24.dp),
+    ) {
+        item {
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Моя волна",
+                    style = MaterialTheme.typography.displaySmall,
+                    modifier = Modifier.weight(1f),
+                )
+                if (offline) {
+                    Icon(
+                        Icons.Filled.CloudOff,
+                        contentDescription = "нет связи",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Text(
+                text = when {
+                    offline -> "нет связи · ${queueLabel(source)}"
+                    current != null -> "сейчас играет · ${queueLabel(source)}"
+                    else -> "запустите волну, чтобы начать"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+
+        error?.let { message ->
+            item {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(vertical = 6.dp),
+                )
+            }
+        }
+
+        val waveSize = settings.waveSize / 100f
+        val waveHeroSize = (380f * waveSize).coerceAtLeast(300f).coerceAtMost(800f).dp
+
+        item {
+            // Волна — большой фоновый слой. Интерфейс не накладывается поверх неё,
+            // иначе настройки волны и диалог входа перекрываются анимацией.
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                VibeWave(
+                    playing = isPlaying,
+                    colors = palette,
+                    bands = bands,
+                    level = level,
+                    sensitivity = settings.waveSensitivity,
+                    energy = current?.energy ?: 0.5f,
+                    energyStrength = settings.waveEnergy,
+                    size = waveSize,
+                    reduceMotion = settings.reduceMotion,
+                    active = waveVisible,
+                    modifier = Modifier
+                        .width(waveHeroSize)
+                        .height(waveHeroSize)
+                        .clickable { onOpenFullscreen() },
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+
+        item {
+            WaveControls(
+                mood = settings.waveMood,
+                diversity = settings.waveDiversity,
+                language = settings.waveLanguage,
+                loading = loading,
+                onMood = viewModel::setWaveMood,
+                onDiversity = viewModel::setWaveDiversity,
+                onLanguage = viewModel::setWaveLanguage,
+                onStartWave = viewModel::playWave,
+            )
+            Spacer(Modifier.height(16.dp))
+        }
+
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Сейчас в очереди",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f),
+                )
+                if (queue.isNotEmpty()) {
+                    Text(
+                        "${queue.size}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextSecondary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        if (queue.isEmpty()) {
+            item {
+                Text(
+                    "Очередь пуста. Запустите волну кнопкой выше.",
+                    color = TextSecondary,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            }
+        } else {
+            itemsIndexed(queue, key = { _, track -> track.id }) { index, track ->
+                TrackRow(
+                    track = track,
+                    playing = track.id == current?.id,
+                    downloaded = track.id in downloadedIds,
+                    isSpoofed = viewModel.hasPlayerReplacement(track.id),
+                    showSpoofIndicator = settings.censorshipShowIndicator,
+                    downloadProgress = if (downloadsInProgress.contains(track.id)) {
+                        downloadProgress[track.id] ?: 0f
+                    } else {
+                        null
+                    },
+                    isLiked = liked.contains(track.id),
+                    onClick = {
+                        if (track.id == current?.id) {
+                            viewModel.toggle()
+                        } else {
+                            viewModel.playTrackFromQueue(track)
+                        }
+                    },
+                    onDownload = { viewModel.download(track) },
+                    onDeleteDownload = { viewModel.deleteDownload(track.id) },
+                    onArtistClick = { artist ->
+                        viewModel.openArtistForTrack(track, artist)
+                    },
+                    onAlbumClick = {
+                        viewModel.openAlbumForTrack(track)
+                    },
+                    onLike = { viewModel.toggleLike(track) },
+                    onPlayOriginal = { viewModel.playTrackOriginal(track) },
+                )
+                if (index == queue.lastIndex) {
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
+    }
+}
+
+/** Подпись источника очереди: волна / плейлист / альбом / исполнитель. */
+private fun queueLabel(source: QueueSource): String {
+    if (source.kind == QueueKind.WAVE) return source.title.ifBlank { "Моя волна" }
+    val prefix = when (source.kind) {
+        QueueKind.WAVE -> "Волна"
+        QueueKind.LIKED -> "Мне нравится"
+        QueueKind.PLAYLIST -> "Плейлист"
+        QueueKind.ALBUM -> "Альбом"
+        QueueKind.ARTIST -> "Исполнитель"
+        QueueKind.SEARCH -> "Поиск"
+        QueueKind.DOWNLOADED -> "Скачанные"
+        QueueKind.OTHER -> "Очередь"
+    }
+    return when {
+        source.title.isBlank() -> prefix
+        source.title.equals(prefix, ignoreCase = true) -> prefix
+        else -> "$prefix · ${source.title}"
+    }
+}
+
+/** Настройки волны в одном выпадающем меню + отдельная кнопка запуска. */
+@Composable
+private fun WaveControls(
+    mood: String,
+    diversity: String,
+    language: String,
+    loading: Boolean,
+    onMood: (String) -> Unit,
+    onDiversity: (String) -> Unit,
+    onLanguage: (String) -> Unit,
+    onStartWave: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<WaveSetting?>(null) }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .glassSurface(shape = RoundedCornerShape(18.dp), strength = 1.3f)
+                    .clickable {
+                        editing = null
+                        menuOpen = true
+                    }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Настройка волны",
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Icon(
+                    Icons.Filled.ArrowDropDown,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = {
+                    menuOpen = false
+                    editing = null
+                },
+                modifier = Modifier.widthIn(min = 280.dp, max = 340.dp),
+            ) {
+                when (editing) {
+                    null -> {
+                        WaveSettingRow(
+                            title = "Настроение",
+                            value = waveLabel(mood, WAVE_MOODS),
+                            onClick = { editing = WaveSetting.MOOD },
+                        )
+                        WaveSettingRow(
+                            title = "Характер",
+                            value = waveLabel(diversity, WAVE_DIVERSITY),
+                            onClick = { editing = WaveSetting.DIVERSITY },
+                        )
+                        WaveSettingRow(
+                            title = "Язык",
+                            value = waveLabel(language, WAVE_LANGUAGES),
+                            onClick = { editing = WaveSetting.LANGUAGE },
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                        DropdownMenuItem(
+                            text = { Text("Запустить волну") },
+                            leadingIcon = {
+                                Icon(Icons.Filled.PlayArrow, contentDescription = null)
+                            },
+                            onClick = {
+                                menuOpen = false
+                                editing = null
+                                onStartWave()
+                            },
+                        )
+                    }
+
+                    WaveSetting.MOOD -> WaveOptionList(
+                        title = "Настроение",
+                        options = WAVE_MOODS,
+                        selected = mood,
+                        onBack = { editing = null },
+                        onSelect = {
+                            onMood(it)
+                            editing = null
+                        },
+                    )
+
+                    WaveSetting.DIVERSITY -> WaveOptionList(
+                        title = "Характер",
+                        options = WAVE_DIVERSITY,
+                        selected = diversity,
+                        onBack = { editing = null },
+                        onSelect = {
+                            onDiversity(it)
+                            editing = null
+                        },
+                    )
+
+                    WaveSetting.LANGUAGE -> WaveOptionList(
+                        title = "Язык",
+                        options = WAVE_LANGUAGES,
+                        selected = language,
+                        onBack = { editing = null },
+                        onSelect = {
+                            onLanguage(it)
+                            editing = null
+                        },
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(MaterialTheme.colorScheme.primary)
+                .clickable(enabled = !loading, onClick = onStartWave)
+                .padding(horizontal = 8.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (loading) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.surface,
+                )
+            } else {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "Запустить волну",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.surface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+private enum class WaveSetting { MOOD, DIVERSITY, LANGUAGE }
+
+private val WAVE_MOODS = listOf(
+    "active" to "Бодрое",
+    "fun" to "Весёлое",
+    "calm" to "Спокойное",
+    "sad" to "Грустное",
+    "all" to "Любое",
+)
+
+private val WAVE_DIVERSITY = listOf(
+    "favorite" to "Любимое",
+    "discover" to "Незнакомое",
+    "popular" to "Популярное",
+    "default" to "Любое",
+)
+
+private val WAVE_LANGUAGES = listOf(
+    "any" to "Любой",
+    "russian" to "Русский",
+    "not-russian" to "Иностранный",
+    "without-words" to "Без слов",
+)
+
+private fun waveLabel(value: String, options: List<Pair<String, String>>): String =
+    options.firstOrNull { it.first == value }?.second ?: value
+
+@Composable
+private fun WaveSettingRow(
+    title: String,
+    value: String,
+    onClick: () -> Unit,
+) {
+    DropdownMenuItem(
+        text = {
+            Column {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary,
+                )
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        },
+        trailingIcon = {
+            Icon(
+                Icons.Filled.ArrowDropDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun WaveOptionList(
+    title: String,
+    options: List<Pair<String, String>>,
+    selected: String,
+    onBack: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    DropdownMenuItem(
+        text = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Назад",
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(title, style = MaterialTheme.typography.titleSmall)
+            }
+        },
+        onClick = onBack,
+    )
+    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+    options.forEach { (value, label) ->
+        DropdownMenuItem(
+            text = { Text(label) },
+            trailingIcon = if (selected == value) {
+                {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            } else {
+                null
+            },
+            onClick = { onSelect(value) },
+        )
+    }
+}
+

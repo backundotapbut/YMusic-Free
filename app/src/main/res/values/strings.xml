@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">YMusic Free</string>
+    <string name="nav_home">Главная</string>
+    <string name="nav_playlists">Плейлисты</string>
+    <string name="nav_search">Поиск</string>
+    <string name="nav_settings">Настройки</string>
+    <string name="player_title">Сейчас играет</string>
+    <string name="play">Воспроизвести</string>
+    <string name="pause">Пауза</string>
+    <string name="next">Следующий трек</string>
+    <string name="previous">Предыдущий трек</string>
+    <string name="like">Лайк</string>
+    <string name="dislike">Дизлайк</string>
+    <string name="download">Скачать</string>
+    <string name="offline_mode">Офлайн-режим</string>
+    <string name="login_title">Вход в Яндекс</string>
+    <string name="login_code">Код</string>
+    <string name="login_open_link">Открыть ссылку</string>
+    <string name="login_wait">Ожидаем подтверждения…</string>
+</resources>

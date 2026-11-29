@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ps_bg">#FF101014</color>
+    <color name="ps_surface">#FF18181F</color>
+    <color name="ps_accent">#FFFFDB4D</color>
+    <color name="launcher_background">#FF101014</color>
+</resources>
