@@ -9,7 +9,7 @@ Android-клиент для Яндекс Музыки с поддержкой De
 
 ---
 
-## Возможности (в порядке важности)
+## Возможности
 
 ### 1. Авторизация через Яндекс OAuth Device Flow
 - Получение `device_code` / `user_code` через `POST /device/code`
@@ -74,12 +74,8 @@ cd C:\ymusic-free\YMusicFree
 Установка на устройство:
 
 ```powershell
-adb -s R5CW202MVVX install -r app\build\outputs\apk\debug\app-debug.apk
+adb -s *id устройства* install -r app\build\outputs\apk\debug\app-debug.apk
 ```
-
-Проверенные устройства:
-- `emulator-5556` (Pixel_3a_API_34)
-- `R5CW202MVVX` (физическое устройство)
 
 ---
 
