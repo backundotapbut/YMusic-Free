@@ -5,6 +5,8 @@ import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Cover
 import com.ymusicfree.data.model.Playlist
+import com.ymusicfree.data.model.PlaylistOwner
+import com.ymusicfree.data.model.R128
 import com.ymusicfree.data.model.SearchBundle
 import com.ymusicfree.data.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -53,8 +55,17 @@ data class PlaylistDetail(
     val description: String? = null,
     val trackCount: Int = 0,
     val cover: Cover? = null,
+    val ogImage: String? = null,
+    val image: String? = null,
+    val owner: PlaylistOwner? = null,
     val tracks: List<PlaylistTrackItem> = emptyList(),
-)
+) {
+    /** Готовая обложка из любого доступного поля. */
+    val coverUri: String?
+        get() = cover?.uri?.takeIf { it.isNotBlank() }
+            ?: ogImage?.takeIf { it.isNotBlank() }
+            ?: image?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class DownloadInfo(
@@ -291,13 +302,19 @@ class YandexApi(
         // Ответ — массив внутри result; get() обернул его в {"value": ...}
         val array = JSONArray(result.optString("value"))
         return (0 until array.length()).mapNotNull { index ->
-            decode(array.getJSONObject(index), Playlist.serializer())
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            decode(item, Playlist.serializer()) ?: lenientPlaylist(item, uid)
         }
     }
 
     suspend fun playlist(uid: Long, kind: Long): PlaylistDetail? {
         val result = get("/users/$uid/playlists/$kind") ?: return null
+        // Сначала обычная десериализация. Если в плейлисте встретился трек
+        // с неожиданным полем, kotlinx.serialization падает целиком — тогда
+        // разбираем ответ вручную по одному треку, чтобы один проблемный
+        // элемент не скрывал весь плейлист.
         return decode(result, PlaylistDetail.serializer())
+            ?: lenientPlaylistDetail(result, fallbackUid = uid, fallbackKind = kind)
     }
 
     /**
@@ -623,6 +640,114 @@ class YandexApi(
 
     private fun <T> decode(obj: JSONObject, serializer: kotlinx.serialization.KSerializer<T>): T? =
         runCatching { json.decodeFromString(serializer, obj.toString()) }.getOrNull()
+
+    private fun JSONObject.optStringOrNull(key: String): String? =
+        if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
+
+    private fun JSONArray?.objectList(): List<JSONObject> {
+        if (this == null) return emptyList()
+        return (0 until length()).mapNotNull { optJSONObject(it) }
+    }
+
+    /**
+     * Ручной разбор плейлиста без общего исключения на весь ответ.
+     *
+     * Яндекс иногда присылает треки с нестандартными типами полей (например,
+     * у недоступного трека). Строгая десериализация в таком случае возвращает
+     * null для всего плейлиста — здесь же проблемный трек просто пропускается.
+     */
+    private fun lenientPlaylistDetail(
+        obj: JSONObject,
+        fallbackUid: Long,
+        fallbackKind: Long,
+    ): PlaylistDetail {
+        val items = obj.optJSONArray("tracks").objectList().mapNotNull { item ->
+            val trackObj = item.optJSONObject("track")
+            val track = trackObj?.let { decode(it, Track.serializer()) ?: lenientTrack(it) }
+                ?: return@mapNotNull null
+            val id = item.optLong("id").takeIf { it != 0L } ?: track.id
+            val albumId = item.optLong("albumId").takeIf { it != 0L } ?: track.albumId
+            PlaylistTrackItem(id = id, albumId = albumId, track = track)
+        }
+        val owner = obj.optJSONObject("owner")?.let { decode(it, PlaylistOwner.serializer()) ?: lenientOwner(it) }
+        return PlaylistDetail(
+            kind = obj.optLong("kind").takeIf { it != 0L } ?: fallbackKind,
+            uid = obj.optLong("uid").takeIf { it != 0L } ?: fallbackUid,
+            title = obj.optString("title"),
+            description = obj.optStringOrNull("description"),
+            trackCount = obj.optInt("trackCount", 0).takeIf { it > 0 } ?: items.size,
+            cover = obj.optJSONObject("cover")?.let { decode(it, Cover.serializer()) },
+            ogImage = obj.optStringOrNull("ogImage"),
+            image = obj.optStringOrNull("image"),
+            owner = owner,
+            tracks = items,
+        )
+    }
+
+    private fun lenientPlaylist(obj: JSONObject, fallbackUid: Long): Playlist? {
+        val kind = obj.optLong("kind").takeIf { it != 0L } ?: return null
+        return Playlist(
+            kind = kind,
+            uid = obj.optLong("uid").takeIf { it != 0L } ?: fallbackUid,
+            title = obj.optString("title"),
+            description = obj.optStringOrNull("description"),
+            trackCount = obj.optInt("trackCount", 0),
+            revision = obj.optInt("revision", 0),
+            owner = obj.optJSONObject("owner")?.let { decode(it, PlaylistOwner.serializer()) ?: lenientOwner(it) },
+            cover = obj.optJSONObject("cover")?.let { decode(it, Cover.serializer()) },
+            ogImage = obj.optStringOrNull("ogImage"),
+            image = obj.optStringOrNull("image"),
+            coverWithoutText = obj.optJSONObject("coverWithoutText")?.let { decode(it, Cover.serializer()) },
+        )
+    }
+
+    private fun lenientOwner(obj: JSONObject): PlaylistOwner = PlaylistOwner(
+        uid = obj.optLong("uid"),
+        login = obj.optString("login"),
+        name = obj.optString("name"),
+    )
+
+    /** Минимально достаточный трек: id, название, артисты, альбомы и обложки. */
+    private fun lenientTrack(obj: JSONObject): Track? {
+        val id = obj.optLong("id").takeIf { it != 0L } ?: return null
+        val artists = obj.optJSONArray("artists").objectList().mapNotNull { artist ->
+            decode(artist, Artist.serializer()) ?: run {
+                val artistId = artist.optLong("id")
+                val name = artist.optString("name")
+                if (artistId == 0L && name.isBlank()) null else Artist(id = artistId, name = name)
+            }
+        }
+        val albums = obj.optJSONArray("albums").objectList().mapNotNull { album ->
+            decode(album, Album.serializer()) ?: run {
+                val albumId = album.optLong("id")
+                val title = album.optString("title")
+                if (albumId == 0L && title.isBlank()) null else Album(
+                    id = albumId,
+                    title = title,
+                    year = album.optInt("year", 0).takeIf { it != 0 },
+                    coverUri = album.optStringOrNull("coverUri"),
+                    ogImage = album.optStringOrNull("ogImage"),
+                    trackCount = album.optInt("trackCount", 0),
+                )
+            }
+        }
+        val r128 = obj.optJSONObject("r128")?.let {
+            R128(i = it.optDouble("i", 0.0).toFloat(), tp = it.optDouble("tp", 0.0).toFloat())
+        }
+        return Track(
+            id = id,
+            title = obj.optString("title"),
+            available = obj.optBoolean("available", true),
+            durationMs = obj.optLong("durationMs"),
+            artists = artists,
+            albums = albums,
+            coverUri = obj.optStringOrNull("coverUri"),
+            ogImage = obj.optStringOrNull("ogImage"),
+            trackSource = obj.optStringOrNull("trackSource"),
+            error = obj.optStringOrNull("error"),
+            r128 = r128,
+        )
+    }
 
     companion object {
         private const val DESKTOP_CLIENT = "YandexMusicDesktopAppWindows/5.0.0"

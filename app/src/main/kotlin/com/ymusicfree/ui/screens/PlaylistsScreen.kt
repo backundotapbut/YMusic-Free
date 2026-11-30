@@ -116,7 +116,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         kind = if (detail.isLiked) QueueKind.LIKED else QueueKind.PLAYLIST,
                         title = detail.title,
                         subtitle = "${tracks.size} треков",
-                        coverUri = detail.cover?.uri ?: tracks.firstOrNull()?.cover,
+                        coverUri = detail.coverUri ?: tracks.firstOrNull()?.cover,
                     )
                     viewModel.playTracks(tracks, index, source, keepStart = true)
                 }
@@ -261,7 +261,7 @@ private fun PlaylistRow(
 /** Обложка плейлиста с запасным градиентом. */
 @Composable
 private fun PlaylistCover(playlist: Playlist, size: androidx.compose.ui.unit.Dp) {
-    val cover = playlist.cover?.uri
+    val cover = playlist.coverUri
     if (cover != null) {
         CoverArt(
             track = Track(id = playlist.kind, title = playlist.title, coverUri = cover),
@@ -324,7 +324,7 @@ private fun PlaylistDetail(
     onDeleteDownloads: () -> Unit,
     onDeleteTrackDownload: ((Track) -> Unit)? = null,
 ) {
-    val cover = playlist.cover?.uri ?: tracks.firstOrNull()?.cover
+    val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
     var confirmDelete by remember { mutableStateOf(false) }
     // «Все скачаны» имеет смысл только когда загружен весь плейлист:
     // иначе удаление затронуло бы лишь видимую страницу.

@@ -64,12 +64,36 @@ class FckCensorEngine(
     var bypassEnabled: Boolean = true
         set(value) {
             field = value
+            invalidatePlayerReplacementCache()
             Log.d(TAG, "bypassEnabled=$value")
         }
     var remoteEnabled: Boolean = true
+        set(value) {
+            field = value
+            invalidatePlayerReplacementCache()
+        }
     var localEnabled: Boolean = true
+        set(value) {
+            field = value
+            invalidatePlayerReplacementCache()
+        }
+
+    private fun invalidatePlayerReplacementCache() {
+        replacementCacheVersion++
+    }
 
     private var remote: RemoteList? = null
+
+    /**
+     * Кэш ответа «есть ли у трека аудио-подмена».
+     *
+     * Поиск по удалённым правилам — вложенные циклы по всем источникам и
+     * хранилищам. В списке плейлиста этот метод вызывается для каждой строки
+     * на каждую рекомпозицию, поэтому без кэша прокрутка заметно лагает.
+     */
+    private val playerReplacementCache = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    @Volatile private var replacementCacheVersion = 0L
+    private var cachedReplacementVersion = -1L
 
     private val remoteCacheFile: File
         get() = File(SettingsStore.configDir(context), "fckcensor_remote_cache.json")
@@ -85,6 +109,7 @@ class FckCensorEngine(
         if (!file.exists()) return@withContext
         runCatching {
             _tables.value = json.decodeFromString(LocalConfigTables.serializer(), file.readText())
+            invalidatePlayerReplacementCache()
         }.onFailure { Log.w(TAG, "не удалось прочитать локальный конфиг", it) }
     }
 
@@ -96,6 +121,7 @@ class FckCensorEngine(
 
     private suspend fun setTables(tables: LocalConfigTables) {
         _tables.value = tables
+        invalidatePlayerReplacementCache()
         saveLocal()
     }
 
@@ -126,6 +152,7 @@ class FckCensorEngine(
         } else if (remote == null && remoteCacheFile.exists()) {
             runCatching { remote = json.decodeFromString(RemoteList.serializer(), remoteCacheFile.readText()) }
         }
+        invalidatePlayerReplacementCache()
     }
 
     // ── Подмена аудио ───────────────────────────────────────────────────
@@ -344,8 +371,15 @@ class FckCensorEngine(
         _tables.value.track_spoofs.containsKey(trackId.toString()) ||
             remoteTrackSpoof(trackId) != null
 
-    fun hasPlayerReplacement(trackId: Long): Boolean =
-        audioReplacement(trackId) is AudioReplacement.Url
+    fun hasPlayerReplacement(trackId: Long): Boolean {
+        if (cachedReplacementVersion != replacementCacheVersion) {
+            playerReplacementCache.clear()
+            cachedReplacementVersion = replacementCacheVersion
+        }
+        return playerReplacementCache.getOrPut(trackId) {
+            audioReplacement(trackId) is AudioReplacement.Url
+        }
+    }
 
     // ── Управление локальными записями ──────────────────────────────────
 

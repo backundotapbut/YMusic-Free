@@ -119,7 +119,25 @@ data class Playlist(
     val revision: Int = 0,
     val owner: PlaylistOwner? = null,
     val cover: Cover? = null,
+    /** Готовая Open Graph-обложка: есть и у плейлистов с автоматической обложкой. */
+    val ogImage: String? = null,
+    /** Дополнительная готовая обложка из ответа API. */
+    val image: String? = null,
+    @SerialName("coverWithoutText") val coverWithoutText: Cover? = null,
 ) {
+    /**
+     * Лучшая доступная обложка плейлиста.
+     *
+     * У плейлистов с автоматической (составной) обложкой поля `cover` может не быть,
+     * зато API отдаёт `ogImage` / `image`. Если нет и их — используем обложку
+     * первого трека, которую подставляет ViewModel.
+     */
+    val coverUri: String?
+        get() = cover?.uri?.takeIf { it.isNotBlank() }
+            ?: ogImage?.takeIf { it.isNotBlank() }
+            ?: image?.takeIf { it.isNotBlank() }
+            ?: coverWithoutText?.uri?.takeIf { it.isNotBlank() }
+
     /** Служебный флаг для виртуального плейлиста «Мне нравится». */
     val isLiked: Boolean
         get() = kind == LIKED_KIND

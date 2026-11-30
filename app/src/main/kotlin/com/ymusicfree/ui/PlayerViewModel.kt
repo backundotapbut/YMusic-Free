@@ -25,6 +25,7 @@ import com.ymusicfree.data.model.Track
 import com.ymusicfree.lyrics.Lyrics
 import com.ymusicfree.offline.DownloadedTrack
 import com.ymusicfree.spoof.LocalConfigResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -160,6 +161,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _downloadProgress = MutableStateFlow<Map<Long, Float>>(emptyMap())
     val downloadProgress: StateFlow<Map<Long, Float>> = _downloadProgress.asStateFlow()
+    private var lastProgressMirrorAt = 0L
 
     private val _downloadsInProgress = MutableStateFlow<Set<Long>>(emptySet())
     val downloadsInProgress: StateFlow<Set<Long>> = _downloadsInProgress.asStateFlow()
@@ -189,6 +191,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Полный список треков открытого обычного плейлиста (для локальной пагинации). */
     private var playlistAllTracks: List<Track> = emptyList()
+    /** Фоновая задача подгрузки обложек для плейлистов без собственной обложки. */
+    private var coverFetchJob: Job? = null
     /** Упорядоченный список id лайков и сколько из них уже показано. */
     private var likedIdsOrdered: List<Long> = emptyList()
     private var likedLoadedCount = 0
@@ -206,7 +210,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             container.downloads.inProgress.collectLatest { _downloadsInProgress.value = it }
         }
         viewModelScope.launch {
-            container.downloads.progress.collectLatest { _downloadProgress.value = it }
+            container.downloads.progress.collectLatest { progress ->
+                // Агрегируем прогресс для UI: не чаще ~4 раз в секунду, даже
+                // если параллельно качается несколько треков.
+                val now = System.currentTimeMillis()
+                if (progress.isEmpty() || now - lastProgressMirrorAt >= 250L) {
+                    _downloadProgress.value = progress
+                    lastProgressMirrorAt = now
+                }
+            }
         }
         // Флаги подмен зеркалим из настроек в движок цензуры.
         viewModelScope.launch {
@@ -217,10 +229,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         // После возврата сети обновляем плейлисты и открытый экран.
+        // Открытый плейлист обновляем без сброса списка на первые 50 треков:
+        // иначе прокрутка «прыгает» на границу первой страницы.
         viewModelScope.launch {
             music.networkEvents.collect {
                 loadPlaylists()
-                _openedPlaylist.value?.let { loadPlaylistTracks(it.kind) }
+                _openedPlaylist.value?.takeIf { !it.isLiked }?.let { refreshOpenedPlaylistSilently(it.kind) }
             }
         }
     }
@@ -308,17 +322,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _banner.value = "нужен вход в аккаунт для воспроизведения плейлиста"
             return@launch
         }
+        val ownerUid = playlistOwnerUid(kind, uid)
         val tracks = playlistAllTracks.ifEmpty {
-            kotlin.runCatching { container.api.playlist(uid, kind)?.tracks?.mapNotNull { it.track } }
-                .getOrNull()
-                .orEmpty()
+            loadPlaylistDetail(ownerUid, kind)?.tracks?.mapNotNull { it.track }.orEmpty()
         }
         if (tracks.isEmpty()) {
             _banner.value = "плейлист пуст или недоступен"
             return@launch
         }
         // Порядок очереди собирает MusicRepository с учётом shuffle.
-        music.playPlaylist(uid, kind, preloadedTracks = tracks)
+        music.playPlaylist(ownerUid, kind, preloadedTracks = tracks)
     }
 
     /** «Перемешать»: включаем режим и сразу запускаем плейлист в новом порядке. */
@@ -375,13 +388,85 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         return uid
     }
 
+    /**
+     * Владелец плейлиста. Плейлисты из «коллекции» могут принадлежать другому
+     * пользователю — запрашивать их нужно по uid владельца, иначе API отдаёт 404
+     * и плейлист выглядит «незагружаемым».
+     */
+    private fun playlistOwnerUid(kind: Long, fallback: Long): Long =
+        _playlists.value.firstOrNull { it.kind == kind }?.owner?.uid?.takeIf { it != 0L } ?: fallback
+
+    private suspend fun loadPlaylistDetail(uid: Long, kind: Long): com.ymusicfree.data.PlaylistDetail? =
+        try {
+            container.api.playlist(uid, kind)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
+    /** Обновляет обложку плейлиста в общем списке (например, после загрузки треков). */
+    private fun updatePlaylistCover(kind: Long, coverUri: String?) {
+        if (coverUri.isNullOrBlank()) return
+        val playlists = _playlists.value
+        val index = playlists.indexOfFirst { it.kind == kind }
+        if (index < 0 || playlists[index].coverUri == coverUri) return
+        val updated = playlists.toMutableList()
+        updated[index] = updated[index].copy(cover = Cover(uri = coverUri))
+        _playlists.value = updated
+        viewModelScope.launch { container.cache.savePlaylists(updated) }
+    }
+
+    /**
+     * Догружает обложки плейлистов, у которых нет собственной.
+     *
+     * Сначала пробуем кэш треков (мгновенно), затем — полный ответ API.
+     * Параллельность ограничена двумя запросами, чтобы не грузить сеть
+     * и не мешать прокрутке списка.
+     */
+    private fun enrichPlaylistCovers(uid: Long, playlists: List<Playlist>) {
+        coverFetchJob?.cancel()
+        val missing = playlists.filter { !it.isLiked && it.coverUri == null }
+        if (missing.isEmpty() || isOffline.value) return
+        coverFetchJob = viewModelScope.launch {
+            for (batch in missing.chunked(2)) {
+                val found = coroutineScope {
+                    batch.map { playlist ->
+                        async {
+                            val cachedCover = container.cache.playlistTracks(playlist.kind)
+                                .firstOrNull()?.cover
+                            if (cachedCover != null) return@async playlist.kind to cachedCover
+
+                            val owner = playlist.owner?.uid?.takeIf { it != 0L } ?: uid
+                            val detail = loadPlaylistDetail(owner, playlist.kind) ?: return@async null
+                            val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
+                            if (all.isNotEmpty()) container.cache.savePlaylistTracks(playlist.kind, all)
+                            val cover = detail.coverUri ?: all.firstNotNullOfOrNull { it.cover }
+                            if (cover != null) playlist.kind to cover else null
+                        }
+                    }.mapNotNull { it.await() }.toMap()
+                }
+                if (found.isNotEmpty()) {
+                    val updated = _playlists.value.map { playlist ->
+                        found[playlist.kind]?.let { cover ->
+                            playlist.copy(cover = Cover(uri = cover))
+                        } ?: playlist
+                    }
+                    _playlists.value = updated
+                    container.cache.savePlaylists(updated)
+                }
+                delay(120)
+            }
+        }
+    }
+
     // ── Плейлисты ──────────────────────────────────────────────────────
 
     fun loadPlaylists() = viewModelScope.launch {
         // Сначала показываем кэш — экран не пустует без сети.
-        if (_playlists.value.isEmpty()) {
-            val cached = container.cache.playlists()
-            if (cached.isNotEmpty()) _playlists.value = cached
+        val cachedList = container.cache.playlists()
+        if (_playlists.value.isEmpty() && cachedList.isNotEmpty()) {
+            _playlists.value = cachedList
         }
         if (isOffline.value) return@launch
 
@@ -402,9 +487,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 trackCount = likedIds.size,
                 cover = likedPreview?.cover?.let { Cover(uri = it) },
             )
-            val list = listOf(likedPlaylist) + real
+            // Сохраняем уже найденные обложки: сервер не отдаёт `cover` для
+            // автоматических обложек, но мы могли получить её из треков раньше.
+            val cachedCovers = cachedList.associate { it.kind to it.coverUri }
+            val withCovers = real.map { playlist ->
+                if (playlist.coverUri == null) {
+                    cachedCovers[playlist.kind]?.let { playlist.copy(cover = Cover(uri = it)) } ?: playlist
+                } else {
+                    playlist
+                }
+            }
+            val list = listOf(likedPlaylist) + withCovers
             _playlists.value = list
             container.cache.savePlaylists(list)
+            enrichPlaylistCovers(uid, list)
         } finally {
             _playlistsLoading.value = false
         }
@@ -481,7 +577,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (cached.isEmpty()) _banner.value = "плейлист недоступен без интернета"
             return
         }
-        val detail = kotlin.runCatching { container.api.playlist(uid, kind) }.getOrNull()
+        val ownerUid = playlistOwnerUid(kind, uid)
+        val detail = loadPlaylistDetail(ownerUid, kind)
         if (detail == null) {
             if (cached.isEmpty()) _banner.value = "не удалось загрузить плейлист"
             return
@@ -493,14 +590,57 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _playlistTracks.value = all.take(50)
             _playlistHasMore.value = all.size > 50
         }
+        val coverUri = detail.coverUri ?: all.firstNotNullOfOrNull { it.cover }
+        updatePlaylistCover(kind, coverUri)
         _openedPlaylist.value = Playlist(
             kind = detail.kind,
             uid = detail.uid,
             title = detail.title,
             description = detail.description,
             trackCount = detail.trackCount,
-            cover = detail.cover,
+            owner = detail.owner ?: _openedPlaylist.value?.owner,
+            cover = coverUri?.let { Cover(uri = it) },
         )
+    }
+
+    /**
+     * Тихо обновляет открытый плейлист после возврата сети.
+     *
+     * Не заменяет видимый список на «первые 50», а сохраняет текущее количество
+     * показанных треков. Благодаря этому LazyColumn не теряет позицию прокрутки.
+     */
+    private suspend fun refreshOpenedPlaylistSilently(kind: Long) {
+        val uid = accountUid() ?: return
+        val ownerUid = playlistOwnerUid(kind, uid)
+        val detail = loadPlaylistDetail(ownerUid, kind) ?: return
+        val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
+        if (all.isEmpty()) return
+
+        playlistAllTracks = all
+        container.cache.savePlaylistTracks(kind, all)
+
+        val visibleCount = _playlistTracks.value.size
+        if (visibleCount == 0) {
+            _playlistTracks.value = all.take(50)
+            _playlistHasMore.value = all.size > 50
+        } else {
+            val keep = visibleCount.coerceAtMost(all.size)
+            _playlistTracks.value = all.take(keep)
+            _playlistHasMore.value = keep < all.size
+        }
+
+        val opened = _openedPlaylist.value
+        val coverUri = detail.coverUri ?: all.firstNotNullOfOrNull { it.cover }
+        updatePlaylistCover(kind, coverUri)
+        if (opened != null && opened.kind == kind) {
+            _openedPlaylist.value = opened.copy(
+                title = detail.title.ifBlank { opened.title },
+                description = detail.description ?: opened.description,
+                trackCount = detail.trackCount.takeIf { it > 0 } ?: opened.trackCount,
+                owner = detail.owner ?: opened.owner,
+                cover = coverUri?.let { Cover(uri = it) } ?: opened.cover,
+            )
+        }
     }
 
     /** Догружает следующую страницу открытого плейлиста. */
@@ -1051,11 +1191,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** Загружает все треки плейлиста из API (без пагинации) и сохраняет в кэш. */
     private suspend fun loadAllPlaylistTracks(kind: Long) {
         val uid = accountUid() ?: return
-        val detail = kotlin.runCatching { container.api.playlist(uid, kind) }.getOrNull() ?: return
+        val ownerUid = playlistOwnerUid(kind, uid)
+        val detail = loadPlaylistDetail(ownerUid, kind) ?: return
         val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
         if (all.isNotEmpty()) {
             playlistAllTracks = all
             container.cache.savePlaylistTracks(kind, all)
+            updatePlaylistCover(kind, detail.coverUri ?: all.firstNotNullOfOrNull { it.cover })
         }
     }
 
@@ -1090,9 +1232,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun playWaveFromPlaylist(kind: Long) = viewModelScope.launch {
         val uid = music.uid ?: return@launch
-        val detail = kotlin.runCatching { container.api.playlist(uid, kind) }.getOrNull()
-        if (detail == null) return@launch
-        music.startWaveFromPlaylist(kind, uid, detail.title, detail.cover?.uri)
+        val ownerUid = playlistOwnerUid(kind, uid)
+        val detail = loadPlaylistDetail(ownerUid, kind) ?: return@launch
+        val cover = detail.coverUri ?: detail.tracks.firstNotNullOfOrNull { it.track?.cover }
+        music.startWaveFromPlaylist(kind, ownerUid, detail.title, cover)
     }
 
     fun sendLyricsOpened(trackId: Long) = music.sendLyricsOpened(trackId)

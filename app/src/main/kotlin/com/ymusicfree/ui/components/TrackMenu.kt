@@ -365,7 +365,7 @@ private fun PlaylistPickerRow(
             track = Track(
                 id = playlist.kind,
                 title = playlist.title,
-                coverUri = playlist.cover?.uri,
+                coverUri = playlist.coverUri,
             ),
             boxSize = 44.dp,
             corner = 10.dp,

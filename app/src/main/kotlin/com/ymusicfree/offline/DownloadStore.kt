@@ -201,6 +201,9 @@ class DownloadStore(
             if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
             val total = response.body?.contentLength() ?: -1L
             var copied = 0L
+            // Не публикуем прогресс на каждый 64-КБ блок: при 8 параллельных
+            // загрузках это сотни обновлений в секунду и сильные лаги списка.
+            var lastProgressAt = 0L
             response.body?.byteStream()?.use { input ->
                 target.outputStream().use { output ->
                     val buffer = ByteArray(64 * 1024)
@@ -209,8 +212,11 @@ class DownloadStore(
                         if (read <= 0) break
                         output.write(buffer, 0, read)
                         copied += read
-                        if (total > 0) {
-                            _progress.value = _progress.value + (trackId to (copied.toFloat() / total).coerceIn(0f, 1f))
+                        val now = System.currentTimeMillis()
+                        if (total > 0 && (now - lastProgressAt >= 200L || copied >= total)) {
+                            lastProgressAt = now
+                            _progress.value = _progress.value +
+                                (trackId to (copied.toFloat() / total).coerceIn(0f, 1f))
                         }
                     }
                 }

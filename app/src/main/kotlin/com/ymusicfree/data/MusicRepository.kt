@@ -250,7 +250,7 @@ class MusicRepository(
                 kind = QueueKind.PLAYLIST,
                 title = detail?.title?.ifBlank { "Плейлист" } ?: "Плейлист",
                 subtitle = "${tracks.size} треков",
-                coverUri = detail?.cover?.uri ?: tracks.firstOrNull()?.cover,
+                coverUri = detail?.coverUri ?: tracks.firstOrNull()?.cover,
             )
             setPlaylist(tracks, startIndex)
         } finally {

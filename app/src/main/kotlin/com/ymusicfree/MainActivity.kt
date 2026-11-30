@@ -283,10 +283,13 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     viewModel = viewModel,
                                     onOpenFullscreen = viewModel::openFullscreen,
                                     onOpenPlaylists = { tab = Tab.Playlists },
+                                    // Открытый плейлист живёт только на вкладке «Плейлисты»
+                                    // и не должен скрывать волну на главной. Раньше после
+                                    // запуска трека из плейлиста волна оставалась выключенной
+                                    // до перезапуска приложения.
                                     waveVisible = !fullscreen &&
                                         !showLogin &&
                                         detail.route == null &&
-                                        openedPlaylist == null &&
                                         menuTrack == null &&
                                         playlistPickerState.track == null &&
                                         infoTrack == null,
