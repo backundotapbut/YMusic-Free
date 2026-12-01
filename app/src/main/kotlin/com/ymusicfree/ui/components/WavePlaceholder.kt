@@ -71,6 +71,14 @@ fun AudioWave(
     val palette = colors.ifEmpty { listOf(Color(0xFFFFDB4D), Color(0xFF8E7BFF)) }
     val start = palette.first()
     val hasRealBands = bands.isNotEmpty()
+    // Смещение фазы, засеиваемое id трека: без реальных FFT-данных разные
+    // треки получают разный паттерн пульсации (как в Яндекс.Музыке).
+    val trackPhaseOffset = if (track != null) {
+        var seed = (track.id * 6364136223846793005L + 1442695040888963407L).toInt()
+        seed = (seed * 1103515245 + 12345).toInt()
+        val offset = (seed and 0x7FFFFFFF).toFloat() / 0x7FFFFFFF.toFloat() * (2f * PI.toFloat())
+        offset
+    } else 0f
 
     Box(modifier = modifier.fillMaxWidth().height(height)) {
         Canvas(Modifier.fillMaxSize()) {
@@ -87,7 +95,7 @@ fun AudioWave(
                     val t = index.toFloat() / barCount
                     val real = bandAt(bands, t)
                     val heuristic =
-                        0.5f + 0.5f * sin((phase * 1.3f + t * 12f).toDouble()).toFloat()
+                        0.5f + 0.5f * sin((phase * 1.3f + t * 12f + trackPhaseOffset).toDouble()).toFloat()
                     val signal = if (hasRealBands && playing) real else heuristic * energy
                     val amplitude = if (playing) {
                         (0.14f + 0.58f * signal * gain).coerceIn(0.04f, 0.98f)

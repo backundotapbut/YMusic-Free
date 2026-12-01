@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import android.util.Log
 
 /** Состояние входа: код или готовый токен. */
 data class AuthState(
@@ -48,6 +49,8 @@ data class AuthState(
     val waiting: Boolean = false,
     val error: String? = null,
 )
+
+private const val TAG = "PlayerViewModel"
 
 /** Куда ведёт переход из списка треков. */
 sealed interface DetailRoute {
@@ -117,6 +120,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _playlistTracks = MutableStateFlow<List<Track>>(emptyList())
     val playlistTracks: StateFlow<List<Track>> = _playlistTracks.asStateFlow()
+
+    /** Все загруженные треки открытого плейлиста (для поиска внутри плейлиста). */
+    private val _playlistAllTracksFlow = MutableStateFlow<List<Track>>(emptyList())
+    val playlistAllTracksFlow: StateFlow<List<Track>> = _playlistAllTracksFlow.asStateFlow()
+
+    /** Флаг: все треки плейлиста загружены для поиска. Защита от повторных вызовов. */
+    private var allTracksLoaded = false
 
     private val _playlistLoading = MutableStateFlow(false)
     val playlistLoading: StateFlow<Boolean> = _playlistLoading.asStateFlow()
@@ -463,17 +473,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // ── Плейлисты ──────────────────────────────────────────────────────
 
     fun loadPlaylists() = viewModelScope.launch {
-        // Сначала показываем кэш — экран не пустует без сети.
+        Log.d(TAG, "loadPlaylists() start")
+        // Сначала показываем кэш — экран не пустует даже при плохом соединении.
         val cachedList = container.cache.playlists()
-        if (_playlists.value.isEmpty() && cachedList.isNotEmpty()) {
+        Log.d(TAG, "loadPlaylists() cached=${cachedList.size}")
+        if (cachedList.isNotEmpty()) {
             _playlists.value = cachedList
         }
-        if (isOffline.value) return@launch
+        if (isOffline.value) {
+            Log.d(TAG, "loadPlaylists() offline, returning")
+            return@launch
+        }
 
         val uid = accountUid() ?: run {
             if (_playlists.value.isEmpty()) _banner.value = "нужен вход в аккаунт"
             return@launch
         }
+        Log.d(TAG, "loadPlaylists() uid=$uid")
         _playlistsLoading.value = true
         try {
             val real = kotlin.runCatching { container.api.playlists(uid) }.getOrDefault(emptyList())
@@ -498,38 +514,173 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             val list = listOf(likedPlaylist) + withCovers
-            _playlists.value = list
-            container.cache.savePlaylists(list)
+            // Добавляем виртуальный плейлист «Скачанные».
+            val downloadsEntry = Playlist(
+                kind = Playlist.DOWNLOADS_KIND,
+                uid = 0,
+                title = "Скачанные",
+                description = "${container.downloads.tracks.value.size} треков на устройстве",
+                trackCount = container.downloads.tracks.value.size,
+            )
+            val listWithDownloads = list + downloadsEntry
+            _playlists.value = listWithDownloads
+            container.cache.savePlaylists(listWithDownloads)
             enrichPlaylistCovers(uid, list)
+            Log.d(TAG, "loadPlaylists() total=${listWithDownloads.size}")
         } finally {
             _playlistsLoading.value = false
         }
     }
 
+    /** Создаёт новый плейлист с указанным названием. */
+    fun createPlaylist(title: String) = viewModelScope.launch {
+        Log.d(TAG, "createPlaylist(title=$title) start")
+        val uid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            Log.d(TAG, "createPlaylist() no uid")
+            return@launch
+        }
+        Log.d(TAG, "createPlaylist() uid=$uid")
+        val kind = kotlin.runCatching { container.api.playlistCreate(uid, title) }.getOrNull()
+            ?: run { _banner.value = "не удалось создать плейлист"; Log.d(TAG, "createPlaylist() failed"); return@launch }
+        Log.d(TAG, "createPlaylist() kind=$kind")
+        val newPlaylist = Playlist(
+            kind = kind,
+            uid = uid,
+            title = title,
+            description = "",
+            trackCount = 0,
+        )
+        val updated = _playlists.value.toMutableList() + newPlaylist
+        _playlists.value = updated
+        container.cache.savePlaylists(updated)
+        _banner.value = "плейлист «$title» создан"
+    }
+
+    /** Удаляет плейлист с окном подтверждения (вызывающий код показывает диалог). */
+    fun deletePlaylist(kind: Long) = viewModelScope.launch {
+        val uid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return@launch
+        }
+        val ok = kotlin.runCatching { container.api.playlistDelete(uid, kind) }.getOrDefault(false)
+        if (!ok) {
+            _banner.value = "не удалось удалить плейлист"
+            return@launch
+        }
+        val updated = _playlists.value.filter { it.kind != kind }
+        _playlists.value = updated
+        container.cache.savePlaylists(updated)
+        if (_openedPlaylist.value?.kind == kind) closePlaylist()
+        _banner.value = "плейлист удалён"
+        Log.d(TAG, "deletePlaylist(kind=$kind) done")
+    }
+
     /** Открывает плейлист и загружает первую страницу треков. */
     fun openPlaylist(kind: Long) {
-        val playlist = _playlists.value.firstOrNull { it.kind == kind } ?: return
+        Log.d(TAG, "openPlaylist(kind=$kind) start")
+        val playlist = _playlists.value.firstOrNull { it.kind == kind } ?: run {
+            Log.d(TAG, "openPlaylist(kind=$kind) playlist not found")
+            return
+        }
+        Log.d(TAG, "openPlaylist(kind=$kind) title=${playlist.title}")
         _openedPlaylist.value = playlist
         _playlistTracks.value = emptyList()
         _playlistHasMore.value = false
         playlistAllTracks = emptyList()
         likedIdsOrdered = emptyList()
         likedLoadedCount = 0
-        loadPlaylistTracks(kind)
+        if (kind == Playlist.DOWNLOADS_KIND) {
+            loadDownloadsPlaylist()
+        } else {
+            loadPlaylistTracks(kind)
+        }
+    }
+
+    private fun loadDownloadsPlaylist() {
+        Log.d(TAG, "loadDownloadsPlaylist() start")
+        val downloaded = container.downloads.tracks.value
+        Log.d(TAG, "loadDownloadsPlaylist() downloaded=${downloaded.size}")
+        val tracks = downloaded.map { record ->
+            Track(
+                id = record.id,
+                title = record.title,
+                durationMs = record.durationMs,
+                coverUri = record.coverUri,
+                artists = listOf(Artist(name = record.artists)),
+            )
+        }
+        playlistAllTracks = tracks
+        _playlistAllTracksFlow.value = tracks
+        _playlistTracks.value = tracks.take(50)
+        _playlistHasMore.value = tracks.size > 50
+        _openedPlaylist.value = Playlist(
+            kind = Playlist.DOWNLOADS_KIND,
+            uid = 0,
+            title = "Скачанные",
+            description = "${tracks.size} треков на устройстве",
+            trackCount = tracks.size,
+        )
     }
 
     fun loadPlaylistTracks(kind: Long) = viewModelScope.launch {
+        Log.d(TAG, "loadPlaylistTracks(kind=$kind) start")
         _playlistLoading.value = true
         _playlistHasMore.value = false
         try {
             if (kind == Playlist.LIKED_KIND) {
                 loadLikedFirstPage()
+            } else if (kind == Playlist.DOWNLOADS_KIND) {
+                loadDownloadsPlaylist()
             } else {
                 loadNormalPlaylistFirstPage(kind)
             }
         } finally {
             _playlistLoading.value = false
         }
+    }
+
+    /** Догружает ВСЕ остальные треки плейлиста при начале поиска, чтобы поиск работал моментально. */
+    fun loadAllTracksForSearch(kind: Long) = viewModelScope.launch {
+        if (kind == Playlist.LIKED_KIND) {
+            // Если все треки уже загружены, не делаем ничего
+            if (playlistAllTracks.size >= likedIdsOrdered.size) {
+                Log.d(TAG, "loadAllTracksForSearch: already loaded ${playlistAllTracks.size} tracks, skipping")
+                return@launch
+            }
+            loadAllLikedTracks()
+        }
+        // Для обычных плейлистов все треки уже загружены в playlistAllTracks через loadNormalPlaylistFirstPage
+    }
+
+    private suspend fun loadAllLikedTracks() {
+        val uid = accountUid() ?: return
+        val remainingIds = likedIdsOrdered.drop(likedLoadedCount)
+        if (remainingIds.isEmpty()) return
+        if (allTracksLoaded) {
+            Log.d(TAG, "loadAllLikedTracks: all tracks already loaded, skipping")
+            return
+        }
+        allTracksLoaded = true
+        Log.d(TAG, "loadAllLikedTracks: loading ${remainingIds.size} remaining tracks")
+
+        // Грузим чанками по 50 — API не принимает больше ID за один запрос
+        for (batch in remainingIds.chunked(50)) {
+            val fetched = kotlin.runCatching { container.api.tracks(batch) }
+                .getOrDefault(emptyList())
+            Log.d(TAG, "loadAllLikedTracks: batch fetched ${fetched.size} / ${batch.size}")
+            if (fetched.isNotEmpty()) {
+                container.cache.mergeLikedTracks(fetched)
+                playlistAllTracks = playlistAllTracks + fetched
+                _playlistAllTracksFlow.value = playlistAllTracks
+                _playlistTracks.value = _playlistTracks.value + fetched
+            }
+            // Небольшая пауза между запросами, чтобы не перегружать API
+            delay(100L)
+        }
+        likedLoadedCount = likedIdsOrdered.size
+        _playlistHasMore.value = false
+        Log.d(TAG, "loadAllLikedTracks: done, total=${playlistAllTracks.size}")
     }
 
     private suspend fun loadLikedFirstPage() {
@@ -549,8 +700,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             fetched.ifEmpty { firstIds.mapNotNull { cached[it] } }
         }
         likedLoadedCount = firstIds.size
+        playlistAllTracks = tracks
         _likedTracks.value = tracks
         _playlistTracks.value = tracks
+        _playlistAllTracksFlow.value = tracks
         _playlistHasMore.value = likedIdsOrdered.size > firstIds.size
         _openedPlaylist.value = Playlist(
             kind = Playlist.LIKED_KIND,
@@ -563,29 +716,36 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private suspend fun loadNormalPlaylistFirstPage(kind: Long) {
+        Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) start")
         val uid = accountUid() ?: run {
             _banner.value = "нужен вход в аккаунт"
             return
         }
         val cached = container.cache.playlistTracks(kind)
+        Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) cached=${cached.size}")
         if (cached.isNotEmpty()) {
             playlistAllTracks = cached
+            _playlistAllTracksFlow.value = cached
             _playlistTracks.value = cached.take(50)
             _playlistHasMore.value = cached.size > 50
         }
         if (isOffline.value) {
             if (cached.isEmpty()) _banner.value = "плейлист недоступен без интернета"
+            Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) offline, returning")
             return
         }
         val ownerUid = playlistOwnerUid(kind, uid)
+        Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) ownerUid=$ownerUid")
         val detail = loadPlaylistDetail(ownerUid, kind)
         if (detail == null) {
             if (cached.isEmpty()) _banner.value = "не удалось загрузить плейлист"
+            Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) detail null")
             return
         }
         val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
         if (all.isNotEmpty()) {
             playlistAllTracks = all
+            _playlistAllTracksFlow.value = all
             container.cache.savePlaylistTracks(kind, all)
             _playlistTracks.value = all.take(50)
             _playlistHasMore.value = all.size > 50
@@ -617,6 +777,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (all.isEmpty()) return
 
         playlistAllTracks = all
+        _playlistAllTracksFlow.value = all
         container.cache.savePlaylistTracks(kind, all)
 
         val visibleCount = _playlistTracks.value.size
@@ -684,12 +845,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val fresh = tracks.filter { it.id !in existing }
         if (fresh.isEmpty()) return
         _playlistTracks.value = _playlistTracks.value + fresh
+        playlistAllTracks = playlistAllTracks + fresh
+        _playlistAllTracksFlow.value = playlistAllTracks
         if (isLiked) _likedTracks.value = _likedTracks.value + fresh
     }
 
     fun closePlaylist() {
         _openedPlaylist.value = null
         _playlistTracks.value = emptyList()
+        _playlistAllTracksFlow.value = emptyList()
         _playlistHasMore.value = false
         _playlistLoadingMore.value = false
         playlistAllTracks = emptyList()
@@ -1196,6 +1360,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
         if (all.isNotEmpty()) {
             playlistAllTracks = all
+            _playlistAllTracksFlow.value = all
             container.cache.savePlaylistTracks(kind, all)
             updatePlaylistCover(kind, detail.coverUri ?: all.firstNotNullOfOrNull { it.cover })
         }

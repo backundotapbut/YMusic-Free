@@ -107,11 +107,17 @@ class DownloadStore(
     suspend fun localUrl(track: DownloadedTrack): String? =
         if (exists(track)) playerUrl(track) else null
 
-    suspend fun localUrlById(trackId: Long): String? =
-        downloadedTrack(trackId)?.let { localUrl(it) }
+    suspend fun localUrlById(trackId: Long): String? {
+        val record = downloadedTrack(trackId)
+        Log.d(TAG, "localUrlById(trackId=$trackId) record=${record?.title ?: "null"}")
+        return record?.let { localUrl(it) }
+    }
 
-    private fun playerUrl(track: DownloadedTrack): String =
-        track.uri ?: File(SettingsStore.downloadsDir(context), track.fileName).toURI().toString()
+    private fun playerUrl(track: DownloadedTrack): String {
+        val url = track.uri ?: File(SettingsStore.downloadsDir(context), track.fileName).toURI().toString()
+        Log.d(TAG, "playerUrl(trackId=${track.id}) url=$url exists=${exists(track)}")
+        return url
+    }
 
     private fun exists(track: DownloadedTrack): Boolean {
         val uri = track.uri
@@ -133,9 +139,17 @@ class DownloadStore(
      * @return имя файла или null при ошибке.
      */
     suspend fun download(track: Track): String? = withContext(Dispatchers.IO) {
-        if (isDownloaded(track.id)) return@withContext downloadedTrack(track.id)?.fileName
-        if (track.id in _inProgress.value) return@withContext null
+        Log.d(TAG, "download(trackId=${track.id}, title=${track.title}) start")
+        if (isDownloaded(track.id)) {
+            Log.d(TAG, "download(trackId=${track.id}) already downloaded")
+            return@withContext downloadedTrack(track.id)?.fileName
+        }
+        if (track.id in _inProgress.value) {
+            Log.d(TAG, "download(trackId=${track.id}) already in progress")
+            return@withContext null
+        }
 
+        Log.d(TAG, "download(trackId=${track.id}) starting download")
         _inProgress.value = _inProgress.value + track.id
         _progress.value = _progress.value + (track.id to 0f)
 
@@ -143,6 +157,7 @@ class DownloadStore(
         try {
             val spoofReplacement = censor.audioReplacement(track.id)
             val isSpoofed = spoofReplacement is FckCensorEngine.AudioReplacement.Url
+            Log.d(TAG, "download(trackId=${track.id}) spoofReplacement=$spoofReplacement isSpoofed=$isSpoofed")
             val ok = when (spoofReplacement) {
                 is FckCensorEngine.AudioReplacement.Url -> {
                     if (spoofReplacement.remote) {
@@ -156,6 +171,7 @@ class DownloadStore(
             }
 
             if (!ok || temp.length() <= 0L) {
+                Log.d(TAG, "download(trackId=${track.id}) download failed ok=$ok temp.length=${temp.length()}")
                 temp.delete()
                 return@withContext null
             }
@@ -166,6 +182,7 @@ class DownloadStore(
                 .copy(isSpoofed = isSpoofed, uri = saved.uri)
             _tracks.value = _tracks.value.filterNot { it.id == track.id } + record
             save()
+            Log.d(TAG, "download(trackId=${track.id}) completed fileName=$fileName uri=${saved.uri}")
             record.fileName
         } finally {
             temp.delete()

@@ -20,13 +20,17 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.util.Log
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -35,6 +39,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -77,6 +83,7 @@ import kotlinx.coroutines.flow.collectLatest
 fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val tracks by viewModel.playlistTracks.collectAsStateWithLifecycle()
+    val playlistAllTracks by viewModel.playlistAllTracksFlow.collectAsStateWithLifecycle()
     val opened by viewModel.openedPlaylist.collectAsStateWithLifecycle()
     val playlistLoading by viewModel.playlistLoading.collectAsStateWithLifecycle()
     val playlistHasMore by viewModel.playlistHasMore.collectAsStateWithLifecycle()
@@ -88,6 +95,9 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    var createDialogOpen by remember { mutableStateOf(false) }
+    var newPlaylistName by remember { mutableStateOf("") }
+    var deleteConfirmPlaylist by remember { mutableStateOf<Playlist?>(null) }
 
     LaunchedEffect(Unit) { viewModel.loadPlaylists() }
 
@@ -96,6 +106,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
         PlaylistDetail(
             playlist = detail,
             tracks = tracks,
+            playlistAllTracks = playlistAllTracks,
             loading = playlistLoading,
             hasMore = playlistHasMore,
             loadingMore = playlistLoadingMore,
@@ -106,21 +117,6 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             onBack = viewModel::closePlaylist,
             onPlay = { viewModel.playPlaylist(detail.kind) },
             onShuffle = { viewModel.playPlaylistShuffled(detail.kind) },
-            onPlayTrack = { index ->
-                val clickedTrack = tracks[index]
-                if (clickedTrack.id == current?.id) {
-                    // Клик на текущий трек — пауза/воспроизведение вместо перезапуска.
-                    viewModel.toggle()
-                } else {
-                    val source = QueueSource(
-                        kind = if (detail.isLiked) QueueKind.LIKED else QueueKind.PLAYLIST,
-                        title = detail.title,
-                        subtitle = "${tracks.size} треков",
-                        coverUri = detail.coverUri ?: tracks.firstOrNull()?.cover,
-                    )
-                    viewModel.playTracks(tracks, index, source, keepStart = true)
-                }
-            },
             onDownload = { viewModel.download(it) },
             onArtist = { artist ->
                 viewModel.openArtist(artist.id, artist.name)
@@ -135,6 +131,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             onDownloadAll = { viewModel.downloadPlaylistAll(tracks) },
             onDeleteDownloads = { viewModel.deletePlaylistDownloads(tracks) },
             onDeleteTrackDownload = { viewModel.deleteDownload(it.id) },
+            viewModel = viewModel,
         )
         return
     }
@@ -170,15 +167,89 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                 )
             }
         } else {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Плейлисты",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    IconButton(
+                        onClick = { newPlaylistName = ""; createDialogOpen = true },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "Создать плейлист",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
             itemsIndexed(playlists, key = { _, playlist -> playlist.kind }) { _, playlist ->
                 PlaylistRow(
                     playlist = playlist,
                     onOpen = { viewModel.openPlaylist(playlist.kind) },
                     onPlay = { viewModel.playPlaylist(playlist.kind) },
                     onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
+                    onDelete = { deleteConfirmPlaylist = playlist },
                 )
             }
         }
+    }
+
+    // Диалог создания плейлиста.
+    if (createDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { createDialogOpen = false },
+            title = { Text("Новый плейлист") },
+            text = {
+                OutlinedTextField(
+                    value = newPlaylistName,
+                    onValueChange = { newPlaylistName = it },
+                    singleLine = true,
+                    placeholder = { Text("Название плейлиста") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (newPlaylistName.isNotBlank()) {
+                        viewModel.createPlaylist(newPlaylistName)
+                        createDialogOpen = false
+                        newPlaylistName = ""
+                    }
+                }) { Text("Создать") }
+            },
+            dismissButton = {
+                TextButton(onClick = { createDialogOpen = false; newPlaylistName = "" }) {
+                    Text("Отмена")
+                }
+            },
+        )
+    }
+
+    // Диалог удаления плейлиста.
+    deleteConfirmPlaylist?.let { playlistToDelete ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmPlaylist = null },
+            title = { Text("Удалить плейлист?") },
+            text = {
+                Text("Треки из плейлиста «${playlistToDelete.title}» не удаляются, останутся в библиотеке.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deletePlaylist(playlistToDelete.kind)
+                    deleteConfirmPlaylist = null
+                }) { Text("Удалить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmPlaylist = null }) { Text("Отмена") }
+            },
+        )
     }
 }
 
@@ -189,6 +260,7 @@ private fun PlaylistRow(
     onOpen: () -> Unit,
     onPlay: () -> Unit,
     onWaveFromPlaylist: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Row(
@@ -254,6 +326,16 @@ private fun PlaylistRow(
                     onWaveFromPlaylist()
                 },
             )
+            if (playlist.kind != Playlist.LIKED_KIND && playlist.kind != Playlist.DOWNLOADS_KIND) {
+                DropdownMenuItem(
+                    text = { Text("Удалить плейлист", color = MaterialTheme.colorScheme.error) },
+                    leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onDelete()
+                    },
+                )
+            }
         }
     }
 }
@@ -300,6 +382,7 @@ private fun playlistSubtitle(playlist: Playlist): String {
 private fun PlaylistDetail(
     playlist: Playlist,
     tracks: List<Track>,
+    playlistAllTracks: List<Track>,
     loading: Boolean,
     hasMore: Boolean,
     loadingMore: Boolean,
@@ -310,7 +393,6 @@ private fun PlaylistDetail(
     onBack: () -> Unit,
     onPlay: () -> Unit,
     onShuffle: () -> Unit,
-    onPlayTrack: (Int) -> Unit,
     onDownload: (Track) -> Unit,
     onArtist: (Artist) -> Unit,
     onAlbum: (Track) -> Unit,
@@ -323,6 +405,7 @@ private fun PlaylistDetail(
     onDownloadAll: () -> Unit,
     onDeleteDownloads: () -> Unit,
     onDeleteTrackDownload: ((Track) -> Unit)? = null,
+    viewModel: PlayerViewModel,
 ) {
     val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -331,13 +414,41 @@ private fun PlaylistDetail(
     val allDownloaded = !hasMore && tracks.isNotEmpty() && tracks.all { isDownloaded(it.id) }
     val listState = rememberLazyListState()
 
+    var localSearchQuery by remember { mutableStateOf("") }
+    val filteredTracks = if (localSearchQuery.isBlank()) {
+        emptyList()
+    } else {
+        val q = localSearchQuery.lowercase()
+        val filtered = playlistAllTracks.filter { track ->
+            val matches = track.title.lowercase().contains(q) ||
+                track.artists.joinToString(" ", transform = { it.name.lowercase() }).contains(q) ||
+                track.albums.firstOrNull()?.title?.lowercase()?.contains(q) == true
+            if (matches) {
+                Log.d("PlaylistSearch", "  MATCH: id=${track.id} title='${track.title}' artists='${track.artists.joinToString { it.name }}'")
+            }
+            matches
+        }
+        Log.d("PlaylistSearch", "search results: ${filtered.size} of ${playlistAllTracks.size}")
+        filtered
+    }
+    val displayedTracks = if (localSearchQuery.isBlank()) tracks else filteredTracks
+
+    // При начале поиска сразу догружаем ВСЕ треки плейлиста из API,
+    // чтобы поиск работал моментально, а не только по загруженным 50.
+    LaunchedEffect(localSearchQuery, playlist.kind) {
+        if (localSearchQuery.isNotBlank()) {
+            Log.d("PlaylistSearch", "search started, loading all tracks for kind=${playlist.kind}")
+            viewModel.loadAllTracksForSearch(playlist.kind)
+        }
+    }
+
     // Догрузка, когда пользователь долистал до конца. snapshotFlow не даёт
     // цепочке страниц грузиться без прокрутки: после вставки новых треков
     // последний видимый индекс снова оказывается далеко от конца.
-    LaunchedEffect(listState, hasMore, loadingMore, tracks.size) {
+    LaunchedEffect(listState, hasMore, loadingMore, displayedTracks.size) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
             .collectLatest { lastVisible ->
-                if (hasMore && !loadingMore && tracks.isNotEmpty() && lastVisible >= tracks.size - 1) {
+                if (hasMore && !loadingMore && displayedTracks.isNotEmpty() && lastVisible >= displayedTracks.size - 1) {
                     onLoadMore()
                 }
             }
@@ -450,9 +561,55 @@ private fun PlaylistDetail(
                 }
             }
             Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Search,
+                    contentDescription = "Поиск",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                OutlinedTextField(
+                    value = localSearchQuery,
+                    onValueChange = { localSearchQuery = it },
+                    singleLine = true,
+                    placeholder = { Text("Поиск в плейлисте…") },
+                    leadingIcon = {},
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 4.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        unfocusedBorderColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f),
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    ),
+                    textStyle = MaterialTheme.typography.bodyMedium,
+                )
+                if (localSearchQuery.isNotEmpty()) {
+                    IconButton(onClick = { localSearchQuery = "" }) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Очистить",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
         }
 
-        if (loading && tracks.isEmpty()) {
+        if (localSearchQuery.isNotEmpty() && filteredTracks.isEmpty()) {
+            item {
+                Text(
+                    "Ничего не найдено по запросу «$localSearchQuery»",
+                    color = TextSecondary,
+                    modifier = Modifier.padding(vertical = 24.dp),
+                )
+            }
+        } else if (loading && tracks.isEmpty()) {
             item {
                 Box(
                     modifier = Modifier
@@ -475,7 +632,7 @@ private fun PlaylistDetail(
             }
         }
 
-        itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+        itemsIndexed(displayedTracks, key = { _, track -> track.id }) { _, track ->
             TrackRow(
                 track = track,
                 playing = track.id == currentTrackId,
@@ -488,7 +645,21 @@ private fun PlaylistDetail(
                     null
                 },
                 isLiked = liked.contains(track.id),
-                onClick = { onPlayTrack(index) },
+                onClick = {
+                    // При активном поиске очередь строим только из найденных треков,
+                    // а не из всего плейлиста.
+                    val sourceTracks = if (localSearchQuery.isNotEmpty()) filteredTracks else tracks
+                    val startIndex = sourceTracks.indexOfFirst { it.id == track.id }
+                    if (startIndex >= 0) {
+                        val source = QueueSource(
+                            kind = if (playlist.isLiked) QueueKind.LIKED else QueueKind.PLAYLIST,
+                            title = playlist.title,
+                            subtitle = "${sourceTracks.size} треков",
+                            coverUri = playlist.coverUri ?: tracks.firstOrNull()?.cover,
+                        )
+                        viewModel.playTracks(sourceTracks, startIndex, source, keepStart = true)
+                    }
+                },
                 onDownload = { onDownload(track) },
                 onDeleteDownload = { onDeleteTrackDownload?.invoke(track) },
                 onArtistClick = { artist ->

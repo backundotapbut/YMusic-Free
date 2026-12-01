@@ -66,6 +66,8 @@ fun VibeWave(
     energyStrength: Float = 1f,
     /** Множитель размера волны и её пятен (0.5..2). */
     size: Float = 1f,
+    /** id трека — используется для засеивания псевдо-ритма, когда Visualizer недоступен. */
+    trackId: Long = 0L,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -84,6 +86,7 @@ fun VibeWave(
             energy = energy,
             energyStrength = energyStrength,
             size = size,
+            trackId = trackId,
         )
     }
 
@@ -193,6 +196,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     @Volatile private var externalEnergy = 0.5f
     @Volatile private var energyStrength = 1f
     @Volatile private var sizeMultiplier = 1f
+    @Volatile private var trackId = 0L
 
     private val colorCurrent = FloatArray(18)
     private val audioRaw = FloatArray(3)
@@ -230,6 +234,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         energy: Float = 0.5f,
         energyStrength: Float = 1f,
         size: Float = 1f,
+        trackId: Long = 0L,
     ) {
         this.playing = playing
         this.bands = if (bands.isEmpty()) FloatArray(0) else bands.copyOf()
@@ -240,6 +245,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         this.externalEnergy = energy.coerceIn(0f, 1f)
         this.energyStrength = energyStrength.coerceIn(0f, 2f)
         this.sizeMultiplier = size.coerceIn(0.5f, 2f)
+        this.trackId = trackId
     }
 
     fun setHostScale(scale: Float) {
@@ -470,17 +476,13 @@ private class VibeRenderer : GLSurfaceView.Renderer {
             }
         }
 
-        // Visualizer может быть недоступен — тогда повторяем beat-эмуляцию
-        // из wave_studio (100 BPM, pulse 0.75), чтобы волна не была мёртвой.
-        if (level > 0.01f) {
-            return floatArrayOf(
-                (level * 1.2f).coerceIn(0f, 1f),
-                (level * 0.95f).coerceIn(0f, 1f),
-                (level * 0.7f).coerceIn(0f, 1f),
-            )
-        }
-
-        val beat = time * (100f / 60f)
+        // Нет реальных FFT-данных (Visualizer недоступен — нет RECORD_AUDIO).
+        // Генерируем псевдо-ритм, засеиваемый id трека, чтобы разные треки
+        // пульсировали по-разному (как в Яндекс.Музыке: low/mid/high +
+        // энергия трека + индивидуальный темп).
+        val rng = trackRng(trackId)
+        val bpm = (65f + rng * 90f).coerceIn(60f, 160f)
+        val beat = time * (bpm / 60f)
         val beatPhase = beat % 1f
         val bar = beat % 4f
         val barPhase = bar % 1f
@@ -488,12 +490,19 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         val snareOn = (bar >= 1f && bar < 2f) || (bar >= 3f && bar < 4f)
         val snare = if (snareOn) exp(-7.5f * barPhase) else 0f
         val hat = exp(-26f * ((beat * 2f) % 1f))
+        val intensity = if (level > 0.01f) level else 0.5f
         return floatArrayOf(
-            (0.16f + 0.84f * kick).coerceIn(0f, 1f),
-            (0.12f + 0.58f * snare + 0.14f * (0.5f + 0.5f * sin(time * 0.6f)))
-                .coerceIn(0f, 1f),
-            (0.05f + 0.42f * hat).coerceIn(0f, 1f),
+            (intensity * (0.2f + 0.8f * kick + rng * 0.2f)).coerceIn(0f, 1f),
+            (intensity * (0.15f + 0.6f * snare + (rng - 0.5f) * 0.3f)).coerceIn(0f, 1f),
+            (intensity * (0.05f + 0.5f * hat + (rng - 0.5f) * 0.4f)).coerceIn(0f, 1f),
         )
+    }
+
+    /** Простой LCG, засеиваемый id трека: возвращает 0..1 детерминированно для каждого трека. */
+    private fun trackRng(trackId: Long): Float {
+        var seed = (trackId * 6364136223846793005L + 1442695040888963407L).toInt()
+        seed = (seed * 1103515245 + 12345).toInt()
+        return (seed and 0x7FFFFFFF).toFloat() / 0x7FFFFFFF.toFloat()
     }
 
     private fun drawQuad(program: Int, buffer: FloatBuffer) {

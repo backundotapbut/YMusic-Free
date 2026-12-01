@@ -611,11 +611,12 @@ class FckCensorEngine(
         }
     }
 
-    /** file:// URL аудио-замены из desktop-правил, или null. */
+    /** file:// или content:// URL аудио-замены из desktop-правил, или null. */
     fun desktopAudioReplacement(track: Track): String? {
         val rule = findDesktopRuleForTrack(track) ?: return null
         val uri = rule.uri ?: return null
-        return if (uri.startsWith("file://")) uri else null
+        // Принимаем как file:// (внутренние файлы), так и content:// (SAF URI из десктопного аддона).
+        return if (uri.startsWith("file://") || uri.startsWith("content://")) uri else null
     }
 
     /** Метаданные-подмена из desktop-правил, или null. */

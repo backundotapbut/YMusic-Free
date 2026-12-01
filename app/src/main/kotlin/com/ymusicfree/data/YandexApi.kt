@@ -1,6 +1,7 @@
 package com.ymusicfree.data
 
 import android.util.Base64
+import android.util.Log
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Cover
@@ -26,6 +27,15 @@ import java.io.IOException
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
+private const val TAG = "YandexApi"
+
+/**
+ * HTTP 4xx — ошибка запроса (неверные параметры, недоступное действие),
+ * а не потеря сети. Такие ответы не ретраим и не переводим приложение
+ * в оффлайн: сервер ответил, значит соединение живо.
+ */
+private class HttpError(val code: Int, message: String) : IOException(message)
+
 /** Элемент очереди станции: трек + его позиционная метка. */
 @Serializable
 data class SequenceItem(
@@ -37,6 +47,20 @@ data class SequenceItem(
 data class StationTracksResult(
     @SerialName("batchId") val batchId: String = "",
     val sequence: List<SequenceItem> = emptyList(),
+)
+
+/**
+ * Ответ /rotor/session/new и /rotor/session/{id}/tracks.
+ *
+ * В отличие от старых station-методов ответ не обёрнут в `result`, поэтому
+ * разбираем его вручную: так один проблемный трек не скрывает всю партию.
+ */
+data class RotorSessionResult(
+    val radioSessionId: String = "",
+    val batchId: String = "",
+    val tracks: List<Track> = emptyList(),
+    val terminated: Boolean = false,
+    val unknownSession: Boolean = false,
 )
 
 /** История/очередь трека в плейлисте. */
@@ -146,11 +170,21 @@ class YandexApi(
                     append(params.entries.joinToString("&") { "${it.key}=${it.value.urlEncode()}" })
                 }
             }
-            val body = retry("GET $path") {
-                Http.client.newCall(request(url).build()).execute().use { response ->
-                    if (!response.isSuccessful) throw IOException("HTTP ${response.code} on GET $path")
-                    response.body?.string() ?: ""
+            val body = try {
+                retry("GET $path") {
+                    Http.client.newCall(request(url).build()).execute().use { response ->
+                        if (!response.isSuccessful) {
+                            val message = "HTTP ${response.code} on GET $path"
+                            if (response.code in 400..499) throw HttpError(response.code, message)
+                            throw IOException(message)
+                        }
+                        response.body?.string() ?: ""
+                    }
                 }
+            } catch (error: HttpError) {
+                // Ответ сервера получен — сеть есть, ошибка в самом запросе.
+                onConnectionAlive?.invoke()
+                return@withContext null
             } ?: run { onConnectionLost?.invoke(); return@withContext null }
             // Любой успешный сетевой запрос означает, что соединение живо.
             onConnectionAlive?.invoke()
@@ -189,18 +223,82 @@ class YandexApi(
                 else -> post("".toRequestBody(null))
             }
         }
-        val result = retry("POST $path") {
-            Http.client.newCall(builder.build()).execute().use { response ->
-                val text = response.body?.string() ?: ""
-                if (!response.isSuccessful) {
-                    throw IOException("HTTP ${response.code} on POST $path: ${text.take(200)}")
+        val result = try {
+            retry("POST $path") {
+                Http.client.newCall(builder.build()).execute().use { response ->
+                    val text = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        val message = "HTTP ${response.code} on POST $path: ${text.take(200)}"
+                        Log.w(TAG, "POST $path failed: $message")
+                        if (response.code in 400..499) throw HttpError(response.code, message)
+                        throw IOException(message)
+                    }
+                    text
                 }
-                text
             }
+        } catch (error: HttpError) {
+            // Сервер ответил ошибкой запроса — соединение не потеряно.
+            onConnectionAlive?.invoke()
+            return@withContext null
         }
         if (result == null) onConnectionLost?.invoke()
         else onConnectionAlive?.invoke()
         return@withContext result
+    }
+
+    private suspend fun put(
+        path: String,
+        rawJson: String? = null,
+    ): String? = withContext(Dispatchers.IO) {
+        val url = buildString { append(baseUrl).append(path) }
+        val builder = request(url).apply {
+            if (rawJson != null) put(rawJson.toRequestBody(jsonMediaType))
+            else put("".toRequestBody(null))
+        }
+        val result = try {
+            retry("PUT $path") {
+                Http.client.newCall(builder.build()).execute().use { response ->
+                    val text = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        val message = "HTTP ${response.code} on PUT $path: ${text.take(200)}"
+                        if (response.code in 400..499) throw HttpError(response.code, message)
+                        throw IOException(message)
+                    }
+                    text
+                }
+            }
+        } catch (error: HttpError) {
+            onConnectionAlive?.invoke()
+            return@withContext null
+        }
+        if (result == null) onConnectionLost?.invoke()
+        else onConnectionAlive?.invoke()
+        return@withContext result
+    }
+
+    private suspend fun delete(
+        path: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val url = buildString { append(baseUrl).append(path) }
+        val builder = request(url).delete()
+        val result = try {
+            retry("DELETE $path") {
+                Http.client.newCall(builder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val message = "HTTP ${response.code} on DELETE $path"
+                        if (response.code in 400..499) throw HttpError(response.code, message)
+                        throw IOException(message)
+                    }
+                    true
+                }
+            }
+        } catch (error: HttpError) {
+            onConnectionAlive?.invoke()
+            return@withContext false
+        }
+        if (result == null) onConnectionLost?.invoke()
+        else onConnectionAlive?.invoke()
+        return@withContext result == true
     }
 
     private suspend fun <T> retry(name: String, attempts: Int = 4, block: suspend () -> T): T? {
@@ -295,26 +393,115 @@ class YandexApi(
         return response?.contains("ok") == true
     }
 
+    // ── Сессии «Моей волны» ───────────────────────────────────────────
+
+    /**
+     * Создаёт новую радио-сессию.
+     *
+     * seeds задают характер волны, например `diversity:favorite`,
+     * `mood:calm`, `language:russian`. Официальный клиент передаёт только
+     * не-дефолтные фильтры, поэтому «Моя волна» с настройками по умолчанию
+     * превращается в один seed `diversity:favorite`.
+     */
+    suspend fun createWaveSession(seeds: List<String>): RotorSessionResult? {
+        val payload = JSONObject()
+            .put("seeds", JSONArray(seeds))
+            .put("includeTracksInResponse", true)
+            .put("includeWaveModel", true)
+            .put("interactive", true)
+        val body = post("/rotor/session/new", rawJson = payload.toString()) ?: return null
+        return parseRotorSession(body)
+    }
+
+    /**
+     * Следующая партия существующей сессии.
+     *
+     * queue — последние проигранные треки в формате `id:albumId`, от старых
+     * к новым. Сервер продолжает волну после последнего элемента очереди.
+     */
+    suspend fun waveSessionTracks(sessionId: String, queue: List<String>): RotorSessionResult? {
+        if (sessionId.isBlank()) return null
+        val payload = JSONObject().put("queue", JSONArray(queue))
+        val body = post("/rotor/session/$sessionId/tracks", rawJson = payload.toString()) ?: return null
+        return parseRotorSession(body)
+    }
+
+    /**
+     * Событие сессии: radioStarted, trackStarted, trackFinished, skip,
+     * like, dislike, lyricsOpened.
+     *
+     * У radioStarted нет trackId/batchId, у trackFinished есть
+     * trackLengthSeconds, у skip/dislike — totalPlayedSeconds.
+     */
+    suspend fun waveSessionFeedback(
+        sessionId: String,
+        type: String,
+        batchId: String? = null,
+        trackId: String? = null,
+        totalPlayedSeconds: Double? = null,
+        trackLengthSeconds: Double? = null,
+        from: String = "desktop-sidebar-radio-default",
+    ): Boolean {
+        if (sessionId.isBlank()) return false
+        val event = JSONObject()
+            .put("type", type)
+            .put("timestamp", isoNow())
+        if (trackId != null) event.put("trackId", trackId)
+        if (totalPlayedSeconds != null) event.put("totalPlayedSeconds", totalPlayedSeconds)
+        if (trackLengthSeconds != null) event.put("trackLengthSeconds", trackLengthSeconds)
+        val payload = JSONObject().put("event", event)
+        if (!batchId.isNullOrBlank()) payload.put("batchId", batchId)
+        payload.put("from", from)
+        val response = post("/rotor/session/$sessionId/feedback/", rawJson = payload.toString())
+        return response != null
+    }
+
+    private fun parseRotorSession(body: String): RotorSessionResult? {
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        // Официальный клиент получает ответ без обёртки, но мобильный API
+        // может вернуть его в `result`. Поддерживаем оба варианта.
+        val obj = root.optJSONObject("result") ?: root
+        val tracks = obj.optJSONArray("sequence").objectList().mapNotNull { item ->
+            val trackObj = item.optJSONObject("track") ?: return@mapNotNull null
+            decode(trackObj, Track.serializer()) ?: lenientTrack(trackObj)
+        }
+        return RotorSessionResult(
+            radioSessionId = obj.optString("radioSessionId"),
+            batchId = obj.optString("batchId"),
+            tracks = tracks,
+            terminated = obj.optBoolean("terminated", false),
+            unknownSession = obj.optBoolean("unknownSession", false),
+        )
+    }
+
+    private fun isoNow(): String = java.time.Instant.now().toString()
+
     // ── Плейлисты ─────────────────────────────────────────────────────
 
     suspend fun playlists(uid: Long): List<Playlist> {
+        Log.d(TAG, "playlists(uid=$uid) start")
         val result = get("/users/$uid/playlists/list") ?: return emptyList()
         // Ответ — массив внутри result; get() обернул его в {"value": ...}
         val array = JSONArray(result.optString("value"))
-        return (0 until array.length()).mapNotNull { index ->
+        val list = (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             decode(item, Playlist.serializer()) ?: lenientPlaylist(item, uid)
         }
+        Log.d(TAG, "playlists(uid=$uid) got ${list.size} playlists")
+        return list
     }
 
     suspend fun playlist(uid: Long, kind: Long): PlaylistDetail? {
+        Log.d(TAG, "playlist(uid=$uid, kind=$kind) start")
         val result = get("/users/$uid/playlists/$kind") ?: return null
         // Сначала обычная десериализация. Если в плейлисте встретился трек
         // с неожиданным полем, kotlinx.serialization падает целиком — тогда
         // разбираем ответ вручную по одному треку, чтобы один проблемный
         // элемент не скрывал весь плейлист.
-        return decode(result, PlaylistDetail.serializer())
+        val detail = decode(result, PlaylistDetail.serializer())
             ?: lenientPlaylistDetail(result, fallbackUid = uid, fallbackKind = kind)
+        Log.d(TAG, "playlist(uid=$uid, kind=$kind) title=${detail.title} tracks=${detail.tracks.size}")
+        return detail
     }
 
     /**
@@ -374,6 +561,36 @@ class YandexApi(
             .put("diff", diff.toString())
             .put("revision", 1)
         return post("/users/$uid/playlists/$kind/change", rawJson = payload.toString()) != null
+    }
+
+    /** Создаёт новый плейлист с указанным названием. Возвращает его kind или null. */
+    suspend fun playlistCreate(uid: Long, title: String): Long? {
+        Log.d(TAG, "playlistCreate(uid=$uid, title=$title) start")
+        val result = kotlin.runCatching {
+            post(
+                "/users/$uid/playlists",
+                params = mapOf("kinds" to ""),
+                form = mapOf("title" to title),
+            )
+        }.getOrNull()
+        Log.d(TAG, "playlistCreate(uid=$uid, title=$title) response=$result")
+        return runCatching {
+            val obj = JSONObject(result ?: "{}")
+            val kind = obj.optLong("kind").takeIf { it != 0L }
+            if (kind != null) kind else {
+                // Ответ может быть в поле result
+                val resultObj = obj.optJSONObject("result")
+                resultObj?.optLong("kind").takeIf { it != 0L } ?: obj.optLong("playlist", 0L).takeIf { it != 0L }
+            }
+        }.getOrNull()
+    }
+
+    /** Удаляет плейлист по kind. */
+    suspend fun playlistDelete(uid: Long, kind: Long): Boolean {
+        Log.d(TAG, "playlistDelete(uid=$uid, kind=$kind) start")
+        val ok = delete("/users/$uid/playlists/$kind") == true
+        Log.d(TAG, "playlistDelete(uid=$uid, kind=$kind) ok=$ok")
+        return ok
     }
 
     // ── Треки ─────────────────────────────────────────────────────────
@@ -585,14 +802,22 @@ class YandexApi(
 
     // ── Исполнители и альбомы ─────────────────────────────────────────
 
-    suspend fun artistTracks(artistId: Long, page: Int = 0, pageSize: Int = 50): List<Track> {
-        val result = get(
-            "/artists/$artistId/tracks",
-            mapOf("page" to page.toString(), "page-size" to pageSize.toString()),
-        ) ?: return emptyList()
-        val array = result.optJSONArray("tracks") ?: return emptyList()
-        return (0 until array.length()).mapNotNull { index ->
-            decode(array.getJSONObject(index), Track.serializer())
+    suspend fun artistTracks(artistId: Long): List<Track> {
+        val all = mutableListOf<Track>()
+        var page = 0
+        val pageSize = 50
+        while (true) {
+            val result = get(
+                "/artists/$artistId/tracks",
+                mapOf("page" to page.toString(), "page-size" to pageSize.toString()),
+            ) ?: return all
+            val array = result.optJSONArray("tracks") ?: return all
+            val fetched = (0 until array.length()).mapNotNull { index ->
+                decode(array.getJSONObject(index), Track.serializer())
+            }
+            all.addAll(fetched)
+            if (fetched.size < pageSize) return all
+            page++
         }
     }
 
@@ -603,6 +828,7 @@ class YandexApi(
     }
 
     suspend fun albumWithTracks(albumId: Long): AlbumWithTracks? {
+        Log.d(TAG, "albumWithTracks(albumId=$albumId) start")
         val result = get("/albums/$albumId/with-tracks") ?: return null
         val album = decode(result, Album.serializer()) ?: return null
         val volumes = result.optJSONArray("volumes") ?: JSONArray()
@@ -613,6 +839,7 @@ class YandexApi(
                 decode(volume.getJSONObject(trackIndex), Track.serializer())?.let { tracks += it }
             }
         }
+        Log.d(TAG, "albumWithTracks(albumId=$albumId) title=${album.title} tracks=${tracks.size}")
         return AlbumWithTracks(album, tracks)
     }
 

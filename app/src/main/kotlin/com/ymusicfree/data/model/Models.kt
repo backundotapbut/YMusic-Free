@@ -145,6 +145,8 @@ data class Playlist(
     companion object {
         /** Отрицательный kind не пересекается с реальными плейлистами Яндекса. */
         const val LIKED_KIND = -1L
+        /** Виртуальный плейлист «Скачанные». */
+        const val DOWNLOADS_KIND = -2L
     }
 }
 

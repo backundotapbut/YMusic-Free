@@ -125,6 +125,17 @@ class MusicRepository(
     // ── Состояние волны ────────────────────────────────────────────────
     private var station: String = USER_WAVE
     private var batchId: String? = null
+    /** id активной сессии /rotor/session; null — используется legacy-станция. */
+    private var radioSessionId: String? = null
+    /** true, пока волна идёт через /rotor/session/... . */
+    private var usingSession = false
+    /** batchId, к которому относится каждый трек (для feedback после продления). */
+    private val trackBatchIds: MutableMap<Long, String> = mutableMapOf()
+    /** Последние два реально начатых трека в формате id:albumId (старые → новые). */
+    private val waveHistory: ArrayDeque<String> = ArrayDeque()
+    /** Seeds активной сессии и флаг «настройки менялись» для перезапуска. */
+    private var lastWaveSeeds: List<String> = emptyList()
+    private var waveSettingsDirty = false
     var uid: Long? = null
     private var seenIds: MutableSet<Long> = mutableSetOf()
     private var radioStartedSent = false
@@ -133,6 +144,9 @@ class MusicRepository(
     private var previousStartedAtMs: Long = 0L
     private var previousAccumulatedSec: Int = 0
     private var queueEndHandling = false
+    private var extendingWave = false
+    /** Для трека, по которому skip уже отправлен из onPlayerError, чтобы не дублировать. */
+    private var skipFeedbackSentFor: Long? = null
     private var initialized = false
     private var queueRestored = false
     private var resolvingPlaceholder = false
@@ -183,20 +197,60 @@ class MusicRepository(
 
     // ── Воспроизведение ────────────────────────────────────────────────
 
-    /** Запуск «Моей волны»: первая партия + radioStarted. */
+    /** Запуск «Моей волны»: продолжаем живую сессию или создаём новую. */
     suspend fun startWave() {
         val current = settings.current()
+        val seeds = waveSeeds(current)
+        // Если волна уже играет с теми же настройками, не создаём новую
+        // сессию: просто продолжаем текущую (или снимаем паузу).
+        val canReuse = waveActive && usingSession && !waveSettingsDirty &&
+            !radioSessionId.isNullOrBlank() && seeds == lastWaveSeeds && _tracks.value.isNotEmpty()
+        if (canReuse) {
+            if (player.mediaItemCount == 0) {
+                setPlaylist(_tracks.value, 0, applyShuffle = false)
+            } else if (!player.isPlaying) {
+                player.play()
+                ensureService()
+            }
+            val remaining = player.mediaItemCount - player.currentMediaItemIndex - 1
+            if (remaining <= 2) extendWave()
+            return
+        }
+
+        // Старая очередь заменяется: не отправляем skip предыдущего трека
+        // уже в новую сессию.
+        forgetPreviousTrack()
         station = current.station
         waveActive = true
         radioStartedSent = false
         seenIds = mutableSetOf()
+        trackBatchIds.clear()
+        waveHistory.clear()
+        radioSessionId = null
+        usingSession = false
+        lastWaveSeeds = seeds
+        waveSettingsDirty = false
         // Волна не восстанавливается при следующем запуске.
         cache.clearQueue()
         _isLoading.value = true
         try {
-            val batch = api.stationTracks(station) ?: return onError("не удалось получить очередь волны")
-            batchId = batch.batchId
-            val tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
+            val session = runCatching { api.createWaveSession(seeds) }.getOrNull()
+            val tracks: List<Track>
+            if (session != null && session.radioSessionId.isNotBlank() && session.tracks.isNotEmpty()) {
+                radioSessionId = session.radioSessionId
+                usingSession = true
+                batchId = session.batchId
+                tracks = session.tracks.filter { seenIds.add(it.id) }
+                rememberTrackBatch(tracks, session.batchId)
+            } else {
+                // Старый /rotor/station остаётся запасным путём, если сессии
+                // недоступны (например, на старом аккаунте/клиенте).
+                usingSession = false
+                radioSessionId = null
+                val batch = api.stationTracks(station) ?: return onError("не удалось получить очередь волны")
+                batchId = batch.batchId
+                tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
+            }
             if (tracks.isEmpty()) return onError("волна вернула пустую очередь")
             // Волна сама по себе случайная: ручной shuffle ей не нужен.
             _shuffleEnabled.value = false
@@ -213,6 +267,44 @@ class MusicRepository(
             _isLoading.value = false
         }
     }
+
+    /**
+     * Seeds сессии. Официальный клиент не передаёт значения «без фильтра»,
+     * поэтому настроение «Любое» и язык «Любой» опускаются, а характер
+     * (`diversity`) передаётся всегда — он и формирует «Мою волну».
+     */
+    private fun waveSeeds(settings: AppSettings): List<String> = buildList {
+        when (settings.waveMood) {
+            // «Любое» не передаём: сервер сам не применяет mood-фильтр.
+            "active", "fun", "calm", "sad" -> add("settingMoodEnergy:${settings.waveMood}")
+        }
+        when (settings.waveDiversity) {
+            "favorite", "discover", "popular", "default" -> add("diversity:${settings.waveDiversity}")
+        }
+        when (settings.waveLanguage) {
+            "russian", "not-russian", "without-words" -> add("language:${settings.waveLanguage}")
+        }
+        if (isEmpty()) add("diversity:favorite")
+    }
+
+    private fun rememberTrackBatch(tracks: List<Track>, batch: String?) {
+        if (batch.isNullOrBlank()) return
+        tracks.forEach { trackBatchIds[it.id] = batch }
+    }
+
+    /**
+     * Сбрасывает состояние предыдущего трека при замене очереди.
+     * Иначе onMediaItemTransition отправит skip старого трека уже в новую
+     * сессию/станцию, и рекомендации смешаются.
+     */
+    private fun forgetPreviousTrack() {
+        previousTrackId = null
+        previousStartedAtMs = System.currentTimeMillis()
+        previousAccumulatedSec = 0
+        skipFeedbackSentFor = null
+    }
+
+    private fun Track.rotorTrackId(): String = albumId?.let { "$id:$it" } ?: id.toString()
 
     private fun waveSubtitle(settings: AppSettings): String {
         val mood = when (settings.waveMood) {
@@ -340,13 +432,20 @@ class MusicRepository(
 
     /** Запуск волны на основе плейлиста: используется kind+uid как seed станции. */
     suspend fun startWaveFromPlaylist(kind: Long, uid: Long, title: String, coverUri: String?) {
+        forgetPreviousTrack()
         waveActive = true
         radioStartedSent = false
         seenIds = mutableSetOf()
+        trackBatchIds.clear()
+        waveHistory.clear()
+        radioSessionId = null
+        usingSession = false
+        lastWaveSeeds = emptyList()
+        waveSettingsDirty = false
         cache.clearQueue()
         _isLoading.value = true
         try {
-            val station = "playlist:$kind:$uid"
+            station = "playlist:$kind:$uid"
             val batch = api.stationTracks(station) ?: return onError("не удалось получить волну по плейлисту")
             batchId = batch.batchId
             val tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
@@ -368,13 +467,20 @@ class MusicRepository(
 
     /** Запуск волны на основе одного трека: используется track:id как seed станции. */
     suspend fun startWaveFromTrack(trackId: Long, trackTitle: String, coverUri: String?) {
+        forgetPreviousTrack()
         waveActive = true
         radioStartedSent = false
         seenIds = mutableSetOf()
+        trackBatchIds.clear()
+        waveHistory.clear()
+        radioSessionId = null
+        usingSession = false
+        lastWaveSeeds = emptyList()
+        waveSettingsDirty = false
         cache.clearQueue()
         _isLoading.value = true
         try {
-            val station = "track:$trackId"
+            station = "track:$trackId"
             val batch = api.stationTracks(station) ?: return onError("не удалось получить волну по треку")
             batchId = batch.batchId
             val tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
@@ -937,31 +1043,61 @@ class MusicRepository(
                 return@launch
             }
             val ok = if (wasLiked) api.unlikeTrack(id, account) else api.likeTrack(id, account)
+            // Feedback волне отправляем даже если лайк/дизлайк API вернул ошибку:
+            // волна и учётная запись — независимые вещи, и пользователь явно
+            // выразил предпочтение по треку.
+            val waveType = if (wasLiked) "dislike" else "like"
+            val waveSeconds = if (waveType == "dislike") {
+                if (id == currentTrackId()) elapsedSeconds() else 0.0
+            } else null
             if (!ok) {
                 // Яндекс API не поддерживает удаление лайка для этого аккаунта (400).
                 // Откатываем оптимистичное изменение без баннера ошибки —
                 // состояние синхронизируется при следующем запуске.
                 _likedIds.value = if (wasLiked) _likedIds.value + id else _likedIds.value - id
+                if (waveActive) sendFeedback(waveType, id, waveSeconds)
                 return@launch
             }
             // Держим кэш id в актуальном состоянии.
             val ordered = cache.likedIds().toMutableList()
             if (wasLiked) ordered.remove(id) else if (!ordered.contains(id)) ordered.add(0, id)
             cache.saveLikedIds(ordered)
-            if (waveActive) sendFeedback(if (wasLiked) "dislike" else "like", id)
+            if (waveActive) sendFeedback(waveType, id, waveSeconds)
         }
     }
 
     // ── Feedback «Моей волны» ──────────────────────────────────────────
 
-    private suspend fun sendFeedback(type: String, trackId: Long, seconds: Int? = null) {
+    private suspend fun sendFeedback(type: String, trackId: Long, seconds: Double? = null) {
+        val sessionId = radioSessionId
+        if (usingSession && !sessionId.isNullOrBlank()) {
+            val track = _tracks.value.firstOrNull { it.id == trackId }
+            val batch = trackBatchIds[trackId] ?: batchId
+            val length = track?.durationMs?.takeIf { it > 0 }?.div(1000.0)
+            api.waveSessionFeedback(
+                sessionId = sessionId,
+                type = type,
+                batchId = batch,
+                trackId = track?.rotorTrackId() ?: trackId.toString(),
+                totalPlayedSeconds = seconds,
+                trackLengthSeconds = if (type == "trackFinished") length else null,
+                from = SESSION_FROM,
+            )
+            return
+        }
         val batch = batchId ?: return
-        api.feedback(station, batch, type, trackId, seconds, from = fromLabel())
+        api.feedback(station, batch, type, trackId, seconds?.toInt(), from = fromLabel())
     }
 
     private fun fromLabel(): String = "desktop-radio-user-$uid"
 
     private suspend fun sendRadioStarted() {
+        val sessionId = radioSessionId
+        if (usingSession && !sessionId.isNullOrBlank()) {
+            // У radioStarted нет batchId/trackId — только событие и from.
+            api.waveSessionFeedback(sessionId, "radioStarted", from = SESSION_FROM)
+            return
+        }
         val batch = batchId ?: return
         api.feedbackRadioStarted(station, batch, from = fromLabel())
     }
@@ -969,24 +1105,68 @@ class MusicRepository(
     // ── Продление очереди волны ────────────────────────────────────────
 
     /**
-     * Запрашивает следующую партию треков по id последнего проигранного.
-     * Дедупликация обязательна: без feedback сервер возвращает повторы.
+     * Запрашивает следующую партию треков.
+     *
+     * Для сессии очередь — это последние два начатых трека в формате
+     * `id:albumId` (старые → новые). Для legacy-станции достаточно id
+     * последнего трека. Дедупликация обязательна: сервер любит повторять
+     * уже выданные треки.
      */
     private suspend fun extendWave() {
-        val batch = batchId ?: return
-        val lastPlayed = _tracks.value.firstOrNull { it.id == currentTrackId() }?.id ?: return
+        // Не запускаем несколько продлений одновременно: иначе пачки дублируются,
+        // а batchId перезаписывается и feedback уходит не к той партии.
+        if (extendingWave) return
+        extendingWave = true
+        try {
+            val sessionId = radioSessionId
+            if (usingSession && !sessionId.isNullOrBlank()) {
+                val next = api.waveSessionTracks(sessionId, waveQueue())
+                if (next == null || next.unknownSession) {
+                    // Сессия истекла/недоступна: возвращаемся на старую станцию,
+                    // чтобы волна не остановилась.
+                    usingSession = false
+                    radioSessionId = null
+                    batchId = null
+                    trackBatchIds.clear()
+                    extendLegacyWave()
+                } else {
+                    appendWaveBatch(next.tracks, next.batchId)
+                }
+            } else {
+                extendLegacyWave()
+            }
+            preloadUpcoming()
+        } finally {
+            extendingWave = false
+        }
+    }
+
+    private suspend fun extendLegacyWave() {
+        val lastPlayed = currentTrackId() ?: return
         val next = api.stationTracks(station, queue = lastPlayed) ?: return
         batchId = next.batchId
-        val fresh = next.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
-        if (fresh.isNotEmpty()) {
-            _tracks.value = _tracks.value + fresh
-            val items = fresh.mapNotNull { track ->
-                resolveForPlayback(track)?.let { mediaItem(it, spoofed(track)) }
-            }
-            _addedIds.value = _addedIds.value + fresh.map { it.id }
-            if (items.isNotEmpty()) player.addMediaItems(items)
+        appendWaveBatch(next.sequence.mapNotNull { it.track }, next.batchId)
+    }
+
+    private suspend fun appendWaveBatch(tracks: List<Track>, newBatchId: String?) {
+        batchId = newBatchId
+        val fresh = tracks.filter { seenIds.add(it.id) }
+        if (usingSession) rememberTrackBatch(fresh, newBatchId)
+        if (fresh.isEmpty()) return
+        _tracks.value = _tracks.value + fresh
+        val items = fresh.mapNotNull { track ->
+            resolveForPlayback(track)?.let { mediaItem(it, spoofed(track)) }
         }
-        preloadUpcoming()
+        _addedIds.value = _addedIds.value + fresh.map { it.id }
+        if (items.isNotEmpty()) player.addMediaItems(items)
+    }
+
+    /** Последние два начатых трека; если истории ещё нет — текущий. */
+    private fun waveQueue(): List<String> {
+        if (waveHistory.isNotEmpty()) return waveHistory.toList()
+        val currentId = currentTrackId() ?: return emptyList()
+        val track = _tracks.value.firstOrNull { it.id == currentId }
+        return listOf(track?.rotorTrackId() ?: currentId.toString())
     }
 
     /** Предзагрузка ближайших треков очереди — на случай потери связи. */
@@ -1280,12 +1460,15 @@ class MusicRepository(
 
     // ── Настройки волны ────────────────────────────────────────────────
 
-    /** Применяет фильтры волны на сервере. */
+    /** Применяет фильтры волны. */
     suspend fun applyWaveFilters(mood: String, diversity: String, language: String): Boolean {
         val current = settings.current()
         station = current.station
-        return runCatching { api.setStationSettings(station, mood, diversity, language) }
-            .getOrDefault(false)
+        // Сессия получает фильтры через seeds при следующем startWave().
+        // Legacy settings3 остаётся только как запасной путь, но не блокирует
+        // перезапуск волны: ViewModel сразу вызывает playWave().
+        waveSettingsDirty = true
+        return true
     }
 
     // ── Восстановление очереди ─────────────────────────────────────────
@@ -1386,9 +1569,21 @@ class MusicRepository(
             val previous = previousTrackId
             if (previous != null && previous != trackId) {
                 val seconds = previousAccumulatedSec +
-                    ((System.currentTimeMillis() - previousStartedAtMs) / 1000).toInt().coerceAtLeast(0)
-                scope.launch {
-                    runCatching { sendFeedback("trackFinished", previous, seconds) }
+                    ((System.currentTimeMillis() - previousStartedAtMs) / 1000.0).coerceAtLeast(0.0)
+                // Автопереход означает, что трек дослушан. Ручной переход/выбор
+                // другого трека — это skip; trackFinished в таком случае портит волну.
+                val feedbackType = if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    "trackFinished"
+                } else {
+                    "skip"
+                }
+                if (skipFeedbackSentFor == previous) {
+                    // onPlayerError уже отправил skip для этого трека.
+                    skipFeedbackSentFor = null
+                } else {
+                    scope.launch {
+                        runCatching { sendFeedback(feedbackType, previous, seconds) }
+                    }
                 }
             }
             previousTrackId = trackId
@@ -1396,6 +1591,13 @@ class MusicRepository(
             previousAccumulatedSec = 0
 
             val track = _tracks.value.firstOrNull { it.id == trackId }
+            if (waveActive && track != null) {
+                val rotorId = track.rotorTrackId()
+                if (waveHistory.lastOrNull() != rotorId) {
+                    waveHistory.addLast(rotorId)
+                    while (waveHistory.size > 2) waveHistory.removeFirst()
+                }
+            }
             _currentTrack.value = track?.let { spoofed(it) }
             _currentIndex.value = player.currentMediaItemIndex
             _positionMs.value = 0
@@ -1445,7 +1647,10 @@ class MusicRepository(
                     }
                 }
                 // Не спасти: переходим к следующему треку.
-                if (waveActive) runCatching { sendFeedback("skip", trackId, seconds = elapsed()) }
+                if (waveActive) {
+                    runCatching { sendFeedback("skip", trackId, seconds = elapsedSeconds()) }
+                    skipFeedbackSentFor = trackId
+                }
                 if (player.hasNextMediaItem()) {
                     player.seekToNextMediaItem()
                 } else {
@@ -1455,7 +1660,8 @@ class MusicRepository(
         }
     }
 
-    private fun elapsed(): Int = (player.currentPosition / 1000).toInt().coerceAtLeast(0)
+    private fun elapsedSeconds(): Double =
+        (player.currentPosition.coerceAtLeast(0) / 1000.0)
 
     private fun onError(message: String) {
         _error.value = message
@@ -1489,6 +1695,7 @@ class MusicRepository(
 
     companion object {
         private const val TAG = "MusicRepository"
+        private const val SESSION_FROM = "desktop-sidebar-radio-default"
         const val USER_WAVE = "user:onyourwave"
     }
 }

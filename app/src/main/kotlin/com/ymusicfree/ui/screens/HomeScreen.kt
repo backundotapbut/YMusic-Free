@@ -151,6 +151,7 @@ fun HomeScreen(
                     size = waveSize,
                     reduceMotion = settings.reduceMotion,
                     active = waveVisible,
+                    trackId = current?.id ?: 0L,
                     modifier = Modifier
                         .width(waveHeroSize)
                         .height(waveHeroSize)
