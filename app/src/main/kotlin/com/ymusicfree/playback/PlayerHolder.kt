@@ -11,6 +11,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.session.MediaController
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionToken
@@ -34,7 +36,14 @@ class PlayerHolder(context: Context) {
 
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(
-            DefaultMediaSourceFactory(DefaultDataSource.Factory(context)),
+            DefaultMediaSourceFactory(
+                DefaultDataSource.Factory(context),
+                // ADTS/AAC по умолчанию считается неперематываемым: ExoPlayer
+                // создаёт SeekMap.Unseekable, и seekTo сбрасывает на 00:00.
+                // Constant-bitrate seeking делает такие файлы перематываемыми.
+                DefaultExtractorsFactory()
+                    .setAdtsExtractorFlags(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING),
+            ),
         )
         .setAudioAttributes(
             AudioAttributes.Builder()

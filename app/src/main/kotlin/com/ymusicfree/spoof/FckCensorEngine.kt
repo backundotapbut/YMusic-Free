@@ -1,6 +1,9 @@
 package com.ymusicfree.spoof
 
 import android.content.Context
+import android.net.Uri
+import android.util.JsonReader
+import android.util.JsonToken
 import android.util.Log
 import com.ymusicfree.data.Http
 import com.ymusicfree.data.SettingsStore
@@ -12,12 +15,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Request
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.OutputStreamWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * Движок обхода цензуры — порт аддона FckCensor.
@@ -325,6 +340,14 @@ class FckCensorEngine(
 
         val desktopSpoof = desktopTrackSpoof(track)
         val localSpoof = localTrackSpoof(track.id)
+        // Сначала откатываем уже применённые локальные значения к исходным.
+        // Это делает подмену идемпотентной: список/очередь могли хранить
+        // трек с подменённым названием или обложкой.
+        if (localSpoof != null) {
+            localSpoof.originalTitle?.let { result = result.copy(title = it) }
+            localSpoof.originalArtists?.let { result = result.copy(artists = it) }
+            localSpoof.originalCoverUri?.let { result = result.copy(coverUri = it) }
+        }
         // Локальный спуф имеет приоритет над desktop, desktop — над отсутствием.
         val mergedLocal: LocalTrackSpoof? = when {
             localSpoof != null -> localSpoof
@@ -368,8 +391,18 @@ class FckCensorEngine(
     }
 
     fun hasSpoof(trackId: Long): Boolean =
-        _tables.value.track_spoofs.containsKey(trackId.toString()) ||
+        _tables.value.track_spoofs[trackId.toString()]?.hasReplacement == true ||
             remoteTrackSpoof(trackId) != null
+
+    /** Есть ли у трека хоть какая-то локальная подмена (аудио, название, обложка). */
+    fun hasAnyLocalReplacement(trackId: Long): Boolean =
+        localRecord(trackId)?.hasAudio == true ||
+            _tables.value.track_spoofs[trackId.toString()]?.hasReplacement == true
+
+    fun localSpoof(trackId: Long): LocalTrackSpoof? =
+        _tables.value.track_spoofs[trackId.toString()]
+
+    fun localAudioRecord(trackId: Long): LocalTrackRecord? = localRecord(trackId)
 
     fun hasPlayerReplacement(trackId: Long): Boolean {
         if (cachedReplacementVersion != replacementCacheVersion) {
@@ -401,6 +434,123 @@ class FckCensorEngine(
                     ),
             ).also { Log.d(TAG, "локальная замена сохранена для $recordId -> ${target.name}") },
         )
+    }
+
+    /** Сохраняет изображение как локальную замену обложки трека. Возвращает URI файла. */
+    suspend fun setLocalCover(trackId: Long, source: File, original: Track? = null): String? = withContext(Dispatchers.IO) {
+        val recordId = trackId.toString()
+        val ext = source.extension.ifBlank { "jpg" }
+        val target = File(SettingsStore.replacementsDir(context), "$recordId.cover.$ext")
+        if (source.absolutePath != target.absolutePath) {
+            source.copyTo(target, overwrite = true)
+            runCatching { source.delete() }
+        }
+        val uri = target.toURI().toString()
+        val current = _tables.value.track_spoofs[recordId] ?: LocalTrackSpoof()
+        // Сохраняем исходную обложку/название один раз — они нужны для отката
+        // и для наглядного экспорта конфига.
+        val updated = current.copy(
+            coverUri = uri,
+            originalTitle = current.originalTitle ?: original?.title,
+            originalArtists = current.originalArtists ?: original?.artists,
+            originalCoverUri = current.originalCoverUri ?: original?.coverUri,
+        )
+        setTables(
+            _tables.value.copy(
+                track_spoofs = _tables.value.track_spoofs + (recordId to updated),
+            ).also { Log.d(TAG, "локальная обложка сохранена для $recordId -> $uri") },
+        )
+        uri
+    }
+
+    /** Заменяет название трека (для любого трека, не только удалённого). */
+    suspend fun setLocalTitle(trackId: Long, title: String, original: Track? = null) = withContext(Dispatchers.IO) {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) {
+            clearLocalTitle(trackId)
+            return@withContext
+        }
+        val recordId = trackId.toString()
+        val current = _tables.value.track_spoofs[recordId] ?: LocalTrackSpoof()
+        val updated = current.copy(
+            title = trimmed,
+            originalTitle = current.originalTitle ?: original?.title,
+            originalArtists = current.originalArtists ?: original?.artists,
+            originalCoverUri = current.originalCoverUri ?: original?.coverUri,
+        )
+        setTables(
+            _tables.value.copy(
+                track_spoofs = _tables.value.track_spoofs + (recordId to updated),
+            ).also { Log.d(TAG, "локальное название сохранено для $recordId -> $trimmed") },
+        )
+    }
+
+    /** Убирает замену названия, оставляя остальные подмены. */
+    suspend fun clearLocalTitle(trackId: Long) = withContext(Dispatchers.IO) {
+        val recordId = trackId.toString()
+        val current = _tables.value.track_spoofs[recordId] ?: return@withContext
+        val updated = current.copy(title = null)
+        setTables(_tables.value.copy(track_spoofs = withSpoof(recordId, updated)))
+    }
+
+    /** Убирает замену обложки и удаляет её файл. */
+    suspend fun clearLocalCover(trackId: Long) = withContext(Dispatchers.IO) {
+        val recordId = trackId.toString()
+        val current = _tables.value.track_spoofs[recordId] ?: return@withContext
+        deleteReplacementFile(current.coverUri)
+        val updated = current.copy(coverUri = null)
+        setTables(_tables.value.copy(track_spoofs = withSpoof(recordId, updated)))
+    }
+
+    /** Полностью убирает аудио/название/обложку трека, сохраняя исходные значения. */
+    suspend fun removeAllLocal(trackId: Long) = withContext(Dispatchers.IO) {
+        val recordId = trackId.toString()
+        localRecord(trackId)?.fileName?.let { name ->
+            runCatching { File(SettingsStore.replacementsDir(context), name).delete() }
+        }
+        val current = _tables.value.track_spoofs[recordId]
+        deleteReplacementFile(current?.coverUri)
+        val updated = current?.copy(
+            title = null,
+            artists = null,
+            coverUri = null,
+            error = null,
+            available = null,
+            durationMs = null,
+        )
+        val map = _tables.value.track_spoofs.toMutableMap()
+        if (updated == null || !updated.hasReplacement) {
+            val keepOriginal = updated != null && (
+                updated.originalTitle != null || updated.originalArtists != null || updated.originalCoverUri != null
+                )
+            if (keepOriginal) map[recordId] = updated!! else map.remove(recordId)
+        } else {
+            map[recordId] = updated
+        }
+        setTables(
+            _tables.value.copy(
+                tracks = _tables.value.tracks.filterNot { it.id == recordId },
+                track_spoofs = map,
+            ),
+        )
+    }
+
+    /** Удаляет только файл подмены внутри папки replacements. */
+    private fun deleteReplacementFile(uri: String?) {
+        if (uri == null || !uri.startsWith("file:")) return
+        val path = runCatching { Uri.parse(uri).path }.getOrNull() ?: return
+        val file = File(path)
+        if (file.parentFile == SettingsStore.replacementsDir(context)) {
+            runCatching { file.delete() }
+        }
+    }
+
+    private fun withSpoof(recordId: String, spoof: LocalTrackSpoof): Map<String, LocalTrackSpoof> {
+        val map = _tables.value.track_spoofs.toMutableMap()
+        val keep = spoof.hasReplacement ||
+            spoof.originalTitle != null || spoof.originalArtists != null || spoof.originalCoverUri != null
+        if (keep) map[recordId] = spoof else map.remove(recordId)
+        return map
     }
 
     /** Отключает все подмены для трека (эквивалент исключения в десктопе). */
@@ -463,44 +613,80 @@ class FckCensorEngine(
         var tables = _tables.value
         val records = tables.tracks.toMutableList()
 
+        val replacementsDir = SettingsStore.replacementsDir(context)
         for (record in desktop.tables.tracks) {
             val data = record.data
+            val recordId = record.id
+            val index = records.indexOfFirst { it.id == recordId }
+            val existingName = records.getOrNull(index)?.fileName
+                ?.takeIf { File(replacementsDir, it).exists() }
             val fileName = if (data != null && data.data.isNotBlank()) {
                 val bytes = runCatching { android.util.Base64.decode(data.data, android.util.Base64.DEFAULT) }.getOrNull()
                 val name = bytes?.let {
                     val extension = when {
                         data.type.contains("flac", true) -> "flac"
                         data.type.contains("m4a", true) || data.type.contains("mp4", true) -> "m4a"
+                        data.type.contains("aac", true) -> "aac"
                         data.type.contains("ogg", true) -> "ogg"
                         data.type.contains("wav", true) -> "wav"
                         else -> "mp3"
                     }
-                    val file = File(SettingsStore.replacementsDir(context), "${record.id}.$extension")
+                    val file = File(replacementsDir, "${record.id}.$extension")
                     file.writeBytes(it)
                     file.name
                 }
                 if (name != null) audioFiles++
                 name
             } else {
-                null
+                // «Лёгкий» конфиг без встроенного аудио: сохраняем ссылку на
+                // уже существующий файл, чтобы запись трека не потерялась.
+                val candidate = record.fileName ?: data?.name
+                when {
+                    candidate != null && File(replacementsDir, candidate).exists() -> candidate
+                    existingName != null -> existingName
+                    else -> null
+                }
             }
-            val recordId = record.id
-            val index = records.indexOfFirst { it.id == recordId }
             val local = LocalTrackRecord(
                 id = recordId,
-                fileName = fileName ?: records.getOrNull(index)?.fileName,
+                fileName = fileName,
                 priority = record.priority ?: "local",
             )
             if (index >= 0) records[index] = local else records += local
             imported++
         }
 
-        val spoofs = desktop.tables.track_spoofs
+        val spoofs = desktop.tables.track_spoofs.toMutableMap()
         val albumSpoofs = desktop.tables.album_spoofs
         val artistSpoofs = desktop.tables.artists_spoofs
         val insertions = desktop.tables.artists_insertions
 
-        imported += spoofs.size + albumSpoofs.size + artistSpoofs.size + insertions.size
+        // Встроенные обложки: сохраняем файл и привязываем к спуфу трека.
+        var coversImported = 0
+        for ((id, data) in desktop.tables.cover_data) {
+            if (data.data.isBlank()) continue
+            val bytes = runCatching {
+                android.util.Base64.decode(data.data, android.util.Base64.DEFAULT)
+            }.getOrNull() ?: continue
+            val extension = when {
+                data.type.contains("png", true) -> "png"
+                data.type.contains("webp", true) -> "webp"
+                else -> "jpg"
+            }
+            val file = File(SettingsStore.replacementsDir(context), "$id.cover.$extension")
+            runCatching { file.writeBytes(bytes) }.getOrNull() ?: continue
+            val existing = spoofs[id] ?: LocalTrackSpoof()
+            spoofs[id] = existing.copy(coverUri = file.toURI().toString())
+            coversImported++
+        }
+
+        imported += spoofs.size + albumSpoofs.size + artistSpoofs.size + insertions.size + coversImported
+
+        val rules = if (desktop.tables.desktop_rules.isNotEmpty()) {
+            desktop.tables.desktop_rules
+        } else {
+            _tables.value.desktop_rules
+        }
 
         tables = tables.copy(
             tracks = records,
@@ -508,13 +694,268 @@ class FckCensorEngine(
             album_spoofs = tables.album_spoofs + albumSpoofs,
             artists_spoofs = tables.artists_spoofs + artistSpoofs,
             artists_insertions = tables.artists_insertions + insertions,
+            desktop_rules = rules,
         )
         setTables(tables)
+        if (desktop.tables.desktop_rules.isNotEmpty()) {
+            _desktopRules = desktop.tables.desktop_rules
+            saveDesktopRules()
+        }
 
         if (imported == 0) {
             LocalConfigResult.Error("В файле нет данных для импорта.")
         } else {
             LocalConfigResult.Success(imported, audioFiles)
+        }
+    }
+
+    /**
+     * Потоковый импорт конфига из файла.
+     *
+     * В отличие от [importConfig], не читает весь JSON в строку и не держит
+     * base64-аудио в памяти: каждый трек декодируется и сразу записывается
+     * в папку подмен. Это позволяет импортировать полные бэкапы на сотни МБ.
+     */
+    suspend fun importConfigFromStream(input: InputStream): LocalConfigResult = withContext(Dispatchers.IO) {
+        val reader = JsonReader(input.reader(Charsets.UTF_8))
+        var format = ""
+        var version = 0
+        var tables: StreamedTables? = null
+        var recordCount = 0
+        val audioCounter = intArrayOf(0)
+        val records = _tables.value.tracks.toMutableList()
+        val replacementsDir = SettingsStore.replacementsDir(context)
+        try {
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "format" -> format = reader.nextString()
+                    "version" -> version = reader.nextInt()
+                    "tables" -> {
+                        val parsed = StreamedTables()
+                        reader.beginObject()
+                        while (reader.hasNext()) {
+                            when (reader.nextName()) {
+                                "tracks" -> recordCount = readTracksStreaming(
+                                    reader, records, replacementsDir, audioCounter,
+                                )
+                                "track_spoofs" -> parsed.trackSpoofs = decodeMap(reader, LocalTrackSpoof.serializer())
+                                "album_spoofs" -> parsed.albumSpoofs = decodeMap(reader, LocalAlbumSpoof.serializer())
+                                "artists_spoofs" -> parsed.artistSpoofs = decodeMap(reader, LocalArtistSpoof.serializer())
+                                "artists_insertions" -> parsed.insertions = decodeMap(reader, ArtistInsertions.serializer())
+                                "cover_data" -> parsed.coverData = decodeMap(reader, DesktopSerializedFile.serializer())
+                                "desktop_rules" -> parsed.desktopRules = decodeList(reader, DesktopTrackRule.serializer())
+                                else -> reader.skipValue()
+                            }
+                        }
+                        reader.endObject()
+                        tables = parsed
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+        } catch (e: Exception) {
+            Log.w(TAG, "import stream failed", e)
+            return@withContext LocalConfigResult.Error("Файл не является корректным JSON.")
+        } finally {
+            runCatching { reader.close() }
+        }
+
+        val parsed = tables ?: return@withContext LocalConfigResult.Error("В файле нет таблицы подмен.")
+        if (format != LocalConfigFile.FORMAT) {
+            return@withContext LocalConfigResult.Error("Это не файл конфигурации FckCensor.")
+        }
+        if (version != 1) {
+            return@withContext LocalConfigResult.Error("Неподдерживаемая версия конфигурации: $version")
+        }
+
+        var imported = recordCount
+        val audioFiles = audioCounter[0]
+        val spoofs = parsed.trackSpoofs.toMutableMap()
+
+        // Встроенные обложки: сохраняем файл и привязываем к спуфу трека.
+        for ((id, data) in parsed.coverData) {
+            if (data.data.isBlank()) continue
+            val bytes = runCatching {
+                android.util.Base64.decode(data.data, android.util.Base64.DEFAULT)
+            }.getOrNull() ?: continue
+            val extension = when {
+                data.type.contains("png", true) -> "png"
+                data.type.contains("webp", true) -> "webp"
+                else -> "jpg"
+            }
+            val file = File(replacementsDir, "$id.cover.$extension")
+            runCatching { file.writeBytes(bytes) }.getOrNull() ?: continue
+            val existing = spoofs[id] ?: LocalTrackSpoof()
+            spoofs[id] = existing.copy(coverUri = file.toURI().toString())
+            imported++
+        }
+
+        imported += spoofs.size + parsed.albumSpoofs.size +
+            parsed.artistSpoofs.size + parsed.insertions.size
+
+        val rules = if (parsed.desktopRules.isNotEmpty()) {
+            parsed.desktopRules
+        } else {
+            _tables.value.desktop_rules
+        }
+
+        val merged = _tables.value.copy(
+            tracks = records,
+            track_spoofs = _tables.value.track_spoofs + spoofs,
+            album_spoofs = _tables.value.album_spoofs + parsed.albumSpoofs,
+            artists_spoofs = _tables.value.artists_spoofs + parsed.artistSpoofs,
+            artists_insertions = _tables.value.artists_insertions + parsed.insertions,
+            desktop_rules = rules,
+        )
+        setTables(merged)
+        if (parsed.desktopRules.isNotEmpty()) {
+            _desktopRules = parsed.desktopRules
+            saveDesktopRules()
+        }
+
+        return@withContext if (imported == 0) {
+            LocalConfigResult.Error("В файле нет данных для импорта.")
+        } else {
+            LocalConfigResult.Success(imported, audioFiles)
+        }
+    }
+
+    private class StreamedTables {
+        var trackSpoofs: Map<String, LocalTrackSpoof> = emptyMap()
+        var albumSpoofs: Map<String, LocalAlbumSpoof> = emptyMap()
+        var artistSpoofs: Map<String, LocalArtistSpoof> = emptyMap()
+        var insertions: Map<String, ArtistInsertions> = emptyMap()
+        var coverData: Map<String, DesktopSerializedFile> = emptyMap()
+        var desktopRules: List<DesktopTrackRule> = emptyList()
+    }
+
+    /**
+     * Читает `tables.tracks` потоком. Возвращает количество записей.
+     * Аудио каждого трека сразу пишется в папку подмен и не остаётся в памяти.
+     */
+    private fun readTracksStreaming(
+        reader: JsonReader,
+        records: MutableList<LocalTrackRecord>,
+        replacementsDir: File,
+        audioCounter: IntArray,
+    ): Int {
+        var count = 0
+        reader.beginArray()
+        while (reader.hasNext()) {
+            var id = ""
+            var priority: String? = null
+            var fileName: String? = null
+            var dataName: String? = null
+            var dataType = "application/octet-stream"
+            var dataText: String? = null
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "id" -> id = reader.nextString()
+                    "priority" -> priority = reader.nextString()
+                    "fileName" -> fileName = reader.nextString()
+                    "data" -> {
+                        reader.beginObject()
+                        while (reader.hasNext()) {
+                            when (reader.nextName()) {
+                                "name" -> dataName = reader.nextString()
+                                "type" -> dataType = reader.nextString()
+                                "data" -> dataText = reader.nextString()
+                                else -> reader.skipValue()
+                            }
+                        }
+                        reader.endObject()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+            count++
+
+            val index = records.indexOfFirst { it.id == id }
+            val existingName = records.getOrNull(index)?.fileName
+                ?.takeIf { File(replacementsDir, it).exists() }
+            val resolvedName = if (!dataText.isNullOrBlank()) {
+                val bytes = runCatching {
+                    android.util.Base64.decode(dataText, android.util.Base64.DEFAULT)
+                }.getOrNull()
+                val name = bytes?.let {
+                    val extension = when {
+                        dataType.contains("flac", true) -> "flac"
+                        dataType.contains("m4a", true) || dataType.contains("mp4", true) -> "m4a"
+                        dataType.contains("aac", true) -> "aac"
+                        dataType.contains("ogg", true) -> "ogg"
+                        dataType.contains("wav", true) -> "wav"
+                        else -> "mp3"
+                    }
+                    val file = File(replacementsDir, "$id.$extension")
+                    file.writeBytes(it)
+                    file.name
+                }
+                if (name != null) audioCounter[0]++
+                name
+            } else {
+                val candidate = fileName ?: dataName
+                when {
+                    candidate != null && File(replacementsDir, candidate).exists() -> candidate
+                    existingName != null -> existingName
+                    else -> null
+                }
+            }
+            val record = LocalTrackRecord(
+                id = id,
+                fileName = resolvedName,
+                priority = priority ?: "local",
+            )
+            if (index >= 0) records[index] = record else records += record
+        }
+        reader.endArray()
+        return count
+    }
+
+    private fun <T> decodeMap(reader: JsonReader, serializer: KSerializer<T>): Map<String, T> =
+        json.decodeFromJsonElement(
+            MapSerializer(String.serializer(), serializer),
+            readJsonElement(reader),
+        )
+
+    private fun <T> decodeList(reader: JsonReader, serializer: KSerializer<T>): List<T> =
+        json.decodeFromJsonElement(
+            ListSerializer(serializer),
+            readJsonElement(reader),
+        )
+
+    /** Превращает текущий JSON-токен в дерево. Используется только для небольших секций. */
+    private fun readJsonElement(reader: JsonReader): JsonElement = when (reader.peek()) {
+        JsonToken.BEGIN_OBJECT -> {
+            val map = LinkedHashMap<String, JsonElement>()
+            reader.beginObject()
+            while (reader.hasNext()) map[reader.nextName()] = readJsonElement(reader)
+            reader.endObject()
+            JsonObject(map)
+        }
+        JsonToken.BEGIN_ARRAY -> {
+            val list = mutableListOf<JsonElement>()
+            reader.beginArray()
+            while (reader.hasNext()) list += readJsonElement(reader)
+            reader.endArray()
+            JsonArray(list)
+        }
+        JsonToken.STRING -> JsonPrimitive(reader.nextString())
+        JsonToken.NUMBER -> {
+            val raw = reader.nextString()
+            raw.toLongOrNull()?.let { JsonPrimitive(it) } ?: JsonPrimitive(raw.toDouble())
+        }
+        JsonToken.BOOLEAN -> JsonPrimitive(reader.nextBoolean())
+        JsonToken.NULL -> {
+            reader.nextNull()
+            JsonNull
+        }
+        else -> {
+            reader.skipValue()
+            JsonNull
         }
     }
 
@@ -632,39 +1073,202 @@ class FckCensorEngine(
         )
     }
 
-    /** Экспорт локального конфига в общем с десктопом формате. */
-    fun exportConfig(): File {
-        val file = File(SettingsStore.configDir(context), "fckcensor-config-export.json")
+    /**
+     * Экспорт локального конфига в общем с десктопом формате.
+     *
+     * По умолчанию аудио не встраивается: конфиг содержит все записи треков,
+     * названия, обложки и правила, занимает килобайты и сохраняется мгновенно.
+     * [includeAudio] = true добавляет аудио в base64 — файл получается на
+     * сотни мегабайт (полностью переносимый бэкап).
+     *
+     * Пишем потоково и периодически сбрасываем буфер, чтобы SAF-файл не
+     * выглядел как «0 байт» во время долгого экспорта.
+     */
+    suspend fun exportConfigTo(
+        output: OutputStream,
+        includeAudio: Boolean = false,
+        onProgress: ((Long) -> Unit)? = null,
+    ) = withContext(Dispatchers.IO) {
         val local = _tables.value
-
-        val desktopTracks = local.tracks.mapNotNull { record ->
-            val data = record.fileName?.let { name ->
-                val audio = File(SettingsStore.replacementsDir(context), name)
-                if (!audio.exists()) null
-                else DesktopSerializedFile(
-                    fckCensorFile = true,
-                    kind = "file",
-                    name = audio.name,
-                    type = "audio/mpeg",
-                    data = android.util.Base64.encodeToString(audio.readBytes(), android.util.Base64.NO_WRAP),
-                )
-            }
-            DesktopTrackRecord(id = record.id, data = data, priority = record.priority)
-        }
-
-        val payload = DesktopConfigFile(
-            format = LocalConfigFile.FORMAT,
-            version = 1,
-            tables = DesktopTables(
-                tracks = desktopTracks,
-                track_spoofs = local.track_spoofs,
-                album_spoofs = local.album_spoofs,
-                artists_spoofs = local.artists_spoofs,
-                artists_insertions = local.artists_insertions,
-            ),
+        val writer = android.util.JsonWriter(
+            java.io.BufferedWriter(OutputStreamWriter(output, java.nio.charset.StandardCharsets.UTF_8)),
         )
-        file.writeText(json.encodeToString(DesktopConfigFile.serializer(), payload))
-        return file
+        writer.setIndent("  ")
+        writer.beginObject()
+        writer.name("format").value(LocalConfigFile.FORMAT)
+        writer.name("version").value(1)
+        writer.name("app").value("FckCensor")
+        writer.name("addonVersion").value("android")
+        writer.name("exportedAt").value(
+            SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date()),
+        )
+        writer.name("tables").beginObject()
+        // Сразу отдаём заголовок в файл: даже долгий экспорт с аудио больше
+        // не выглядит как пустой файл в проводнике.
+        writer.flush()
+
+        // Аудио-подмены: по одному файлу за раз.
+        writer.name("tracks").beginArray()
+        var audioBytes = 0L
+        for (record in local.tracks) {
+            val audio = record.fileName
+                ?.let { File(SettingsStore.replacementsDir(context), it) }
+                ?.takeIf { it.exists() }
+            writer.beginObject()
+            writer.name("id").value(record.id)
+            writer.name("priority").value(record.priority)
+            record.fileName?.let { writer.name("fileName").value(it) }
+            if (includeAudio && audio != null) {
+                val bytes = audio.readBytes()
+                writer.name("data").beginObject()
+                writer.name("__fckCensorFile").value(true)
+                writer.name("kind").value("file")
+                writer.name("name").value(audio.name)
+                writer.name("type").value(audioMime(audio.name))
+                writer.name("data").value(
+                    android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                )
+                writer.endObject()
+                audioBytes += bytes.size
+                onProgress?.invoke(audioBytes)
+                // Отдаём очередной трек в поток, чтобы проводник видел рост файла.
+                writer.flush()
+            }
+            writer.endObject()
+        }
+        writer.endArray()
+
+        writer.name("track_spoofs").beginObject()
+        for ((id, spoof) in local.track_spoofs) {
+            writer.name(id)
+            writeJsonElement(writer, json.encodeToJsonElement(LocalTrackSpoof.serializer(), spoof))
+        }
+        writer.endObject()
+
+        writer.name("album_spoofs").beginObject()
+        for ((id, spoof) in local.album_spoofs) {
+            writer.name(id)
+            writeJsonElement(writer, json.encodeToJsonElement(LocalAlbumSpoof.serializer(), spoof))
+        }
+        writer.endObject()
+
+        writer.name("artists_spoofs").beginObject()
+        for ((id, spoof) in local.artists_spoofs) {
+            writer.name(id)
+            writeJsonElement(writer, json.encodeToJsonElement(LocalArtistSpoof.serializer(), spoof))
+        }
+        writer.endObject()
+
+        writer.name("artists_insertions").beginObject()
+        for ((id, insertions) in local.artists_insertions) {
+            writer.name(id)
+            writeJsonElement(writer, json.encodeToJsonElement(ArtistInsertions.serializer(), insertions))
+        }
+        writer.endObject()
+
+        // Обложки подмен: встраиваем файл, чтобы конфиг был переносимым.
+        writer.name("cover_data").beginObject()
+        for ((id, spoof) in local.track_spoofs) {
+            val file = replacementFile(spoof.coverUri) ?: continue
+            if (!file.exists()) continue
+            writer.name(id).beginObject()
+            writer.name("__fckCensorFile").value(true)
+            writer.name("kind").value("file")
+            writer.name("name").value(file.name)
+            writer.name("type").value(coverMime(file.name))
+            writer.name("data").value(
+                android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP),
+            )
+            writer.endObject()
+        }
+        writer.endObject()
+
+        writer.name("desktop_rules").beginArray()
+        for (rule in local.desktop_rules) {
+            writeJsonElement(writer, json.encodeToJsonElement(DesktopTrackRule.serializer(), rule))
+        }
+        writer.endArray()
+
+        writer.endObject() // tables
+
+        // Понятная человеку сводка: что и на что заменено.
+        writer.name("replacements").beginArray()
+        for ((id, spoof) in local.track_spoofs) {
+            if (!spoof.hasReplacement) continue
+            writer.beginObject()
+            writer.name("id").value(id)
+            spoof.title?.let { writer.name("title").value(it) }
+            spoof.originalTitle?.let { writer.name("originalTitle").value(it) }
+            spoof.coverUri?.let {
+                writer.name("cover").value(replacementFile(it)?.name ?: it)
+            }
+            spoof.originalCoverUri?.let { writer.name("originalCover").value(it) }
+            spoof.artists?.let { artists ->
+                writer.name("artists").beginArray()
+                for (a in artists) writer.value(a.name)
+                writer.endArray()
+            }
+            writer.endObject()
+        }
+        writer.endArray()
+
+        writer.endObject()
+        writer.flush()
+    }
+
+    private fun writeJsonElement(writer: android.util.JsonWriter, element: JsonElement) {
+        when (element) {
+            is JsonNull -> writer.nullValue()
+            is JsonObject -> {
+                writer.beginObject()
+                for ((key, value) in element) {
+                    writer.name(key)
+                    writeJsonElement(writer, value)
+                }
+                writer.endObject()
+            }
+            is JsonArray -> {
+                writer.beginArray()
+                for (item in element) writeJsonElement(writer, item)
+                writer.endArray()
+            }
+            is JsonPrimitive -> {
+                if (element.isString) {
+                    writer.value(element.content)
+                } else {
+                    val content = element.content
+                    when {
+                        content == "true" || content == "false" -> writer.value(content.toBoolean())
+                        content.toLongOrNull() != null -> writer.value(content.toLong())
+                        content.toDoubleOrNull() != null -> writer.value(content.toDouble())
+                        else -> writer.value(content)
+                    }
+                }
+            }
+        }
+    }
+
+    /** Файл локальной подмены по `file:` URI (только внутри папки replacements). */
+    private fun replacementFile(uri: String?): File? {
+        if (uri == null || !uri.startsWith("file:")) return null
+        val path = runCatching { Uri.parse(uri).path }.getOrNull() ?: return null
+        val file = File(path)
+        return if (file.parentFile == SettingsStore.replacementsDir(context)) file else null
+    }
+
+    private fun audioMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "flac" -> "audio/flac"
+        "m4a", "mp4" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg" -> "audio/ogg"
+        "wav" -> "audio/wav"
+        else -> "audio/mpeg"
+    }
+
+    private fun coverMime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        else -> "image/jpeg"
     }
 
     companion object {

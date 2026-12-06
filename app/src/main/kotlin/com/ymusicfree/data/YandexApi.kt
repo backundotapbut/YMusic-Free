@@ -61,6 +61,10 @@ data class RotorSessionResult(
     val tracks: List<Track> = emptyList(),
     val terminated: Boolean = false,
     val unknownSession: Boolean = false,
+    /** Какие seeds сервер реально принял (для диагностики волны по плейлисту). */
+    val acceptedSeeds: List<String> = emptyList(),
+    /** Описание выбранной модели волны, если сервер его вернул. */
+    val descriptionSeed: String? = null,
 )
 
 /** История/очередь трека в плейлисте. */
@@ -306,6 +310,9 @@ class YandexApi(
         repeat(attempts) { index ->
             try {
                 return block()
+            } catch (error: HttpError) {
+                // 4xx — ответ сервера, а не сбой сети. Повтор ничего не изменит.
+                throw error
             } catch (error: IOException) {
                 lastError = error
                 if (index == attempts - 1) return null
@@ -331,6 +338,21 @@ class YandexApi(
         val result = get("/account/status") ?: return false
         result.optJSONObject("account") != null
     }.getOrDefault(false)
+
+    /**
+     * Быстрая проверка соединения без побочных эффектов.
+     *
+     * В отличие от [checkConnection] не дергает onConnectionLost/Alive и не
+     * делает четыре повтора: короткий таймаут нужен, чтобы отличить медленную
+     * сеть «E» от рабочей, не переводя приложение в офлайн по одному сбою.
+     */
+    suspend fun probeConnection(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            Http.probeClient.newCall(request("$baseUrl/account/status").build()).execute().use { response ->
+                response.isSuccessful
+            }
+        }.getOrDefault(false)
+    }
 
     // ── Моя волна ─────────────────────────────────────────────────────
 
@@ -465,13 +487,32 @@ class YandexApi(
             val trackObj = item.optJSONObject("track") ?: return@mapNotNull null
             decode(trackObj, Track.serializer()) ?: lenientTrack(trackObj)
         }
+        val seedsArray = obj.optJSONArray("acceptedSeeds")
+        val acceptedSeeds = (0 until (seedsArray?.length() ?: 0)).mapNotNull { index ->
+            rotorSeedString(seedsArray?.optJSONObject(index))
+                ?: (seedsArray?.opt(index) as? String)?.takeIf { it.isNotBlank() }
+        }
         return RotorSessionResult(
             radioSessionId = obj.optString("radioSessionId"),
             batchId = obj.optString("batchId"),
             tracks = tracks,
             terminated = obj.optBoolean("terminated", false),
             unknownSession = obj.optBoolean("unknownSession", false),
+            acceptedSeeds = acceptedSeeds,
+            descriptionSeed = rotorSeedString(obj.optJSONObject("descriptionSeed")),
         )
+    }
+
+    /**
+     * Сид ротор-сессии приходит объектом `{type, tag, value}`.
+     * В строку он собирается как `type:tag`, например `playlist:123_7`.
+     */
+    private fun rotorSeedString(seed: JSONObject?): String? {
+        if (seed == null) return null
+        seed.optString("seed").takeIf { it.isNotBlank() }?.let { return it }
+        val type = seed.optString("type")
+        val tag = seed.optString("tag")
+        return if (type.isNotBlank() && tag.isNotBlank()) "$type:$tag" else null
     }
 
     private fun isoNow(): String = java.time.Instant.now().toString()
@@ -609,7 +650,71 @@ class YandexApi(
         post("/users/$uid/likes/tracks/add", form = mapOf("track-id" to trackId.toString())) != null
 
     suspend fun unlikeTrack(trackId: Long, uid: Long): Boolean =
-        post("/users/$uid/likes/tracks/remove?track-id=$trackId", noBody = true) != null
+        post("/users/$uid/likes/tracks/remove", form = mapOf("track-ids" to trackId.toString())) != null
+
+    /**
+     * Дизлайк трека.
+     *
+     * Официальный API принимает пакетный вариант `add-multiple` с параметром
+     * `track-ids`. Старый одиночный `add?track-id=...` оставлен запасным путём
+     * на случай, если сервер снова поменяет маршрут.
+     */
+    suspend fun dislikeTrack(trackId: Long, uid: Long): Boolean {
+        val multiple = post(
+            "/users/$uid/dislikes/tracks/add-multiple",
+            form = mapOf("track-ids" to trackId.toString()),
+        )
+        if (multiple != null) return true
+        return post(
+            "/users/$uid/dislikes/tracks/add",
+            form = mapOf("track-id" to trackId.toString()),
+        ) != null
+    }
+
+    /** Снимает дизлайк трека. */
+    suspend fun undislikeTrack(trackId: Long, uid: Long): Boolean {
+        val multiple = post(
+            "/users/$uid/dislikes/tracks/remove",
+            form = mapOf("track-ids" to trackId.toString()),
+        )
+        if (multiple != null) return true
+        return post(
+            "/users/$uid/dislikes/tracks/remove",
+            params = mapOf("track-id" to trackId.toString()),
+        ) != null
+    }
+
+    /**
+     * Идентификаторы дизлайкнутых треков.
+     *
+     * Ответ, как и у лайков: `{"library":{"tracks":[{"id":"123","albumId":"456"}]}}`.
+     * Параметр `if_modified_since_revision=0` просит сервер отдать весь список.
+     */
+    suspend fun dislikedTrackIds(uid: Long): List<Long> = withContext(Dispatchers.IO) {
+        val result = get(
+            "/users/$uid/dislikes/tracks",
+            mapOf("if_modified_since_revision" to "0"),
+        ) ?: return@withContext emptyList()
+        val array = result.optJSONObject("library")?.optJSONArray("tracks")
+            ?: return@withContext emptyList()
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            item.optString("id").toLongOrNull() ?: item.optLong("id").takeIf { it != 0L }
+        }
+    }
+
+    /** Все id дизлайкнутых треков (сервер отдаёт список целиком). */
+    suspend fun allDislikedTrackIds(uid: Long): List<Long> = dislikedTrackIds(uid)
+
+    /** Полные треки «Мои дизлайки» по конкретным ID. */
+    suspend fun dislikedTracksByIds(uid: Long, ids: List<Long>): List<Track> {
+        if (ids.isEmpty()) return emptyList()
+        val byId = mutableMapOf<Long, Track>()
+        ids.chunked(50).forEach { chunk ->
+            runCatching { tracks(chunk) }.getOrDefault(emptyList()).forEach { byId[it.id] = it }
+        }
+        return ids.mapNotNull { byId[it] }
+    }
 
     /**
      * Идентификаторы лайкнутых треков с пагинацией.
@@ -994,6 +1099,12 @@ class YandexApi(
         /** Обложки Яндекса приходят с шаблоном `%%` вместо размера. */
         fun coverUrl(uri: String?, size: Int = 400): String? {
             if (uri.isNullOrBlank()) return null
+            // Локальные подмены (file:, content:, data:) отдаём как есть:
+            // раньше к ним приклеивался https://, и Coil не мог загрузить картинку.
+            // Внимание: File.toURI() даёт "file:/data/..." с одним слэшем.
+            if (uri.startsWith("file:") || uri.startsWith("content:") || uri.startsWith("data:")) {
+                return uri
+            }
             val normalized = if (uri.startsWith("http")) uri else "https://$uri"
             return normalized.replace("%%", "${size}x$size")
         }

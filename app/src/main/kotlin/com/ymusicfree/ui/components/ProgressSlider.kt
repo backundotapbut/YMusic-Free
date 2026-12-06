@@ -62,12 +62,18 @@ fun ProgressSlider(
                 if (!enabled) return@pointerInput
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    // Поглощаем нажатие, иначе родительский clickable
+                    // (сворачивание полноэкранного плеера) закроет его при отпускании.
+                    down.consume()
                     dragging = true
                     dragFraction = (down.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) break
+                        if (!change.pressed) {
+                            change.consume()
+                            break
+                        }
                         dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                         change.consume()
                     }

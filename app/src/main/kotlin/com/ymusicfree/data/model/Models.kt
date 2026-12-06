@@ -142,11 +142,21 @@ data class Playlist(
     val isLiked: Boolean
         get() = kind == LIKED_KIND
 
+    /** Служебный флаг для виртуального плейлиста «Мои дизлайки». */
+    val isDisliked: Boolean
+        get() = kind == DISLIKED_KIND
+
+    /** Виртуальный плейлист (лайки, дизлайки, скачанное) — его нельзя удалить/изменить на сервере. */
+    val isVirtual: Boolean
+        get() = kind < 0L
+
     companion object {
         /** Отрицательный kind не пересекается с реальными плейлистами Яндекса. */
         const val LIKED_KIND = -1L
         /** Виртуальный плейлист «Скачанные». */
         const val DOWNLOADS_KIND = -2L
+        /** Виртуальный плейлист «Мои дизлайки». */
+        const val DISLIKED_KIND = -3L
     }
 }
 
@@ -212,6 +222,7 @@ data class SearchBundle(
 enum class QueueKind {
     WAVE,
     LIKED,
+    DISLIKED,
     PLAYLIST,
     ALBUM,
     ARTIST,

@@ -1,10 +1,12 @@
 package com.ymusicfree.data
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -35,6 +37,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 /**
  * Слой воспроизведения: очередь волны, плейлисты, альбомы, исполнители, скачанное.
@@ -100,6 +103,9 @@ class MusicRepository(
     private val _likedIds = MutableStateFlow<Set<Long>>(emptySet())
     val likedIds: StateFlow<Set<Long>> = _likedIds.asStateFlow()
 
+    private val _dislikedIds = MutableStateFlow<Set<Long>>(emptySet())
+    val dislikedIds: StateFlow<Set<Long>> = _dislikedIds.asStateFlow()
+
     private val _lyrics = MutableStateFlow<Lyrics?>(null)
     val lyrics: StateFlow<Lyrics?> = _lyrics.asStateFlow()
 
@@ -114,6 +120,10 @@ class MusicRepository(
 
     private val _shuffleEnabled = MutableStateFlow(false)
     val shuffleEnabled: StateFlow<Boolean> = _shuffleEnabled.asStateFlow()
+
+    /** Режим повтора: 0 — выкл, 1 — очередь, 2 — трек. */
+    private val _repeatMode = MutableStateFlow(0)
+    val repeatMode: StateFlow<Int> = _repeatMode.asStateFlow()
 
     /** Оригинальный порядок треков до перемешивания (для корректного shuffle). */
     private var _originalTracks: List<Track> = emptyList()
@@ -136,6 +146,8 @@ class MusicRepository(
     /** Seeds активной сессии и флаг «настройки менялись» для перезапуска. */
     private var lastWaveSeeds: List<String> = emptyList()
     private var waveSettingsDirty = false
+    /** Поле `from` для feedback: зависит от источника волны (плейлист/трек/моя). */
+    private var waveFrom: String = SESSION_FROM
     var uid: Long? = null
     private var seenIds: MutableSet<Long> = mutableSetOf()
     private var radioStartedSent = false
@@ -151,6 +163,15 @@ class MusicRepository(
     private var queueRestored = false
     private var resolvingPlaceholder = false
     private var lastSnapshotAt = 0L
+
+    // ── Диагностика/защита от ложного офлайна ──────────────────────────
+    /** До какого момента не переводим в офлайн: текущий трек уже скачан. */
+    private var playbackGraceUntilMs = 0L
+    /** Счётчик сетевых сбоев подряд, чтобы не уходить в офлайн с первого. */
+    private var connectionFailures = 0
+    private var lastConnectionFailureAt = 0L
+    /** Результаты фоновых проверок доступности Яндекса. */
+    private var probeFailures = 0
 
     /** id треков, которые реально попали в плейлист плеера (порядок сохранён). */
     private val _addedIds = MutableStateFlow<List<Long>>(emptyList())
@@ -182,14 +203,27 @@ class MusicRepository(
                 delay(350)
             }
         }
-        // Пока в автоматическом офлайне (не ручном), периодически проверяем,
-        // не вернулось ли соединение с Яндексом, чтобы убрать ложный «нет связи».
+        // Периодическая проверка реальной доступности Яндекса.
+        //
+        // В офлайне ждём возврата сети. В онлайне проверяем соединение во время
+        // воспроизведения: слабая сеть «E» может выглядеть валидной для Android,
+        // но не пропускать запросы. Два провала подряд переводят в офлайн.
         scope.launch {
             while (true) {
-                delay(30_000)
-                if (!_manualOffline.value && _isOffline.value && checkYandexConnectivity()) {
-                    _isOffline.value = false
-                    handleNetworkRestored()
+                delay(20_000)
+                if (_manualOffline.value) continue
+                if (_isOffline.value) {
+                    if (api.probeConnection()) {
+                        _isOffline.value = false
+                        handleNetworkRestored()
+                    }
+                } else if (player.isPlaying && !inPlaybackGrace()) {
+                    if (api.probeConnection()) {
+                        probeFailures = 0
+                    } else {
+                        probeFailures++
+                        if (probeFailures >= 2) enterOffline("фоновая проверка сети")
+                    }
                 }
             }
         }
@@ -230,6 +264,7 @@ class MusicRepository(
         usingSession = false
         lastWaveSeeds = seeds
         waveSettingsDirty = false
+        waveFrom = SESSION_FROM
         // Волна не восстанавливается при следующем запуске.
         cache.clearQueue()
         _isLoading.value = true
@@ -392,6 +427,42 @@ class MusicRepository(
         }
     }
 
+    /** Воспроизведение «Мои дизлайки». */
+    suspend fun playDisliked(startIndex: Int = 0) {
+        _isLoading.value = true
+        try {
+            val id = uid ?: runCatching { api.accountUid() }.getOrNull()?.also { uid = it }
+                ?: return onError("нужен вход в аккаунт")
+            val ids = dislikedIdsOrdered(refresh = !realOffline.value)
+            if (ids.isEmpty()) return onError("нет дизлайкнутых треков")
+            val wantedIds = if (_shuffleEnabled.value) ids else ids.take(50)
+            val cached = cache.dislikedTracks().associateBy { it.id }
+            val tracks = if (realOffline.value) {
+                wantedIds.mapNotNull { cached[it] }
+            } else {
+                val fetched = runCatching { api.dislikedTracksByIds(id, wantedIds) }
+                    .getOrDefault(emptyList())
+                val byId = fetched.associateBy { it.id }
+                val merged = wantedIds.mapNotNull { byId[it] ?: cached[it] }
+                if (merged.isNotEmpty()) cache.mergeDislikedTracks(merged)
+                merged
+            }
+            if (tracks.isEmpty()) {
+                return onError(if (realOffline.value) "дизлайкнутые треки не скачаны" else "нет дизлайкнутых треков")
+            }
+            waveActive = false
+            _queueSource.value = QueueSource(
+                kind = QueueKind.DISLIKED,
+                title = "Мои дизлайки",
+                subtitle = "${ids.size} треков",
+                coverUri = tracks.firstOrNull()?.cover,
+            )
+            setPlaylist(tracks, startIndex)
+        } finally {
+            _isLoading.value = false
+        }
+    }
+
     /** Ставит трек сразу после текущего. Ссылка резолвится в фоне при переходе. */
     suspend fun playNext(track: Track) {
         if (player.mediaItemCount == 0) {
@@ -430,7 +501,15 @@ class MusicRepository(
         _addedIds.value = _addedIds.value + track.id
     }
 
-    /** Запуск волны на основе плейлиста: используется kind+uid как seed станции. */
+    /**
+     * Запуск волны на основе плейлиста.
+     *
+     * Официальный API описывает станцию сущности как `<type>:<id>`, то есть
+     * для плейлиста это `playlist:<kind>`. Раньше мы отправляли
+     * `playlist:<kind>:<uid>`, и сервер молча игнорировал seed — волна
+     * получалась обычной или пустой. Пробуем канонический вариант первым,
+     * а формы с uid оставляем запасными для чужих плейлистов.
+     */
     suspend fun startWaveFromPlaylist(kind: Long, uid: Long, title: String, coverUri: String?) {
         forgetPreviousTrack()
         waveActive = true
@@ -442,13 +521,69 @@ class MusicRepository(
         usingSession = false
         lastWaveSeeds = emptyList()
         waveSettingsDirty = false
+        waveFrom = if (uid != 0L) {
+            "desktop-radio-playlist-${uid}_$kind-default"
+        } else {
+            SESSION_FROM
+        }
         cache.clearQueue()
         _isLoading.value = true
         try {
-            station = "playlist:$kind:$uid"
-            val batch = api.stationTracks(station) ?: return onError("не удалось получить волну по плейлисту")
-            batchId = batch.batchId
-            val tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
+            val candidates = buildList {
+                // Официальный клиент (HAR) использует `playlist:<uid>_<kind>`.
+                if (uid != 0L) add("playlist:${uid}_$kind")
+                add("playlist:$kind")
+                if (uid != 0L) {
+                    add("playlist:$uid:$kind")
+                    add("playlist:$kind:$uid")
+                }
+            }
+            var session: com.ymusicfree.data.RotorSessionResult? = null
+            for (candidate in candidates) {
+                val attempt = runCatching { api.createWaveSession(listOf(candidate)) }.getOrNull()
+                Log.d(
+                    TAG,
+                    "wave playlist seed=$candidate session=${attempt?.radioSessionId} " +
+                        "tracks=${attempt?.tracks?.size} accepted=${attempt?.acceptedSeeds} " +
+                        "desc=${attempt?.descriptionSeed}",
+                )
+                val seedAccepted = attempt != null && (
+                    attempt.acceptedSeeds.isEmpty() || attempt.acceptedSeeds.any { it == candidate }
+                    )
+                if (attempt != null && seedAccepted &&
+                    attempt.radioSessionId.isNotBlank() && attempt.tracks.isNotEmpty()
+                ) {
+                    session = attempt
+                    station = candidate
+                    break
+                }
+            }
+            val tracks: List<Track>
+            if (session != null) {
+                radioSessionId = session.radioSessionId
+                usingSession = true
+                batchId = session.batchId
+                tracks = session.tracks.filter { seenIds.add(it.id) }
+                rememberTrackBatch(tracks, session.batchId)
+            } else {
+                // Fallback на старую станцию, если ротор-сессия недоступна.
+                var batch: StationTracksResult? = null
+                for (candidate in candidates) {
+                    val attempt = api.stationTracks(candidate)
+                    Log.d(
+                        TAG,
+                        "wave playlist station=$candidate tracks=${attempt?.sequence?.size}",
+                    )
+                    if (attempt != null && attempt.sequence.isNotEmpty()) {
+                        batch = attempt
+                        station = candidate
+                        break
+                    }
+                }
+                if (batch == null) return onError("не удалось получить волну по плейлисту")
+                batchId = batch.batchId
+                tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
+            }
             if (tracks.isEmpty()) return onError("волна по плейлисту вернула пустую очередь")
             _shuffleEnabled.value = false
             _originalTracks = emptyList()
@@ -465,7 +600,7 @@ class MusicRepository(
         }
     }
 
-    /** Запуск волны на основе одного трека: используется track:id как seed станции. */
+    /** Запуск волны на основе одного трека: используется track:id как seed ротор-сессии. */
     suspend fun startWaveFromTrack(trackId: Long, trackTitle: String, coverUri: String?) {
         forgetPreviousTrack()
         waveActive = true
@@ -477,13 +612,26 @@ class MusicRepository(
         usingSession = false
         lastWaveSeeds = emptyList()
         waveSettingsDirty = false
+        waveFrom = "desktop-radio-track-$trackId-default"
         cache.clearQueue()
         _isLoading.value = true
         try {
             station = "track:$trackId"
-            val batch = api.stationTracks(station) ?: return onError("не удалось получить волну по треку")
-            batchId = batch.batchId
-            val tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
+            val seed = "track:$trackId"
+            val session = runCatching { api.createWaveSession(listOf(seed)) }.getOrNull()
+            val tracks: List<Track>
+            if (session != null && session.radioSessionId.isNotBlank() && session.tracks.isNotEmpty()) {
+                radioSessionId = session.radioSessionId
+                usingSession = true
+                batchId = session.batchId
+                tracks = session.tracks.filter { seenIds.add(it.id) }
+                rememberTrackBatch(tracks, session.batchId)
+            } else {
+                // Fallback на старую станцию, если ротор-сессия недоступна.
+                val batch = api.stationTracks(station) ?: return onError("не удалось получить волну по треку")
+                batchId = batch.batchId
+                tracks = batch.sequence.mapNotNull { it.track }.filter { seenIds.add(it.id) }
+            }
             if (tracks.isEmpty()) return onError("волна по треку вернула пустую очередь")
             _shuffleEnabled.value = false
             _originalTracks = emptyList()
@@ -550,13 +698,14 @@ class MusicRepository(
             player.setMediaItems(items)
             // Один трек — перемешивать нечего.
             player.shuffleModeEnabled = false
+            applyPlayerRepeatMode()
             player.prepare()
             player.seekTo(0, 0)
             player.play()
             ensureService()
             _currentIndex.value = 0
             _currentTrack.value = track
-            _durationMs.value = track.durationMs
+            applyTrackDuration(track)
             saveQueueSnapshot()
         } finally {
             _isLoading.value = false
@@ -673,6 +822,7 @@ class MusicRepository(
         player.setMediaItems(items)
         // Всегда false: порядок очереди задаём сами через `queue`.
         player.shuffleModeEnabled = false
+        applyPlayerRepeatMode()
         player.prepare()
         player.seekTo(safeStart.coerceIn(0, items.lastIndex), 0)
         player.play()
@@ -681,7 +831,7 @@ class MusicRepository(
         _currentTrack.value = addedTracks.getOrNull(player.currentMediaItemIndex)
             ?: addedTracks.getOrNull(safeStart)
             ?: addedTracks.firstOrNull()
-        _durationMs.value = _currentTrack.value?.durationMs ?: 0L
+        applyTrackDuration(_currentTrack.value)
         saveQueueSnapshot()
 
         // Лениво резолвим URL для грядущих треков (не блокируем старт).
@@ -748,12 +898,60 @@ class MusicRepository(
      * Применяет подмену метаданных к треку.
      * Возвращает тот же трек, если спуфа нет.
      */
-    private fun spoofed(track: Track): Track = censor.spoofTrack(track) ?: track
+    fun spoofed(track: Track): Track = censor.spoofTrack(track) ?: track
+
+    /**
+     * Выставляет длительность трека для UI.
+     *
+     * У удалённых треков и локальных подмен `durationMs` часто равен 0, а
+     * ExoPlayer не всегда знает длительность (например, для ADTS AAC).
+     * В таком случае читаем её из локального файла через MediaMetadataRetriever.
+     */
+    private fun applyTrackDuration(track: Track?) {
+        val known = track?.durationMs ?: 0L
+        if (known > 0) {
+            _durationMs.value = known
+            return
+        }
+        _durationMs.value = 0L
+        val id = track?.id ?: return
+        scope.launch {
+            val ms = localDurationMs(id) ?: return@launch
+            if (currentTrackId() == id) {
+                _durationMs.value = ms
+                Log.d(TAG, "local duration for $id: ${ms}ms")
+            }
+        }
+    }
+
+    private suspend fun localDurationMs(trackId: Long): Long? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        val url = censor.localFileUrl(trackId) ?: return@withContext null
+        val path = Uri.parse(url).path ?: return@withContext null
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(path)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0 }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
 
     private fun placeholderUrl(trackId: Long): String = "placeholder://track/$trackId"
 
-    private fun mediaItem(url: String, track: Track): MediaItem =
-        MediaItem.Builder()
+    private fun mediaItem(url: String, track: Track): MediaItem {
+        val coverUri = track.cover?.let { coverId ->
+            val coverUrl = YandexApi.coverUrl(coverId)
+            // Сначала ищем локально кэшированную обложку, чтобы медиа-уведомление
+            // и фон полноэкранного плеера не качали её повторно.
+            val localFile = File(context.cacheDir, "import/cover_${track.id}.jpg")
+            if (localFile.exists()) Uri.fromFile(localFile) else Uri.parse(coverUrl)
+        }
+
+        return MediaItem.Builder()
             .setUri(url)
             .setTag(track.id)
             .setMediaMetadata(
@@ -761,12 +959,13 @@ class MusicRepository(
                     .setTitle(track.title)
                     .setArtist(track.artistNames)
                     .setAlbumTitle(track.albumTitle)
-                    .setArtworkUri(track.cover?.let { android.net.Uri.parse(YandexApi.coverUrl(it)) })
+                    .setArtworkUri(coverUri)
                     .setIsBrowsable(false)
                     .setIsPlayable(true)
                     .build(),
             )
             .build()
+    }
 
     /** Трек, который проигрывается сейчас. */
     fun currentTrackId(): Long? =
@@ -817,12 +1016,13 @@ class MusicRepository(
         player.setMediaItems(items, index, _positionMs.value.coerceAtLeast(0))
         // Порядок уже задан вручную; Media3 shuffle не используем.
         player.shuffleModeEnabled = false
+        applyPlayerRepeatMode()
         player.prepare()
         player.play()
         ensureService()
         _currentIndex.value = index
         _currentTrack.value = spoofed(track)
-        _durationMs.value = track.durationMs
+        applyTrackDuration(track)
     }
 
     /** Резолвит текущий placeholder и продолжает воспроизведение. */
@@ -846,20 +1046,38 @@ class MusicRepository(
         }
     }
 
+    /**
+     * Длительность для перемотки: ExoPlayer не знает длительность некоторых
+     * локальных файлов (ADTS AAC), поэтому берём значение, посчитанное по файлу.
+     */
+    private fun playbackDurationMs(): Long {
+        val playerDuration = player.duration
+        if (playerDuration > 0) return playerDuration
+        return _durationMs.value.takeIf { it > 0 }
+            ?: _currentTrack.value?.durationMs?.takeIf { it > 0 }
+            ?: 0L
+    }
+
     fun seekTo(positionMs: Long) {
         if (player.mediaItemCount == 0) {
             val max = _currentTrack.value?.durationMs ?: 0L
             _positionMs.value = positionMs.coerceIn(0, max.coerceAtLeast(0))
             return
         }
-        val target = positionMs.coerceIn(0, player.duration.coerceAtLeast(0))
+        val max = playbackDurationMs()
+        val target = if (max > 0) {
+            positionMs.coerceIn(0, max)
+        } else {
+            positionMs.coerceAtLeast(0)
+        }
         player.seekTo(target)
         _positionMs.value = target
     }
 
     fun seekBy(deltaMs: Long) {
-        val max = if (player.mediaItemCount > 0) player.duration.coerceAtLeast(0) else _currentTrack.value?.durationMs ?: 0L
-        val target = (player.currentPosition + deltaMs).coerceIn(0, max)
+        val max = playbackDurationMs()
+        val raw = player.currentPosition + deltaMs
+        val target = if (max > 0) raw.coerceIn(0, max) else raw.coerceAtLeast(0)
         seekTo(target)
     }
 
@@ -899,7 +1117,7 @@ class MusicRepository(
         }
         _currentIndex.value = target
         _currentTrack.value = spoofed(tracks[target])
-        _durationMs.value = tracks[target].durationMs
+        applyTrackDuration(tracks[target])
         _positionMs.value = 0
         scope.launch { playCurrentFromState() }
     }
@@ -912,6 +1130,30 @@ class MusicRepository(
 
     fun toggleShuffle() {
         setShuffleState(!_shuffleEnabled.value)
+    }
+
+    fun toggleRepeat() {
+        val next = (_repeatMode.value + 1) % 3
+        _repeatMode.value = next
+        applyPlayerRepeatMode()
+        saveQueueSnapshot()
+    }
+
+    /**
+     * Повтор на уровне плеера: иначе ExoPlayer просто переходит к следующему
+     * треку, и режим «повтор трека» работает только в конце очереди.
+     */
+    private fun applyPlayerRepeatMode() {
+        player.repeatMode = if (waveActive) {
+            // Волна продлевается сама, ей не нужен повтор очереди.
+            Player.REPEAT_MODE_OFF
+        } else {
+            when (_repeatMode.value) {
+                1 -> Player.REPEAT_MODE_ALL
+                2 -> Player.REPEAT_MODE_ONE
+                else -> Player.REPEAT_MODE_OFF
+            }
+        }
     }
 
     /**
@@ -974,12 +1216,12 @@ class MusicRepository(
         if (wasPlaying) player.play() else player.pause()
         _currentIndex.value = newIndex
         _currentTrack.value = spoofed(target[newIndex])
-        _durationMs.value = target[newIndex].durationMs
+        applyTrackDuration(target[newIndex])
         _positionMs.value = currentPosition
         saveQueueSnapshot()
     }
 
-    // ── Лайки ──────────────────────────────────────────────────────────
+    // ── Лайки / дизлайки ───────────────────────────────────────────────
 
     /** Загружает id лайкнутых треков с сервера. Вызывается при инициализации и после входа. */
     suspend fun loadLikedIds() {
@@ -994,12 +1236,29 @@ class MusicRepository(
         cache.saveLikedIds(fetched)
     }
 
-    suspend fun refreshLikedIds() = loadLikedIds()
+    /** Загружает id дизлайкнутых треков с сервера. */
+    suspend fun loadDislikedIds() {
+        if (realOffline.value) {
+            val cached = cache.dislikedIds()
+            if (cached.isNotEmpty()) _dislikedIds.value = cached.toSet()
+            return
+        }
+        val id = uid ?: runCatching { api.accountUid() }.getOrNull()?.also { uid = it } ?: return
+        val fetched = runCatching { api.allDislikedTrackIds(id) }.getOrNull() ?: return
+        _dislikedIds.value = fetched.toSet()
+        cache.saveDislikedIds(fetched)
+    }
+
+    suspend fun refreshLikedIds() {
+        loadLikedIds()
+        loadDislikedIds()
+    }
 
     /** Сбрасывает всё, что привязано к аккаунту (при выходе). */
     fun clearAccountState() {
         uid = null
         _likedIds.value = emptySet()
+        _dislikedIds.value = emptySet()
         _lyrics.value = null
         _error.value = null
     }
@@ -1023,18 +1282,39 @@ class MusicRepository(
         return cache.likedIds().ifEmpty { _likedIds.value.toList() }
     }
 
-    // ── Лайк / дизлайк ─────────────────────────────────────────────────
+    /** Упорядоченный список id дизлайкнутых треков. */
+    suspend fun dislikedIdsOrdered(refresh: Boolean = false): List<Long> {
+        if (refresh && !_isOffline.value) {
+            val id = uid ?: runCatching { api.accountUid() }.getOrNull()?.also { uid = it }
+            if (id != null) {
+                val fetched = runCatching { api.allDislikedTrackIds(id) }.getOrNull()
+                if (fetched != null) {
+                    _dislikedIds.value = fetched.toSet()
+                    cache.saveDislikedIds(fetched)
+                    return fetched
+                }
+            }
+        }
+        return cache.dislikedIds().ifEmpty { _dislikedIds.value.toList() }
+    }
 
+    /**
+     * Ставит/снимает лайк. Лайк и дизлайк взаимоисключающие: при лайке
+     * дизлайк снимается, при дизлайке — лайк.
+     */
     fun toggleLike(track: Track) {
         val id = track.id
         val wasLiked = _likedIds.value.contains(id)
+        val wasDisliked = _dislikedIds.value.contains(id)
         // Оптимистично меняем состояние, чтобы иконка реагировала мгновенно.
         _likedIds.value = if (wasLiked) _likedIds.value - id else _likedIds.value + id
+        if (!wasLiked && wasDisliked) _dislikedIds.value = _dislikedIds.value - id
         scope.launch {
             val account = uid ?: runCatching { api.accountUid() }.getOrNull()?.also { uid = it }
             if (account == null || realOffline.value) {
                 // Не вошли или нет сети: откатываем и подсказываем.
                 _likedIds.value = if (wasLiked) _likedIds.value + id else _likedIds.value - id
+                if (!wasLiked && wasDisliked) _dislikedIds.value = _dislikedIds.value + id
                 _error.value = if (realOffline.value) {
                     "для лайка нужен интернет"
                 } else {
@@ -1042,28 +1322,124 @@ class MusicRepository(
                 }
                 return@launch
             }
-            val ok = if (wasLiked) api.unlikeTrack(id, account) else api.likeTrack(id, account)
-            // Feedback волне отправляем даже если лайк/дизлайк API вернул ошибку:
-            // волна и учётная запись — независимые вещи, и пользователь явно
-            // выразил предпочтение по треку.
-            val waveType = if (wasLiked) "dislike" else "like"
-            val waveSeconds = if (waveType == "dislike") {
-                if (id == currentTrackId()) elapsedSeconds() else 0.0
-            } else null
+            val ok = if (wasLiked) {
+                api.unlikeTrack(id, account)
+            } else {
+                if (wasDisliked) runCatching { api.undislikeTrack(id, account) }
+                api.likeTrack(id, account)
+            }
             if (!ok) {
-                // Яндекс API не поддерживает удаление лайка для этого аккаунта (400).
                 // Откатываем оптимистичное изменение без баннера ошибки —
                 // состояние синхронизируется при следующем запуске.
                 _likedIds.value = if (wasLiked) _likedIds.value + id else _likedIds.value - id
-                if (waveActive) sendFeedback(waveType, id, waveSeconds)
+                if (!wasLiked && wasDisliked) _dislikedIds.value = _dislikedIds.value + id
                 return@launch
             }
             // Держим кэш id в актуальном состоянии.
             val ordered = cache.likedIds().toMutableList()
             if (wasLiked) ordered.remove(id) else if (!ordered.contains(id)) ordered.add(0, id)
             cache.saveLikedIds(ordered)
-            if (waveActive) sendFeedback(waveType, id, waveSeconds)
+            if (!wasLiked && wasDisliked) {
+                val disliked = cache.dislikedIds().toMutableList()
+                disliked.remove(id)
+                cache.saveDislikedIds(disliked)
+            }
+            // Для сессии волны поддерживаются события unlike/undislike.
+            // У старой станции их нет — там просто молчим при снятии.
+            val waveType = when {
+                !wasLiked -> "like"
+                usingSession -> "unlike"
+                else -> null
+            }
+            if (waveActive && waveType != null) sendFeedback(waveType, id)
         }
+    }
+
+    /** Ставит/снимает дизлайк. Дизлайк автоматически снимает лайк. */
+    fun toggleDislike(track: Track) {
+        val id = track.id
+        val wasDisliked = _dislikedIds.value.contains(id)
+        val wasLiked = _likedIds.value.contains(id)
+        _dislikedIds.value = if (wasDisliked) _dislikedIds.value - id else _dislikedIds.value + id
+        if (!wasDisliked && wasLiked) _likedIds.value = _likedIds.value - id
+        scope.launch {
+            val account = uid ?: runCatching { api.accountUid() }.getOrNull()?.also { uid = it }
+            if (account == null || realOffline.value) {
+                _dislikedIds.value = if (wasDisliked) _dislikedIds.value + id else _dislikedIds.value - id
+                if (!wasDisliked && wasLiked) _likedIds.value = _likedIds.value + id
+                _error.value = if (realOffline.value) {
+                    "для дизлайка нужен интернет"
+                } else {
+                    "нужен вход в аккаунт, чтобы ставить дизлайки"
+                }
+                return@launch
+            }
+            val ok = if (wasDisliked) {
+                api.undislikeTrack(id, account)
+            } else {
+                if (wasLiked) runCatching { api.unlikeTrack(id, account) }
+                api.dislikeTrack(id, account)
+            }
+            if (!ok) {
+                _dislikedIds.value = if (wasDisliked) _dislikedIds.value + id else _dislikedIds.value - id
+                if (!wasDisliked && wasLiked) _likedIds.value = _likedIds.value + id
+                return@launch
+            }
+            val ordered = cache.dislikedIds().toMutableList()
+            if (wasDisliked) ordered.remove(id) else if (!ordered.contains(id)) ordered.add(0, id)
+            cache.saveDislikedIds(ordered)
+            if (!wasDisliked && wasLiked) {
+                val liked = cache.likedIds().toMutableList()
+                liked.remove(id)
+                cache.saveLikedIds(liked)
+            }
+            val waveType = when {
+                !wasDisliked -> "dislike"
+                usingSession -> "undislike"
+                else -> null
+            }
+            val seconds = if (waveType == "dislike") {
+                if (id == currentTrackId()) elapsedSeconds() else 0.0
+            } else {
+                null
+            }
+            if (waveActive && waveType != null) sendFeedback(waveType, id, seconds)
+        }
+    }
+
+    // ── Замена трека / обложки для удалённых треков ──────────────────────
+
+    /** Заменяет аудио трека на локальный файл (для удалённых с Яндекса треков). */
+    suspend fun replaceTrackAudio(trackId: Long, source: File, remoteFirst: Boolean) {
+        censor.setLocalAudio(trackId, source, remoteFirst)
+    }
+
+    /** Заменяет обложку трека на локальный файл. Возвращает URI сохранённой картинки. */
+    suspend fun replaceTrackCover(trackId: Long, source: File, original: Track? = null): String? =
+        censor.setLocalCover(trackId, source, original)
+
+    /** Заменяет название трека. */
+    suspend fun replaceTrackTitle(trackId: Long, title: String, original: Track? = null) =
+        censor.setLocalTitle(trackId, title, original)
+
+    suspend fun clearTrackTitle(trackId: Long) = censor.clearLocalTitle(trackId)
+
+    suspend fun clearTrackCover(trackId: Long) = censor.clearLocalCover(trackId)
+
+    /** Переприменяет подмены к очереди и текущему треку без перезагрузки списков. */
+    fun applyLocalSpoof(trackId: Long) {
+        _tracks.value = _tracks.value.map {
+            if (it.id == trackId) spoofed(it) else it
+        }
+        _currentTrack.value = _currentTrack.value?.let {
+            if (it.id == trackId) spoofed(it) else it
+        }
+        saveQueueSnapshot()
+    }
+
+    /** Удаляет все подмены для трека (возвращает к оригиналу). */
+    suspend fun removeTrackReplacement(trackId: Long) {
+        censor.removeAllLocal(trackId)
     }
 
     // ── Feedback «Моей волны» ──────────────────────────────────────────
@@ -1081,7 +1457,7 @@ class MusicRepository(
                 trackId = track?.rotorTrackId() ?: trackId.toString(),
                 totalPlayedSeconds = seconds,
                 trackLengthSeconds = if (type == "trackFinished") length else null,
-                from = SESSION_FROM,
+                from = waveFrom,
             )
             return
         }
@@ -1089,13 +1465,14 @@ class MusicRepository(
         api.feedback(station, batch, type, trackId, seconds?.toInt(), from = fromLabel())
     }
 
-    private fun fromLabel(): String = "desktop-radio-user-$uid"
+    private fun fromLabel(): String =
+        if (waveFrom == SESSION_FROM) "desktop-radio-user-$uid" else waveFrom
 
     private suspend fun sendRadioStarted() {
         val sessionId = radioSessionId
         if (usingSession && !sessionId.isNullOrBlank()) {
             // У radioStarted нет batchId/trackId — только событие и from.
-            api.waveSessionFeedback(sessionId, "radioStarted", from = SESSION_FROM)
+            api.waveSessionFeedback(sessionId, "radioStarted", from = waveFrom)
             return
         }
         val batch = batchId ?: return
@@ -1189,33 +1566,31 @@ class MusicRepository(
     // ── Реакция на потерю сети ─────────────────────────────────────────
 
     /**
-     * Живые сети с интернетом.
+     * Мониторинг сети.
      *
-     * Раньше «офлайн» включался по первому же `onLost`. Android при этом может
-     * терять одну сеть (например, мобильную при подключении Wi-Fi или
-     * виртуальный интерфейс эмулятора), хотя интернет остаётся. Поэтому теперь
-     * мы держим набор доступных сетей и смотрим на активную сеть.
+     * Android считает сеть доступной, даже если она еле живая (например, «E»).
+     * Поэтому недостаточно смотреть только на `onLost`: дополнительно требуем
+     * флаг VALIDATED и периодически проверяем реальный ответ Яндекса.
+     * При этом смена Wi-Fi ↔ мобильная сеть не должна мгновенно сбрасывать
+     * воспроизведение — даём пять секунд и защитное окно для скачанного трека.
      */
     private fun registerNetworkMonitor() {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
-        // Набор живёт в замыкании колбэка: свойство класса инициализировалось бы
-        // позже вызова из init и было бы null.
-        val availableNetworks: MutableSet<Network> =
-            java.util.concurrent.ConcurrentHashMap.newKeySet()
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        // Начальное состояние: офлайн только если реально нет сети с интернетом.
         _isOffline.value = !hasInternet(manager)
         manager.registerNetworkCallback(
             request,
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    availableNetworks.add(network)
                     scope.launch {
-                        val wasOffline = _isOffline.value
-                        _isOffline.value = false
-                        if (wasOffline) handleNetworkRestored()
+                        if (!hasInternet(manager)) return@launch
+                        probeFailures = 0
+                        if (_isOffline.value) {
+                            _isOffline.value = false
+                            handleNetworkRestored()
+                        }
                     }
                 }
 
@@ -1223,25 +1598,42 @@ class MusicRepository(
                     network: Network,
                     networkCapabilities: NetworkCapabilities,
                 ) {
-                    if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                        availableNetworks.add(network)
-                        scope.launch {
-                            if (_isOffline.value && hasInternet(manager)) {
+                    val validated = networkCapabilities.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                    ) && networkCapabilities.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+                    )
+                    scope.launch {
+                        if (validated) {
+                            probeFailures = 0
+                            if (_isOffline.value) {
                                 _isOffline.value = false
                                 handleNetworkRestored()
                             }
+                            return@launch
                         }
+                        // Сеть формально есть, но интернет не подтверждён.
+                        // Даём пять секунд на нормализацию, затем проверяем.
+                        delay(5_000)
+                        if (_isOffline.value || hasInternet(manager)) return@launch
+                        awaitPlaybackGrace()
+                        if (_isOffline.value || hasInternet(manager)) return@launch
+                        if (!api.probeConnection()) enterOffline("сеть без подтверждённого интернета")
                     }
                 }
 
                 override fun onLost(network: Network) {
-                    availableNetworks.remove(network)
                     scope.launch {
-                        // Другая сеть ещё жива — офлайна нет.
-                        if (hasInternet(manager)) return@launch
+                        // Не переходим в офлайн мгновенно: при смене типа сети
+                        // активная сеть может на мгновение стать null, а затем
+                        // вернуться с интернетом.
+                        delay(5_000)
                         if (_isOffline.value) return@launch
-                        _isOffline.value = true
-                        handleNetworkLost()
+                        if (hasInternet(manager)) return@launch
+                        awaitPlaybackGrace()
+                        if (_isOffline.value || hasInternet(manager)) return@launch
+                        if (api.probeConnection()) return@launch
+                        enterOffline("сеть потеряна")
                     }
                 }
             },
@@ -1251,14 +1643,37 @@ class MusicRepository(
     private fun hasInternet(manager: ConnectivityManager): Boolean {
         val active = manager.activeNetwork ?: return false
         val capabilities = manager.getNetworkCapabilities(active) ?: return false
-        // Проверяем не только наличие сети, но и реальный доступ к Яндексу.
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    /** Текущий трек уже лежит на устройстве — сеть ему не нужна. */
+    private suspend fun currentTrackIsDownloaded(): Boolean {
+        val id = currentTrackId() ?: return false
+        return downloads.isDownloaded(id) || downloads.localUrlById(id) != null
+    }
+
+    private fun inPlaybackGrace(): Boolean = System.currentTimeMillis() < playbackGraceUntilMs
+
+    /** Защитное окно после старта скачанного трека: не уходим в офлайн сразу. */
+    private fun markPlaybackGrace(durationMs: Long = 8_000) {
+        playbackGraceUntilMs = maxOf(playbackGraceUntilMs, System.currentTimeMillis() + durationMs)
+    }
+
+    private suspend fun awaitPlaybackGrace() {
+        val remaining = playbackGraceUntilMs - System.currentTimeMillis()
+        if (remaining > 0 && currentTrackIsDownloaded()) delay(remaining)
+    }
+
+    private suspend fun enterOffline(reason: String) {
+        if (_manualOffline.value || _isOffline.value) return
+        Log.w(TAG, "переход в офлайн: $reason")
+        _isOffline.value = true
+        handleNetworkLost()
     }
 
     /** Реальная проверка соединения с Яндексом. */
-    suspend fun checkYandexConnectivity(): Boolean = runCatching {
-        api.checkConnection()
-    }.getOrDefault(false)
+    suspend fun checkYandexConnectivity(): Boolean = api.probeConnection()
 
     private suspend fun handleNetworkLost() {
         when (settings.current().offlineBehaviour) {
@@ -1291,16 +1706,35 @@ class MusicRepository(
         }
     }
 
-    /** Сообщает о потере соединения (из API-клиента при слабом сигнале). Переводит в оффлайн. */
+    /**
+     * Сообщает о сетевой ошибке из API-клиента.
+     *
+     * Один сбой ничего не значит: Яндекс может оборвать TLS, а слабая сеть —
+     * «мигнуть». Переводим в офлайн только после двух сбоев подряд или если
+     * быстрая проверка тоже не проходит. Пока играет скачанный трек, даём
+     * защитное окно, чтобы волна не сбрасывалась зря.
+     */
     fun reportConnectionLost() = scope.launch {
-        if (_manualOffline.value) return@launch
-        if (_isOffline.value) return@launch
-        _isOffline.value = true
-        handleNetworkLost()
+        if (_manualOffline.value || _isOffline.value) return@launch
+        val now = System.currentTimeMillis()
+        // Сбои, разнесённые во времени, не складываем в одну серию.
+        if (now - lastConnectionFailureAt > 30_000) connectionFailures = 0
+        connectionFailures++
+        lastConnectionFailureAt = now
+        if (connectionFailures < 2) return@launch
+        awaitPlaybackGrace()
+        if (_manualOffline.value || _isOffline.value) return@launch
+        if (api.probeConnection()) {
+            connectionFailures = 0
+            return@launch
+        }
+        enterOffline("два сетевых сбоя подряд")
     }
 
-    /** Сообщает о возврате соединения (из API-клиента при успешном запросе). Возвращает в онлайн. */
+    /** Сообщает об успешном запросе: сбрасываем счётчики и возвращаемся в онлайн. */
     fun reportConnectionAlive() = scope.launch {
+        connectionFailures = 0
+        probeFailures = 0
         if (_manualOffline.value) return@launch
         if (!_isOffline.value) return@launch
         _isOffline.value = false
@@ -1340,6 +1774,7 @@ class MusicRepository(
             cache.saveAccount(account)
         }
         loadLikedIds()
+        loadDislikedIds()
         if (notify) _networkEvents.tryEmit(Unit)
     }
 
@@ -1375,7 +1810,7 @@ class MusicRepository(
     /**
      * Единая точка окончания очереди:
      *  - волна — продлеваем;
-     *  - иначе по настройке: новая волна, офлайн-сценарий, пауза или повтор.
+     *  - иначе учитываем repeatMode: 0 — настройка, 1 — очередь, 2 — трек.
      */
     private suspend fun handleQueueEnd() {
         if (queueEndHandling) return
@@ -1390,11 +1825,29 @@ class MusicRepository(
                 }
                 return
             }
+            // Сначала проверяем UI repeatMode (0=off, 1=queue, 2=track)
+            when (_repeatMode.value) {
+                1 -> { // repeat queue
+                    if (player.mediaItemCount > 0) {
+                        player.seekTo(0, 0)
+                        player.play()
+                    }
+                    return
+                }
+                2 -> { // repeat track
+                    val index = player.currentMediaItemIndex
+                    if (index >= 0 && player.mediaItemCount > 0) {
+                        player.seekTo(index, 0)
+                        player.play()
+                    }
+                    return
+                }
+                else -> {} // fall through to setting
+            }
             when (settings.current().queueEndBehaviour) {
                 QueueEndBehaviour.WAVE -> {
                     if (_isOffline.value) handleNetworkLost() else startWave()
                 }
-
                 QueueEndBehaviour.OFFLINE -> handleNetworkLost()
                 QueueEndBehaviour.PAUSE -> player.pause()
                 QueueEndBehaviour.REPEAT -> {
@@ -1487,6 +1940,7 @@ class MusicRepository(
             index = index.coerceIn(0, tracks.lastIndex),
             positionMs = player.currentPosition.coerceAtLeast(0),
             shuffle = _shuffleEnabled.value,
+            repeatMode = _repeatMode.value,
             savedAt = System.currentTimeMillis(),
         )
         scope.launch { cache.saveQueue(snapshot) }
@@ -1507,6 +1961,7 @@ class MusicRepository(
         _tracks.value = snapshot.tracks
         _queueSource.value = snapshot.source
         _shuffleEnabled.value = snapshot.shuffle
+        _repeatMode.value = snapshot.repeatMode
         _originalTracks = if (snapshot.originalIds.isNotEmpty()) {
             val byId = snapshot.tracks.associateBy { it.id }
             val ordered = snapshot.originalIds.mapNotNull { byId[it] }.toMutableList()
@@ -1528,9 +1983,10 @@ class MusicRepository(
         player.setMediaItems(items, index, snapshot.positionMs.coerceAtLeast(0))
         // Порядок уже восстановлен из снимка; Media3 shuffle всегда выключен.
         player.shuffleModeEnabled = false
+        applyPlayerRepeatMode()
         _currentIndex.value = index
         _currentTrack.value = spoofed(start)
-        _durationMs.value = start.durationMs
+        applyTrackDuration(start)
         _positionMs.value = snapshot.positionMs.coerceAtLeast(0)
 
         if (url != null) {
@@ -1590,6 +2046,11 @@ class MusicRepository(
             previousStartedAtMs = System.currentTimeMillis()
             previousAccumulatedSec = 0
 
+            // Скачанный трек не требует сети: даём защитное окно, чтобы
+            // фоновые проверки не перевели приложение в офлайн сразу после
+            // старта волны или обычного воспроизведения.
+            if (downloads.isDownloaded(trackId)) markPlaybackGrace()
+
             val track = _tracks.value.firstOrNull { it.id == trackId }
             if (waveActive && track != null) {
                 val rotorId = track.rotorTrackId()
@@ -1601,7 +2062,7 @@ class MusicRepository(
             _currentTrack.value = track?.let { spoofed(it) }
             _currentIndex.value = player.currentMediaItemIndex
             _positionMs.value = 0
-            _durationMs.value = track?.durationMs ?: 0L
+            applyTrackDuration(track)
             if (track != null) loadLyrics(track)
             saveQueueSnapshot()
 
@@ -1684,6 +2145,7 @@ class MusicRepository(
         val account = cache.account()
         uid = account?.uid?.takeIf { it != 0L }
         _likedIds.value = cache.likedIds().toSet()
+        _dislikedIds.value = cache.dislikedIds().toSet()
         settings.current().let { station = it.station }
 
         // Сначала восстанавливаем очередь из кэша — это не требует сети.

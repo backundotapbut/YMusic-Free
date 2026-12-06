@@ -26,16 +26,23 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import android.net.Uri
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.Track
@@ -45,6 +52,7 @@ import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.TrackRow
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
+import java.io.File
 
 /**
  * Полноэкранная страница исполнителя или альбома.
@@ -65,6 +73,43 @@ fun DetailScreen(
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
+    var replaceTrackId: Long? = null
+
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "track_$id.mp3")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackAudio(id, copied, settings.censorshipPriority == ReplacementPrioritySetting.REMOTE)
+        }
+        replaceTrackId = null
+    }
+
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "cover_$id.jpg")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackCover(id, copied)
+        }
+        replaceTrackId = null
+    }
 
     val route = detail.route
     if (route == null) {
@@ -208,6 +253,14 @@ fun DetailScreen(
                     onAlbumClick = { viewModel.openAlbumForTrack(track) },
                     onLike = { viewModel.toggleLike(track) },
                     onPlayOriginal = { viewModel.playTrackOriginal(track) },
+                    onReplaceAudio = {
+                        replaceTrackId = track.id
+                        audioPicker.launch(arrayOf("audio/*"))
+                    },
+                    onReplaceCover = {
+                        replaceTrackId = track.id
+                        coverPicker.launch(arrayOf("image/*"))
+                    },
                 )
             }
         }

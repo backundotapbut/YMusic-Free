@@ -31,6 +31,8 @@ data class QueueSnapshot(
     val index: Int = 0,
     val positionMs: Long = 0L,
     val shuffle: Boolean = false,
+    /** Режим повтора: 0 — выкл, 1 — очередь, 2 — трек. */
+    val repeatMode: Int = 0,
     val savedAt: Long = 0L,
 )
 
@@ -52,6 +54,8 @@ class AccountCache(context: Context) {
     private val accountFile = File(dir, "account.json")
     private val likedIdsFile = File(dir, "liked_ids.json")
     private val likedTracksFile = File(dir, "liked_tracks.json")
+    private val dislikedIdsFile = File(dir, "disliked_ids.json")
+    private val dislikedTracksFile = File(dir, "disliked_tracks.json")
     private val playlistsFile = File(dir, "playlists.json")
     private val queueFile = File(dir, "queue.json")
 
@@ -96,6 +100,27 @@ class AccountCache(context: Context) {
         likedTracks().forEach { merged[it.id] = it }
         tracks.forEach { merged[it.id] = it }
         saveLikedTracks(merged.values.toList())
+    }
+
+    suspend fun dislikedIds(): List<Long> =
+        read(dislikedIdsFile, ListSerializer(Long.serializer())) ?: emptyList()
+
+    suspend fun saveDislikedIds(ids: List<Long>) =
+        write(dislikedIdsFile, ids, ListSerializer(Long.serializer()))
+
+    suspend fun dislikedTracks(): List<Track> =
+        read(dislikedTracksFile, ListSerializer(Track.serializer())) ?: emptyList()
+
+    suspend fun saveDislikedTracks(tracks: List<Track>) =
+        write(dislikedTracksFile, tracks, ListSerializer(Track.serializer()))
+
+    /** Добавляет/обновляет дизлайкнутые треки, сохраняя порядок уже известных. */
+    suspend fun mergeDislikedTracks(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        val merged = LinkedHashMap<Long, Track>()
+        dislikedTracks().forEach { merged[it.id] = it }
+        tracks.forEach { merged[it.id] = it }
+        saveDislikedTracks(merged.values.toList())
     }
 
     suspend fun playlists(): List<Playlist> =

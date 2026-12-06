@@ -1,10 +1,16 @@
 package com.ymusicfree.ui.components
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
@@ -29,17 +36,23 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.RepeatOn
+import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbDownOffAlt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,17 +60,29 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.lyrics.Lyrics
 import com.ymusicfree.ui.PlayerViewModel
+import kotlin.math.roundToInt
 
 /**
  * Полноэкранный плеер: обложка, волна, перемотка, управление, текст и очередь.
+ *
+ * Раскладка снизу вверх:
+ *  - ряд управления: перемешать, назад, play/pause по центру, вперёд, повтор;
+ *  - над ним шкала перемотки и время;
+ *  - выше — обложка, волна, название, лайк/дизлайк и превью текста.
+ * Кнопки загрузки, текста, очереди и меню остаются в правом верхнем углу.
  */
 @UnstableApi
 @Composable
@@ -66,14 +91,17 @@ fun FullscreenPlayer(
     onClose: () -> Unit,
 ) {
     val track by viewModel.currentTrack.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
     val position by viewModel.positionMs.collectAsStateWithLifecycle()
     val duration by viewModel.durationMs.collectAsStateWithLifecycle()
     val queue by viewModel.queue.collectAsStateWithLifecycle()
     val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
     val liked by viewModel.likedIds.collectAsStateWithLifecycle()
+    val disliked by viewModel.dislikedIds.collectAsStateWithLifecycle()
     val offline by viewModel.isOffline.collectAsStateWithLifecycle()
     val shuffle by viewModel.shuffleEnabled.collectAsStateWithLifecycle()
+    val repeatMode by viewModel.repeatMode.collectAsStateWithLifecycle()
     val source by viewModel.queueSource.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val level by viewModel.audioLevel.collectAsStateWithLifecycle()
@@ -86,269 +114,352 @@ fun FullscreenPlayer(
 
     var showQueue by remember { mutableStateOf(false) }
     var showLyricsFull by remember { mutableStateOf(false) }
-    val palette = rememberCoverPaletteForTrack(track)
+    val palette = rememberCoverPaletteForTrack(track, context)
+
+    // Сообщаем серверу, что пользователь открыл текст песни (для рекомендаций).
+    val trackId = track?.id
+    LaunchedEffect(showLyricsFull, trackId) {
+        if (showLyricsFull && trackId != null) {
+            viewModel.sendLyricsOpened(trackId)
+        }
+    }
+    // Если у нового трека текста нет, закрываем режим текста, чтобы не
+    // оставлять пользователя на пустом экране.
+    LaunchedEffect(showLyricsFull, lyrics, lyricsLoading) {
+        if (showLyricsFull && lyrics == null && !lyricsLoading) {
+            showLyricsFull = false
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.surface)
             .clickable {
-                // Клик по фону сворачивает полноэкранный плеер
+                // Клик по фону сворачивает полноэкранный плеер.
                 viewModel.closeFullscreen()
             },
     ) {
         BlurredCoverBackground(track = track, modifier = Modifier.fillMaxSize())
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-        ) {
-            val currentLyrics = lyrics
-            if (showLyricsFull && currentLyrics != null && track != null) {
-                LyricsFullScreen(
-                    lyrics = currentLyrics,
-                    track = track,
-                    positionMs = position,
-                    onClose = { showLyricsFull = false },
-                    onSeekTo = { viewModel.seekTo(it) },
-                )
-                return@Column
-            }
-
-            // Сообщаем серверу, что пользователь открыл текст песни (для рекомендаций).
-            val trackId = track?.id
-            LaunchedEffect(showLyricsFull, trackId) {
-                if (showLyricsFull && trackId != null) {
-                    viewModel.sendLyricsOpened(trackId)
-                }
-            }
-
-            // Верхняя панель
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        if (showLyricsFull) {
+            // Текст занимает весь экран поверх размытой обложки: без чёрной
+            // панели, без обложки, названия и исполнителя.
+            LyricsFullScreen(
+                lyrics = lyrics,
+                lyricsLoading = lyricsLoading,
+                positionMs = position,
+                onClose = { showLyricsFull = false },
+                onSeekTo = { viewModel.seekTo(it) },
+            )
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
             ) {
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Filled.Close, contentDescription = "Закрыть", tint = MaterialTheme.colorScheme.onSurface)
-                }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = source.title.ifBlank { "Очередь" },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (offline) {
+                // Верхняя панель
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.Close, contentDescription = "Закрыть", tint = MaterialTheme.colorScheme.onSurface)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "офлайн",
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.labelMedium,
+                            text = source.title.ifBlank { "Очередь" },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                }
-                IconButton(onClick = { track?.let { viewModel.download(it) } }) {
-                    val downloadProg = if (downloadsInProgress.contains(track?.id ?: 0L)) {
-                        downloadProgress[track?.id ?: 0L] ?: 0f
-                    } else {
-                        null
-                    }
-                    if (downloadProg != null) {
-                        CircularProgressIndicator(
-                            progress = { downloadProg.coerceIn(0f, 1f) },
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    } else {
-                        val isDownloaded = (track?.id ?: 0L) in downloadedIds
-                        Icon(
-                            imageVector = if (isDownloaded) Icons.Filled.DownloadDone else Icons.Filled.Download,
-                            contentDescription = if (isDownloaded) "Скачано" else "Скачать",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-                // Кнопка текста всегда видна.
-                if (currentLyrics != null) {
-                    IconButton(onClick = { showLyricsFull = true }) {
-                        Icon(
-                            Icons.Filled.Description,
-                            contentDescription = "Текст песни",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                } else if (!lyricsLoading) {
-                    track?.let {
-                        IconButton(onClick = { viewModel.loadLyrics(it) }) {
-                            Icon(
-                                Icons.Filled.Description,
-                                contentDescription = "Поиск текста",
-                                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                        if (offline) {
+                            Text(
+                                "офлайн",
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.labelMedium,
                             )
                         }
                     }
-                }
-                IconButton(onClick = { showQueue = !showQueue }) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.QueueMusic,
-                        contentDescription = "Очередь",
-                        tint = if (showQueue) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-                IconButton(onClick = { track?.let { viewModel.openTrackMenu(it) } }) {
-                    Icon(
-                        Icons.Filled.MoreVert,
-                        contentDescription = "Ещё",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
-
-            if (showQueue) {
-                Text(
-                    "Очередь · ${queue.size}",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(vertical = 8.dp),
-                )
-                QueueList(
-                    queue = queue,
-                    currentId = track?.id ?: 0L,
-                    onSelect = { selected -> viewModel.playTrackFromQueue(selected) },
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Box(modifier = Modifier.size(260.dp)) {
-                        CoverArt(
-                            track = track,
-                            boxSize = 260.dp,
-                            corner = 26.dp,
-                        )
-                        // Визуальный отклик на буферизацию/подготовку трека.
-                        if (loading) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f), RoundedCornerShape(26.dp)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(36.dp),
-                                    strokeWidth = 3.dp,
-                                    color = MaterialTheme.colorScheme.onSurface,
+                    IconButton(onClick = { track?.let { viewModel.download(it) } }) {
+                        val downloadProg = if (downloadsInProgress.contains(track?.id ?: 0L)) {
+                            downloadProgress[track?.id ?: 0L] ?: 0f
+                        } else {
+                            null
+                        }
+                        if (downloadProg != null) {
+                            CircularProgressIndicator(
+                                progress = { downloadProg.coerceIn(0f, 1f) },
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            val isDownloaded = (track?.id ?: 0L) in downloadedIds
+                            Icon(
+                                imageVector = if (isDownloaded) Icons.Filled.DownloadDone else Icons.Filled.Download,
+                                contentDescription = if (isDownloaded) "Скачано" else "Скачать",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    // Кнопка текста всегда видна.
+                    if (lyrics != null) {
+                        IconButton(onClick = { showLyricsFull = true }) {
+                            Icon(
+                                Icons.Filled.Description,
+                                contentDescription = "Текст песни",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    } else if (!lyricsLoading) {
+                        track?.let {
+                            IconButton(onClick = { viewModel.loadLyrics(it) }) {
+                                Icon(
+                                    Icons.Filled.Description,
+                                    contentDescription = "Поиск текста",
+                                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                                 )
                             }
                         }
                     }
-                    Spacer(Modifier.height(20.dp))
-                    AudioWave(
-                        track = track,
-                        playing = isPlaying,
-                        height = 84.dp,
-                        colors = palette,
-                        bands = bands,
-                        level = level,
-                        style = settings.waveStyle,
-                        sensitivity = settings.waveSensitivity,
-                        reduceMotion = settings.reduceMotion,
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    // Название и исполнитель — без клика (переход через контекстное меню).
+                    IconButton(onClick = { showQueue = !showQueue }) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.QueueMusic,
+                            contentDescription = "Очередь",
+                            tint = if (showQueue) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    IconButton(onClick = { track?.let { viewModel.openTrackMenu(it) } }) {
+                        Icon(
+                            Icons.Filled.MoreVert,
+                            contentDescription = "Ещё",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+
+                if (showQueue) {
                     Text(
-                        text = track?.title ?: "",
-                        style = MaterialTheme.typography.headlineMedium,
+                        "Очередь · ${queue.size}",
+                        style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = TextAlign.Center,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(vertical = 8.dp),
                     )
-                    Text(
-                        text = track?.artistNames ?: "",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    QueueList(
+                        queue = queue,
+                        currentId = track?.id ?: 0L,
+                        onSelect = { selected -> viewModel.playTrackFromQueue(selected) },
+                        modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.height(12.dp))
-                    val activeLine = lyrics?.activeLine(position) ?: -1
-                    LyricsBlock(
-                        lyrics = lyrics,
-                        activeLine = activeLine,
+                } else {
+                    BoxWithConstraints(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(120.dp),
-                    )
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        // Обложка подстраивается под высоту экрана, чтобы на
+                        // невысоких телефонах управление снизу не перекрывалось.
+                        val coverSize = minOf(maxWidth * 0.66f, maxHeight * 0.40f)
+                            .coerceIn(132.dp, 280.dp)
+                        val showLyricsPreview = lyrics != null && maxHeight > 500.dp
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Box(modifier = Modifier.size(coverSize)) {
+                                CoverArt(
+                                    track = track,
+                                    boxSize = coverSize,
+                                    corner = 26.dp,
+                                )
+                                // Визуальный отклик на буферизацию/подготовку трека.
+                                if (loading) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.45f), RoundedCornerShape(26.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(36.dp),
+                                            strokeWidth = 3.dp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            AudioWave(
+                                track = track,
+                                playing = isPlaying,
+                                height = 64.dp,
+                                colors = palette,
+                                bands = bands,
+                                level = level,
+                                style = settings.waveStyle,
+                                sensitivity = settings.waveSensitivity,
+                                reduceMotion = settings.reduceMotion,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            // Название и исполнитель — без клика (переход через контекстное меню).
+                            Text(
+                                text = track?.title ?: "",
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = track?.artistNames ?: "",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            // Лайк и дизлайк — отдельными кнопками, как в Яндекс.Музыке.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(
+                                    onClick = viewModel::toggleLike,
+                                    modifier = Modifier.size(44.dp),
+                                ) {
+                                    val isLiked = liked.contains(track?.id ?: 0L)
+                                    Icon(
+                                        imageVector = if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                        contentDescription = if (isLiked) "Убрать лайк" else "Лайк",
+                                        tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(20.dp))
+                                IconButton(
+                                    onClick = viewModel::toggleDislike,
+                                    modifier = Modifier.size(44.dp),
+                                ) {
+                                    val isDisliked = disliked.contains(track?.id ?: 0L)
+                                    Icon(
+                                        imageVector = if (isDisliked) Icons.Filled.ThumbDown else Icons.Filled.ThumbDownOffAlt,
+                                        contentDescription = if (isDisliked) "Убрать дизлайк" else "Дизлайк",
+                                        tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                }
+                            }
+                            // Превью текста показываем, только если текст есть и
+                            // на экране хватает места.
+                            if (showLyricsPreview) {
+                                Spacer(Modifier.height(4.dp))
+                                val activeLine = lyrics?.activeLine(position) ?: -1
+                                LyricsBlock(
+                                    lyrics = lyrics,
+                                    activeLine = activeLine,
+                                    lyricsLoading = lyricsLoading,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(64.dp),
+                                )
+                            }
+                        }
+                    }
                 }
-            }
 
-            // Перемотка
-            ProgressSlider(
-                positionMs = position,
-                durationMs = duration,
-                onSeek = { viewModel.seekTo(it) },
-                accent = palette.firstOrNull() ?: MaterialTheme.colorScheme.primary,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(formatTime(position), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
-                Text(formatTime(duration), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
-            }
-
-            // Управление
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                IconButton(onClick = viewModel::toggleShuffle) {
-                    Icon(
-                        Icons.Filled.Shuffle,
-                        contentDescription = "Перемешать",
-                        tint = if (shuffle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-                IconButton(onClick = viewModel::previous) {
-                    Icon(Icons.Filled.SkipPrevious, contentDescription = "Назад", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(34.dp))
-                }
-                IconButton(
-                    onClick = viewModel::toggle,
-                    modifier = Modifier
-                        .size(68.dp)
-                        .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(34.dp)),
+                // Перемотка
+                ProgressSlider(
+                    positionMs = position,
+                    durationMs = duration,
+                    onSeek = { viewModel.seekTo(it) },
+                    // Акцент берём из темы, а не из палитры обложки: у ч/б обложек
+                    // палитра серая, и залитая часть полосы сливалась с фоном.
+                    accent = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (isPlaying) "Пауза" else "Играть",
-                        tint = MaterialTheme.colorScheme.surface,
-                        modifier = Modifier.size(34.dp),
-                    )
+                    Text(formatTime(position), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
+                    Text(formatTime(duration), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
                 }
-                IconButton(onClick = viewModel::next) {
-                    Icon(Icons.Filled.SkipNext, contentDescription = "Вперёд", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(34.dp))
-                }
-                IconButton(onClick = viewModel::toggleLike) {
-                    val isLiked = liked.contains(track?.id ?: 0L)
-                    Icon(
-                        imageVector = if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                        contentDescription = "Лайк",
-                        tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    )
+
+                // Управление: play/pause строго по центру, остальные кнопки рядом.
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    IconButton(onClick = viewModel::toggleShuffle) {
+                        Icon(
+                            Icons.Filled.Shuffle,
+                            contentDescription = "Перемешать",
+                            tint = if (shuffle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    IconButton(onClick = viewModel::previous) {
+                        Icon(
+                            Icons.Filled.SkipPrevious,
+                            contentDescription = "Назад",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .background(MaterialTheme.colorScheme.primary, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        IconButton(onClick = viewModel::toggle, modifier = Modifier.fillMaxSize()) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isPlaying) "Пауза" else "Играть",
+                                tint = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.size(32.dp),
+                            )
+                        }
+                    }
+                    IconButton(onClick = viewModel::next) {
+                        Icon(
+                            Icons.Filled.SkipNext,
+                            contentDescription = "Вперёд",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(32.dp),
+                        )
+                    }
+                    IconButton(onClick = viewModel::toggleRepeat) {
+                        val icon: androidx.compose.ui.graphics.vector.ImageVector
+                        val desc: String
+                        val tint: androidx.compose.ui.graphics.Color
+                        when (repeatMode) {
+                            0 -> {
+                                icon = Icons.Filled.Repeat
+                                desc = "Повтор"
+                                tint = MaterialTheme.colorScheme.onSurface
+                            }
+                            1 -> {
+                                icon = Icons.Filled.RepeatOn
+                                desc = "Повтор очереди"
+                                tint = MaterialTheme.colorScheme.primary
+                            }
+                            else -> {
+                                icon = Icons.Filled.RepeatOne
+                                desc = "Повтор трека"
+                                tint = MaterialTheme.colorScheme.primary
+                            }
+                        }
+                        Icon(icon, contentDescription = desc, tint = tint)
+                    }
                 }
             }
         }
@@ -364,16 +475,17 @@ fun FullscreenPlayer(
 fun LyricsBlock(
     lyrics: Lyrics?,
     activeLine: Int,
+    lyricsLoading: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    if (lyricsLoading) {
+        // Не показываем ничего, пока грузятся слова
+        Box(modifier = modifier) {}
+        return
+    }
     if (lyrics == null) {
-        Text(
-            text = "Текст песни не найден",
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f),
-            style = MaterialTheme.typography.bodyMedium,
-            textAlign = TextAlign.Center,
-            modifier = modifier,
-        )
+        // Слова не найдены — показываем пустое место, не "Текст не найден"
+        Box(modifier = modifier) {}
         return
     }
     if (!lyrics.synced || lyrics.lines.isEmpty()) {
@@ -392,7 +504,7 @@ fun LyricsBlock(
     // Автопрокрутка к активной строке, но только когда она реально изменилась.
     LaunchedEffect(activeLine) {
         if (activeLine in lyrics.lines.indices) {
-            listState.scrollToItem(activeLine)
+            listState.animateScrollToItem(activeLine)
         }
     }
     LazyColumn(
@@ -400,14 +512,12 @@ fun LyricsBlock(
         state = listState,
     ) {
         itemsIndexed(lyrics.lines) { index, line ->
+            // Один стиль для всех строк: при смене активной строки текст не
+            // переразбивается на другое число строк и не дёргается по высоте.
             Text(
                 text = line.text,
                 color = if (index == activeLine) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
-                style = if (index == activeLine) {
-                    MaterialTheme.typography.titleMedium
-                } else {
-                    MaterialTheme.typography.bodyMedium
-                },
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
@@ -473,70 +583,178 @@ fun formatTime(ms: Long): String {
     return "%02d:%02d".format(minutes, seconds)
 }
 
-/** Текст песни на весь экран: подсветка строки, клик перематывает трек. */
+/**
+ * Текст песни на весь экран поверх размытой обложки.
+ *
+ * Фон не заливается сплошным цветом: остаётся размытая обложка плеера.
+ * Активная строка крупнее и ярче остальных, автопрокрутка плавная.
+ */
 @Composable
 fun LyricsFullScreen(
-    lyrics: Lyrics,
-    track: Track?,
+    lyrics: Lyrics?,
+    lyricsLoading: Boolean,
     positionMs: Long,
     onClose: () -> Unit,
     onSeekTo: (Long) -> Unit,
 ) {
-    val active = lyrics.activeLine(positionMs)
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            if (track != null) {
-                Text(
-                    text = track.title,
-                    style = MaterialTheme.typography.headlineMedium,
+    // Съедаем клики по пустому месту, чтобы они не закрывали плеер.
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {},
+            ),
+    ) {
+        when {
+            lyrics == null && lyricsLoading -> {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(32.dp),
                     color = MaterialTheme.colorScheme.onSurface,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    strokeWidth = 3.dp,
                 )
-                Text(
-                    text = track.artistNames,
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(24.dp))
             }
-            LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                itemsIndexed(lyrics.lines) { index, line ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSeekTo(line.timeMs) }
-                            .padding(vertical = 6.dp, horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = line.text,
-                            color = if (index == active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
-                            style = if (index == active) {
-                                MaterialTheme.typography.titleMedium
-                            } else {
-                                MaterialTheme.typography.bodyMedium
-                            },
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
+
+            lyrics == null -> {
+                // Пусто: экран закроется автоматически, когда загрузка закончится.
+            }
+
+            lyrics.synced && lyrics.lines.isNotEmpty() -> {
+                SyncedLyricsFullScreen(
+                    lyrics = lyrics,
+                    positionMs = positionMs,
+                    onSeekTo = onSeekTo,
+                )
+            }
+
+            else -> {
+                PlainLyricsFullScreen(lyrics = lyrics)
             }
         }
-        IconButton(onClick = onClose, modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) {
-            Icon(Icons.Filled.Close, contentDescription = "Закрыть текст", tint = MaterialTheme.colorScheme.onSurface)
+
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .background(Color.Black.copy(alpha = 0.35f), CircleShape),
+        ) {
+            Icon(
+                Icons.Filled.Close,
+                contentDescription = "Закрыть текст",
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
         }
     }
 }
 
+/** Единый размер строк текста: смена размера ломает переносы слов. */
+private val LyricsFontSize = 26.sp
+private val LyricsLineHeight = 34.sp
+
+@Composable
+private fun SyncedLyricsFullScreen(
+    lyrics: Lyrics,
+    positionMs: Long,
+    onSeekTo: (Long) -> Unit,
+) {
+    val active = lyrics.activeLine(positionMs)
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val listState = rememberLazyListState()
+        val density = LocalDensity.current
+        // Ставим активную строку примерно на треть экрана — так видно и
+        // предыдущую, и следующую строки.
+        val centerOffsetPx = with(density) { (maxHeight * 0.30f).toPx().roundToInt() }
+        var firstScroll by remember(lyrics.trackId) { mutableStateOf(true) }
+
+        LaunchedEffect(active) {
+            if (active in lyrics.lines.indices) {
+                if (firstScroll) {
+                    // При открытии не анимируем путь от начала списка.
+                    listState.scrollToItem(active, -centerOffsetPx)
+                    firstScroll = false
+                } else {
+                    listState.animateScrollToItem(active, -centerOffsetPx)
+                }
+            }
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 24.dp,
+                end = 24.dp,
+                top = 96.dp,
+                bottom = 140.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            itemsIndexed(lyrics.lines) { index, line ->
+                val isActive = index == active
+                val alpha by animateFloatAsState(
+                    targetValue = if (isActive) 1f else 0.34f,
+                    animationSpec = tween(durationMillis = 350, easing = FastOutSlowInEasing),
+                    label = "lyricsLineAlpha",
+                )
+                // Размер и начертание одинаковые у всех строк. Если менять
+                // fontSize/weight, слова при анимации переносятся по-другому,
+                // а высота строки скачет — переключение выглядит дёргано.
+                // Активную строку выделяем только плавной прозрачностью.
+                Text(
+                    text = line.text,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+                    fontSize = LyricsFontSize,
+                    lineHeight = LyricsLineHeight,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    style = LocalTextStyle.current.copy(
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            blurRadius = 12f,
+                        ),
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSeekTo(line.timeMs) }
+                        .padding(vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlainLyricsFullScreen(lyrics: Lyrics) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 24.dp,
+            end = 24.dp,
+            top = 96.dp,
+            bottom = 140.dp,
+        ),
+    ) {
+        item {
+            Text(
+                text = lyrics.plain,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                fontSize = 22.sp,
+                lineHeight = 32.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                style = LocalTextStyle.current.copy(
+                    shadow = Shadow(
+                        color = Color.Black.copy(alpha = 0.55f),
+                        blurRadius = 12f,
+                    ),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}

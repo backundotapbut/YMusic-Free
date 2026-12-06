@@ -107,7 +107,16 @@ data class LocalTrackSpoof(
     val error: String? = null,
     val available: Boolean? = null,
     val durationMs: Long? = null,
-)
+    /** Исходные значения — нужны для отката подмены и для экспорта конфига. */
+    val originalTitle: String? = null,
+    val originalArtists: List<Artist>? = null,
+    val originalCoverUri: String? = null,
+) {
+    /** Есть ли реально заменённое поле (исходники сами по себе подменой не считаются). */
+    val hasReplacement: Boolean
+        get() = title != null || artists != null || coverUri != null ||
+            error != null || available != null || durationMs != null
+}
 
 @Serializable
 data class LocalAlbumSpoof(
@@ -171,6 +180,12 @@ data class DesktopTrackRecord(
     val id: String,
     val data: DesktopSerializedFile? = null,
     val priority: String? = null,
+    /**
+     * Имя файла во внутренней папке подмен. Используется в «лёгком» экспорте
+     * без встроенного аудио: при импорте на этом же устройстве файл находится
+     * по имени и запись не теряется.
+     */
+    val fileName: String? = null,
 )
 
 @Serializable
@@ -180,6 +195,10 @@ data class DesktopTables(
     val album_spoofs: Map<String, LocalAlbumSpoof> = emptyMap(),
     val artists_spoofs: Map<String, LocalArtistSpoof> = emptyMap(),
     val artists_insertions: Map<String, ArtistInsertions> = emptyMap(),
+    /** Встроенные обложки локальных подмен: id трека -> файл в base64. */
+    val cover_data: Map<String, DesktopSerializedFile> = emptyMap(),
+    /** Правила из десктопного fckcensor_rules.json. */
+    val desktop_rules: List<DesktopTrackRule> = emptyList(),
 )
 
 @Serializable

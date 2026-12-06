@@ -2,6 +2,7 @@ package com.ymusicfree.ui
 
 import android.app.Application
 import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.util.UnstableApi
@@ -36,10 +37,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import android.util.Log
+import java.io.File
 
 /** Состояние входа: код или готовый токен. */
 data class AuthState(
@@ -71,6 +74,19 @@ data class DetailState(
     val album: Album? = null,
 )
 
+/** Строка в центре подмен: трек и какие именно замены у него есть. */
+data class LocalReplacementEntry(
+    val track: Track,
+    val hasAudio: Boolean,
+    val hasTitle: Boolean,
+    val hasCover: Boolean,
+    val hasException: Boolean,
+    val remotePriority: Boolean,
+    val originalTitle: String? = null,
+    val originalCoverUri: String? = null,
+    val unknown: Boolean = false,
+)
+
 /**
  * ViewModel плеера. Держит состояние UI и вызывает репозиторий.
  */
@@ -99,10 +115,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val isOffline: StateFlow<Boolean> = music.realOffline
     val manualOffline: StateFlow<Boolean> = music.manualOffline
     val likedIds: StateFlow<Set<Long>> = music.likedIds
+    val dislikedIds: StateFlow<Set<Long>> = music.dislikedIds
     val lyrics: StateFlow<Lyrics?> = music.lyrics
     val lyricsLoading: StateFlow<Boolean> = music.lyricsLoading
     val error: StateFlow<String?> = music.error
     val shuffleEnabled: StateFlow<Boolean> = music.shuffleEnabled
+    val repeatMode: StateFlow<Int> = music.repeatMode
 
     /** Реальная громкость/спектр для аудио-реактивной волны. */
     val audioLevel: StateFlow<Float> = container.audioEnergy.level
@@ -139,6 +157,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _likedTracks = MutableStateFlow<List<Track>>(emptyList())
     val likedTracks: StateFlow<List<Track>> = _likedTracks.asStateFlow()
+
+    private val _dislikedTracks = MutableStateFlow<List<Track>>(emptyList())
+    val dislikedTracks: StateFlow<List<Track>> = _dislikedTracks.asStateFlow()
 
     private val _searchTracks = MutableStateFlow<List<Track>>(emptyList())
     val searchTracks: StateFlow<List<Track>> = _searchTracks.asStateFlow()
@@ -197,15 +218,106 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _infoTrack = MutableStateFlow<Track?>(null)
     val infoTrack: StateFlow<Track?> = _infoTrack.asStateFlow()
 
+    // ── Центр подмен ────────────────────────────────────────────────────
+
+    private val _replacementsOpen = MutableStateFlow(false)
+    val replacementsOpen: StateFlow<Boolean> = _replacementsOpen.asStateFlow()
+
+    private val _replacementFocus = MutableStateFlow<Track?>(null)
+    val replacementFocus: StateFlow<Track?> = _replacementFocus.asStateFlow()
+
+    fun openReplacements(track: Track? = null) {
+        _replacementFocus.value = track
+        _replacementsOpen.value = true
+    }
+
+    fun closeReplacements() {
+        _replacementsOpen.value = false
+        _replacementFocus.value = null
+    }
+
+    /** Все известные треки из очереди и загруженных списков. */
+    private val replacementCatalog = combine(
+        music.tracks,
+        _playlistAllTracksFlow,
+        _likedTracks,
+        _dislikedTracks,
+        _searchTracks,
+        _detail,
+        container.downloads.tracks,
+    ) { values ->
+        val map = LinkedHashMap<Long, Track>()
+        fun add(list: List<Track>) {
+            for (track in list) map.putIfAbsent(track.id, track)
+        }
+        add(values[0] as List<Track>)
+        add(values[1] as List<Track>)
+        add(values[2] as List<Track>)
+        add(values[3] as List<Track>)
+        add(values[4] as List<Track>)
+        add((values[5] as DetailState).tracks)
+        for (record in values[6] as List<DownloadedTrack>) {
+            map.putIfAbsent(
+                record.id,
+                Track(
+                    id = record.id,
+                    title = record.title,
+                    durationMs = record.durationMs,
+                    coverUri = record.coverUri,
+                    artists = listOf(Artist(name = record.artists)),
+                ),
+            )
+        }
+        map
+    }
+
+    /** Список всех локальных подмен для центра подмен. */
+    val replacementEntries: StateFlow<List<LocalReplacementEntry>> = combine(
+        container.censor.tables,
+        replacementCatalog,
+    ) { tables, catalog ->
+        val ids = LinkedHashSet<String>()
+        ids += tables.track_spoofs.filterValues { it.hasReplacement }.keys
+        ids += tables.tracks.map { it.id }
+        ids.mapNotNull { idText ->
+            val id = idText.toLongOrNull() ?: return@mapNotNull null
+            val spoof = tables.track_spoofs[idText]
+            val record = tables.tracks.firstOrNull { it.id == idText }
+            val hasAudio = record?.hasAudio == true
+            val hasException = record != null && !record.hasAudio
+            if (!hasAudio && !hasException && spoof?.hasReplacement != true) return@mapNotNull null
+            val base = catalog[id] ?: Track(
+                id = id,
+                title = spoof?.originalTitle ?: spoof?.title ?: "Трек $id",
+                artists = spoof?.originalArtists ?: spoof?.artists ?: emptyList(),
+                coverUri = spoof?.originalCoverUri ?: spoof?.coverUri,
+                available = true,
+            )
+            LocalReplacementEntry(
+                track = music.spoofed(base) ?: base,
+                hasAudio = hasAudio,
+                hasTitle = spoof?.title != null,
+                hasCover = spoof?.coverUri != null,
+                hasException = hasException,
+                remotePriority = record?.remoteFirst == true,
+                originalTitle = spoof?.originalTitle,
+                originalCoverUri = spoof?.originalCoverUri,
+                unknown = catalog[id] == null,
+            )
+        }.sortedBy { it.track.title.lowercase() }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     private var searchJob: Job? = null
 
     /** Полный список треков открытого обычного плейлиста (для локальной пагинации). */
     private var playlistAllTracks: List<Track> = emptyList()
     /** Фоновая задача подгрузки обложек для плейлистов без собственной обложки. */
     private var coverFetchJob: Job? = null
-    /** Упорядоченный список id лайков и сколько из них уже показано. */
+    /** Упорядоченный список id лайков/дизлайков и сколько из них уже показано. */
     private var likedIdsOrdered: List<Long> = emptyList()
     private var likedLoadedCount = 0
+    private var dislikedIdsOrdered: List<Long> = emptyList()
+    private var dislikedLoadedCount = 0
 
     init {
         viewModelScope.launch {
@@ -315,6 +427,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _auth.value = AuthState()
         _playlists.value = emptyList()
         _likedTracks.value = emptyList()
+        _dislikedTracks.value = emptyList()
         closePlaylist()
     }
 
@@ -325,6 +438,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playPlaylist(kind: Long) = viewModelScope.launch {
         if (kind == Playlist.LIKED_KIND) {
             music.playLiked()
+            return@launch
+        }
+        if (kind == Playlist.DISLIKED_KIND) {
+            music.playDisliked()
             return@launch
         }
         val uid = accountUid()
@@ -360,6 +477,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleLike(track: Track) = music.toggleLike(track)
 
+    fun toggleDislike() {
+        music.currentTrack.value?.let { music.toggleDislike(it) }
+    }
+
+    fun toggleDislike(track: Track) = music.toggleDislike(track)
+
     fun seekTo(positionMs: Long) = music.seekTo(positionMs)
 
     fun seekBy(deltaMs: Long) = music.seekBy(deltaMs)
@@ -372,6 +495,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun hasPreviousTrack(): Boolean = music.hasPreviousTrack()
 
     fun toggleShuffle() = music.toggleShuffle()
+
+    fun toggleRepeat() = music.toggleRepeat()
 
     fun setShuffle(enabled: Boolean) = music.setShuffle(enabled)
 
@@ -503,6 +628,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 trackCount = likedIds.size,
                 cover = likedPreview?.cover?.let { Cover(uri = it) },
             )
+            val dislikedIds = music.dislikedIdsOrdered(refresh = false)
+            val dislikedPreview = container.cache.dislikedTracks().firstOrNull()
+            val dislikedPlaylist = Playlist(
+                kind = Playlist.DISLIKED_KIND,
+                uid = uid,
+                title = "Мои дизлайки",
+                description = "Треки, которые вы дизлайкнули",
+                trackCount = dislikedIds.size,
+                cover = dislikedPreview?.cover?.let { Cover(uri = it) },
+            )
             // Сохраняем уже найденные обложки: сервер не отдаёт `cover` для
             // автоматических обложек, но мы могли получить её из треков раньше.
             val cachedCovers = cachedList.associate { it.kind to it.coverUri }
@@ -513,7 +648,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     playlist
                 }
             }
-            val list = listOf(likedPlaylist) + withCovers
+            val list = listOf(likedPlaylist, dislikedPlaylist) + withCovers
             // Добавляем виртуальный плейлист «Скачанные».
             val downloadsEntry = Playlist(
                 kind = Playlist.DOWNLOADS_KIND,
@@ -590,6 +725,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         playlistAllTracks = emptyList()
         likedIdsOrdered = emptyList()
         likedLoadedCount = 0
+        dislikedIdsOrdered = emptyList()
+        dislikedLoadedCount = 0
+        allTracksLoaded = false
         if (kind == Playlist.DOWNLOADS_KIND) {
             loadDownloadsPlaylist()
         } else {
@@ -602,13 +740,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val downloaded = container.downloads.tracks.value
         Log.d(TAG, "loadDownloadsPlaylist() downloaded=${downloaded.size}")
         val tracks = downloaded.map { record ->
-            Track(
+            spoofed(Track(
                 id = record.id,
                 title = record.title,
                 durationMs = record.durationMs,
                 coverUri = record.coverUri,
                 artists = listOf(Artist(name = record.artists)),
-            )
+            ))
         }
         playlistAllTracks = tracks
         _playlistAllTracksFlow.value = tracks
@@ -623,6 +761,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    /** Применяет локальные/удалённые подмены к треку для отображения в списках. */
+    private fun spoofed(track: Track): Track = music.spoofed(track)
+
+    private fun spoofedAll(tracks: List<Track>): List<Track> = tracks.map(::spoofed)
+
     fun loadPlaylistTracks(kind: Long) = viewModelScope.launch {
         Log.d(TAG, "loadPlaylistTracks(kind=$kind) start")
         _playlistLoading.value = true
@@ -630,6 +773,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         try {
             if (kind == Playlist.LIKED_KIND) {
                 loadLikedFirstPage()
+            } else if (kind == Playlist.DISLIKED_KIND) {
+                loadDislikedFirstPage()
             } else if (kind == Playlist.DOWNLOADS_KIND) {
                 loadDownloadsPlaylist()
             } else {
@@ -642,15 +787,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Догружает ВСЕ остальные треки плейлиста при начале поиска, чтобы поиск работал моментально. */
     fun loadAllTracksForSearch(kind: Long) = viewModelScope.launch {
-        if (kind == Playlist.LIKED_KIND) {
+        if (kind == Playlist.LIKED_KIND || kind == Playlist.DISLIKED_KIND) {
+            val total = if (kind == Playlist.LIKED_KIND) {
+                likedIdsOrdered.size
+            } else {
+                dislikedIdsOrdered.size
+            }
             // Если все треки уже загружены, не делаем ничего
-            if (playlistAllTracks.size >= likedIdsOrdered.size) {
+            if (playlistAllTracks.size >= total) {
                 Log.d(TAG, "loadAllTracksForSearch: already loaded ${playlistAllTracks.size} tracks, skipping")
                 return@launch
             }
-            loadAllLikedTracks()
+            if (kind == Playlist.LIKED_KIND) loadAllLikedTracks() else loadAllDislikedTracks()
+        } else {
+            // Для обычных плейлистов догружаем все треки из API, если они ещё не загружены.
+            if (_playlistHasMore.value && !_playlistLoadingMore.value) {
+                loadMorePlaylistTracks()
+            }
         }
-        // Для обычных плейлистов все треки уже загружены в playlistAllTracks через loadNormalPlaylistFirstPage
     }
 
     private suspend fun loadAllLikedTracks() {
@@ -664,23 +818,62 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         allTracksLoaded = true
         Log.d(TAG, "loadAllLikedTracks: loading ${remainingIds.size} remaining tracks")
 
-        // Грузим чанками по 50 — API не принимает больше ID за один запрос
-        for (batch in remainingIds.chunked(50)) {
-            val fetched = kotlin.runCatching { container.api.tracks(batch) }
-                .getOrDefault(emptyList())
-            Log.d(TAG, "loadAllLikedTracks: batch fetched ${fetched.size} / ${batch.size}")
-            if (fetched.isNotEmpty()) {
-                container.cache.mergeLikedTracks(fetched)
-                playlistAllTracks = playlistAllTracks + fetched
-                _playlistAllTracksFlow.value = playlistAllTracks
-                _playlistTracks.value = _playlistTracks.value + fetched
-            }
-            // Небольшая пауза между запросами, чтобы не перегружать API
-            delay(100L)
+        // Грузим чанками по 50 — API не принимает больше ID за один запрос.
+        // Загружаем чанки параллельно без задержек — как в десктопном клиенте.
+        val batches = remainingIds.chunked(50)
+        val results = coroutineScope {
+            batches.map { batch ->
+                async {
+                    kotlin.runCatching { container.api.tracks(batch) }.getOrDefault(emptyList())
+                }
+            }.map { it.await() }
+        }
+        val allFetchedRaw = results.flatten()
+        if (allFetchedRaw.isNotEmpty()) {
+            container.cache.mergeLikedTracks(allFetchedRaw)
+            val allFetched = spoofedAll(allFetchedRaw)
+            playlistAllTracks = playlistAllTracks + allFetched
+            _playlistAllTracksFlow.value = playlistAllTracks
+            _playlistTracks.value = _playlistTracks.value + allFetched
         }
         likedLoadedCount = likedIdsOrdered.size
         _playlistHasMore.value = false
         Log.d(TAG, "loadAllLikedTracks: done, total=${playlistAllTracks.size}")
+    }
+
+    private suspend fun loadAllDislikedTracks() {
+        val uid = accountUid() ?: return
+        val remainingIds = dislikedIdsOrdered.drop(dislikedLoadedCount)
+        if (remainingIds.isEmpty()) return
+        if (allTracksLoaded) {
+            Log.d(TAG, "loadAllDislikedTracks: all tracks already loaded, skipping")
+            return
+        }
+        allTracksLoaded = true
+        Log.d(TAG, "loadAllDislikedTracks: loading ${remainingIds.size} remaining tracks")
+
+        // Грузим чанками по 50 — API не принимает больше ID за один запрос.
+        val batches = remainingIds.chunked(50)
+        val results = coroutineScope {
+            batches.map { batch ->
+                async {
+                    kotlin.runCatching { container.api.dislikedTracksByIds(uid, batch) }
+                        .getOrDefault(emptyList())
+                }
+            }.map { it.await() }
+        }
+        val allFetchedRaw = results.flatten()
+        if (allFetchedRaw.isNotEmpty()) {
+            container.cache.mergeDislikedTracks(allFetchedRaw)
+            val allFetched = spoofedAll(allFetchedRaw)
+            playlistAllTracks = playlistAllTracks + allFetched
+            _playlistAllTracksFlow.value = playlistAllTracks
+            _playlistTracks.value = _playlistTracks.value + allFetched
+            _dislikedTracks.value = _dislikedTracks.value + allFetched
+        }
+        dislikedLoadedCount = dislikedIdsOrdered.size
+        _playlistHasMore.value = false
+        Log.d(TAG, "loadAllDislikedTracks: done, total=${playlistAllTracks.size}")
     }
 
     private suspend fun loadLikedFirstPage() {
@@ -700,10 +893,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             fetched.ifEmpty { firstIds.mapNotNull { cached[it] } }
         }
         likedLoadedCount = firstIds.size
-        playlistAllTracks = tracks
-        _likedTracks.value = tracks
-        _playlistTracks.value = tracks
-        _playlistAllTracksFlow.value = tracks
+        val displayTracks = spoofedAll(tracks)
+        playlistAllTracks = displayTracks
+        _likedTracks.value = displayTracks
+        _playlistTracks.value = displayTracks
+        _playlistAllTracksFlow.value = displayTracks
         _playlistHasMore.value = likedIdsOrdered.size > firstIds.size
         _openedPlaylist.value = Playlist(
             kind = Playlist.LIKED_KIND,
@@ -711,7 +905,40 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             title = "Мне нравится",
             description = "Все ваши лайки · ${likedIdsOrdered.size} треков",
             trackCount = likedIdsOrdered.size,
-            cover = (tracks.firstOrNull() ?: cached.values.firstOrNull())?.cover?.let { Cover(uri = it) },
+            cover = (displayTracks.firstOrNull() ?: cached.values.firstOrNull())?.cover?.let { Cover(uri = it) },
+        )
+    }
+
+    private suspend fun loadDislikedFirstPage() {
+        val uid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return
+        }
+        dislikedIdsOrdered = music.dislikedIdsOrdered(refresh = !isOffline.value)
+        val firstIds = dislikedIdsOrdered.take(50)
+        val cached = container.cache.dislikedTracks().associateBy { it.id }
+        val tracks = if (isOffline.value) {
+            firstIds.mapNotNull { cached[it] }
+        } else {
+            val fetched = kotlin.runCatching { container.api.dislikedTracksByIds(uid, firstIds) }
+                .getOrDefault(emptyList())
+            if (fetched.isNotEmpty()) container.cache.mergeDislikedTracks(fetched)
+            fetched.ifEmpty { firstIds.mapNotNull { cached[it] } }
+        }
+        dislikedLoadedCount = firstIds.size
+        val displayTracks = spoofedAll(tracks)
+        playlistAllTracks = displayTracks
+        _dislikedTracks.value = displayTracks
+        _playlistTracks.value = displayTracks
+        _playlistAllTracksFlow.value = displayTracks
+        _playlistHasMore.value = dislikedIdsOrdered.size > firstIds.size
+        _openedPlaylist.value = Playlist(
+            kind = Playlist.DISLIKED_KIND,
+            uid = uid,
+            title = "Мои дизлайки",
+            description = "Все ваши дизлайки · ${dislikedIdsOrdered.size} треков",
+            trackCount = dislikedIdsOrdered.size,
+            cover = (displayTracks.firstOrNull() ?: cached.values.firstOrNull())?.cover?.let { Cover(uri = it) },
         )
     }
 
@@ -721,7 +948,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _banner.value = "нужен вход в аккаунт"
             return
         }
-        val cached = container.cache.playlistTracks(kind)
+        val cached = spoofedAll(container.cache.playlistTracks(kind))
         Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) cached=${cached.size}")
         if (cached.isNotEmpty()) {
             playlistAllTracks = cached
@@ -742,7 +969,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) detail null")
             return
         }
-        val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
+        val all = spoofedAll(detail.tracks.mapNotNull { it.track }.distinctBy { it.id })
         if (all.isNotEmpty()) {
             playlistAllTracks = all
             _playlistAllTracksFlow.value = all
@@ -773,7 +1000,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val uid = accountUid() ?: return
         val ownerUid = playlistOwnerUid(kind, uid)
         val detail = loadPlaylistDetail(ownerUid, kind) ?: return
-        val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
+        val all = spoofedAll(detail.tracks.mapNotNull { it.track }.distinctBy { it.id })
         if (all.isEmpty()) return
 
         playlistAllTracks = all
@@ -810,7 +1037,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _playlistLoadingMore.value = true
         try {
             val opened = _openedPlaylist.value ?: return@launch
-            if (opened.isLiked) {
+            if (opened.isDisliked) {
+                val uid = accountUid() ?: return@launch
+                val nextIds = dislikedIdsOrdered.drop(dislikedLoadedCount).take(50)
+                if (nextIds.isEmpty()) {
+                    _playlistHasMore.value = false
+                    return@launch
+                }
+                val cached = container.cache.dislikedTracks().associateBy { it.id }
+                val tracks = if (isOffline.value) {
+                    nextIds.mapNotNull { cached[it] }
+                } else {
+                    val fetched = kotlin.runCatching { container.api.dislikedTracksByIds(uid, nextIds) }
+                        .getOrDefault(emptyList())
+                    if (fetched.isNotEmpty()) container.cache.mergeDislikedTracks(fetched)
+                    fetched.ifEmpty { nextIds.mapNotNull { cached[it] } }
+                }
+                appendPlaylistTracks(tracks, isDisliked = true)
+                dislikedLoadedCount += nextIds.size
+                _playlistHasMore.value = dislikedLoadedCount < dislikedIdsOrdered.size
+            } else if (opened.isLiked) {
                 val uid = accountUid() ?: return@launch
                 val nextIds = likedIdsOrdered.drop(likedLoadedCount).take(50)
                 if (nextIds.isEmpty()) {
@@ -839,15 +1085,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun appendPlaylistTracks(tracks: List<Track>, isLiked: Boolean) {
+    private fun appendPlaylistTracks(
+        tracks: List<Track>,
+        isLiked: Boolean = false,
+        isDisliked: Boolean = false,
+    ) {
         if (tracks.isEmpty()) return
         val existing = _playlistTracks.value.mapTo(HashSet()) { it.id }
-        val fresh = tracks.filter { it.id !in existing }
+        val fresh = spoofedAll(tracks).filter { it.id !in existing }
         if (fresh.isEmpty()) return
         _playlistTracks.value = _playlistTracks.value + fresh
         playlistAllTracks = playlistAllTracks + fresh
         _playlistAllTracksFlow.value = playlistAllTracks
         if (isLiked) _likedTracks.value = _likedTracks.value + fresh
+        if (isDisliked) _dislikedTracks.value = _dislikedTracks.value + fresh
     }
 
     fun closePlaylist() {
@@ -859,6 +1110,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         playlistAllTracks = emptyList()
         likedIdsOrdered = emptyList()
         likedLoadedCount = 0
+        dislikedIdsOrdered = emptyList()
+        dislikedLoadedCount = 0
+        allTracksLoaded = false
     }
 
     fun closeTrackMenu() {
@@ -907,6 +1161,80 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun playTrackOriginal(track: Track) = viewModelScope.launch { music.playTrackOriginal(track) }
 
+    /** Заменяет аудио трека на локальный файл (для удалённых с Яндекса треков). */
+    fun replaceTrackAudio(trackId: Long, source: File, remoteFirst: Boolean) = viewModelScope.launch {
+        music.replaceTrackAudio(trackId, source, remoteFirst)
+        refreshLocalTrack(trackId)
+    }
+
+    /** Заменяет обложку трека на локальный файл. */
+    fun replaceTrackCover(trackId: Long, source: File) = viewModelScope.launch {
+        music.replaceTrackCover(trackId, source, findTrack(trackId))
+        refreshLocalTrack(trackId)
+    }
+
+    /** Заменяет название трека (для любого трека). */
+    fun replaceTrackTitle(trackId: Long, title: String) = viewModelScope.launch {
+        music.replaceTrackTitle(trackId, title, findTrack(trackId))
+        refreshLocalTrack(trackId)
+    }
+
+    fun clearTrackTitle(trackId: Long) = viewModelScope.launch {
+        music.clearTrackTitle(trackId)
+        refreshLocalTrack(trackId)
+    }
+
+    fun clearTrackCover(trackId: Long) = viewModelScope.launch {
+        music.clearTrackCover(trackId)
+        refreshLocalTrack(trackId)
+    }
+
+    /**
+     * Обновляет трек во всех загруженных списках после локальной подмены.
+     *
+     * Применяем полный спуф заново: так одновременно обновляются название,
+     * обложка, доступность и индикатор аудио-подмены.
+     */
+    private fun refreshLocalTrack(trackId: Long) {
+        fun update(track: Track): Track =
+            if (track.id != trackId) track else music.spoofed(track)
+
+        fun updateList(list: List<Track>): List<Track> = list.map(::update)
+
+        playlistAllTracks = updateList(playlistAllTracks)
+        _playlistAllTracksFlow.value = updateList(_playlistAllTracksFlow.value)
+        _playlistTracks.value = updateList(_playlistTracks.value)
+        _likedTracks.value = updateList(_likedTracks.value)
+        _dislikedTracks.value = updateList(_dislikedTracks.value)
+        _searchTracks.value = updateList(_searchTracks.value)
+        _detail.value = _detail.value.copy(tracks = updateList(_detail.value.tracks))
+        _menuTrack.value = _menuTrack.value?.let(::update)
+        _infoTrack.value = _infoTrack.value?.let(::update)
+        _replacementFocus.value = _replacementFocus.value?.let(::update)
+
+        music.applyLocalSpoof(trackId)
+    }
+
+    /** Ищет трек во всех загруженных списках (для сохранения исходных метаданных). */
+    private fun findTrack(trackId: Long): Track? =
+        _menuTrack.value?.takeIf { it.id == trackId }
+            ?: _infoTrack.value?.takeIf { it.id == trackId }
+            ?: music.currentTrack.value?.takeIf { it.id == trackId }
+            ?: music.tracks.value.firstOrNull { it.id == trackId }
+            ?: _playlistTracks.value.firstOrNull { it.id == trackId }
+            ?: playlistAllTracks.firstOrNull { it.id == trackId }
+            ?: _likedTracks.value.firstOrNull { it.id == trackId }
+            ?: _dislikedTracks.value.firstOrNull { it.id == trackId }
+            ?: _searchTracks.value.firstOrNull { it.id == trackId }
+            ?: _detail.value.tracks.firstOrNull { it.id == trackId }
+
+    /** Удаляет все подмены для трека. */
+    fun removeTrackReplacement(trackId: Long) = viewModelScope.launch {
+        music.removeTrackReplacement(trackId)
+        refreshLocalTrack(trackId)
+        _banner.value = "подмена удалена"
+    }
+
     fun loadLyrics(track: Track) = music.loadLyrics(track)
 
     // ── Поиск ──────────────────────────────────────────────────────────
@@ -925,7 +1253,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _searching.value = true
             delay(300)
             val result = kotlin.runCatching { container.api.searchBundle(text) }.getOrNull()
-            _searchTracks.value = result?.tracks ?: emptyList()
+            _searchTracks.value = spoofedAll(result?.tracks ?: emptyList())
             _searchArtists.value = result?.artists ?: emptyList()
             _searchAlbums.value = result?.albums ?: emptyList()
             _searchTotals.value = Triple(
@@ -982,7 +1310,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 title = artist?.name?.ifBlank { name } ?: name,
                 subtitle = "Исполнитель · ${tracks.size} треков",
                 coverUri = artist?.coverUri ?: tracks.firstOrNull()?.cover,
-                tracks = tracks,
+                tracks = spoofedAll(tracks),
                 loading = false,
                 error = if (tracks.isEmpty()) "Не удалось загрузить треки исполнителя" else null,
                 artist = artist ?: Artist(id = id, name = name),
@@ -1006,7 +1334,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 subtitle = result?.album?.artistNames?.ifBlank { result.album.year?.toString() ?: "Альбом" }
                     ?: "Альбом",
                 coverUri = result?.album?.cover ?: result?.tracks?.firstOrNull()?.cover,
-                tracks = result?.tracks ?: emptyList(),
+                tracks = spoofedAll(result?.tracks ?: emptyList()),
                 loading = false,
                 error = if (result == null) "Не удалось загрузить альбом" else null,
                 album = result?.album,
@@ -1301,20 +1629,92 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Экспорт всего конфига в файл, выбранный пользователем (SAF). */
-    fun exportCensorConfig(uri: Uri) = viewModelScope.launch {
-        val file = kotlin.runCatching { container.censor.exportConfig() }.getOrNull()
-        if (file == null) {
-            _banner.value = "не удалось экспортировать"
-            return@launch
-        }
+    /** Импорт конфига из файла, выбранного через SAF. */
+    fun importConfigFromUri(uri: Uri) = viewModelScope.launch {
+        _banner.value = "импортирую конфиг…"
         val context = getApplication<Application>()
-        val ok = kotlin.runCatching {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                file.inputStream().use { input -> input.copyTo(output) }
-            } != null
-        }.getOrDefault(false)
-        _banner.value = if (ok) "конфиг экспортирован" else "не удалось сохранить файл"
+        val result = kotlin.runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                container.censor.importConfigFromStream(input)
+            }
+        }.getOrNull()
+        when (result) {
+            null -> _banner.value = "не удалось прочитать файл"
+            is LocalConfigResult.Success ->
+                _banner.value = "импортировано записей: ${result.imported}, аудио: ${result.audioFiles}"
+
+            is LocalConfigResult.Error -> _banner.value = result.message
+        }
+    }
+
+    /**
+     * Импорт конфига из выбранной папки (SAF).
+     *
+     * Samsung My Files не показывает `.json` в файловом пикере, поэтому
+     * импорт идёт через выбор папки: приложение само находит
+     * `fckcensor-config.json` (или первый другой `.json`) и читает его потоком.
+     */
+    fun importConfigFromFolder(treeUri: Uri) = viewModelScope.launch {
+        _banner.value = "ищу fckcensor-config.json…"
+        val context = getApplication<Application>()
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            kotlin.runCatching {
+                val tree = DocumentFile.fromTreeUri(context, treeUri) ?: return@runCatching null
+                val files = tree.listFiles()
+                val config = files.firstOrNull {
+                    it.isFile && it.name.equals("fckcensor-config.json", ignoreCase = true)
+                } ?: files.firstOrNull {
+                    it.isFile && it.name?.endsWith(".json", ignoreCase = true) == true
+                } ?: return@runCatching null
+                context.contentResolver.openInputStream(config.uri)?.use { input ->
+                    container.censor.importConfigFromStream(input)
+                }
+            }.getOrNull()
+        }
+        when (result) {
+            null -> _banner.value = "в папке нет fckcensor-config.json"
+            is LocalConfigResult.Success ->
+                _banner.value = "импортировано записей: ${result.imported}, аудио: ${result.audioFiles}"
+
+            is LocalConfigResult.Error -> _banner.value = result.message
+        }
+    }
+
+    /**
+     * Экспорт всего конфига в папку, выбранную пользователем (SAF).
+     *
+     * Файл всегда называется `fckcensor-config.json` и перезаписывается на
+     * месте, поэтому в проводнике не появляются копии `(1)`, а старый
+     * нулевой файл заменяется новым.
+     */
+    fun exportCensorConfigToFolder(treeUri: Uri, includeAudio: Boolean = false) = viewModelScope.launch {
+        _banner.value = if (includeAudio) "экспортирую конфиг с аудио…" else "экспортирую конфиг…"
+        val context = getApplication<Application>()
+        var lastReportedMb = 0L
+        val fileName = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            kotlin.runCatching {
+                val tree = DocumentFile.fromTreeUri(context, treeUri) ?: return@runCatching null
+                val file = tree.findFile("fckcensor-config.json")
+                    ?: tree.createFile("application/json", "fckcensor-config.json")
+                    ?: return@runCatching null
+                context.contentResolver.openOutputStream(file.uri, "wt")?.use { output ->
+                    container.censor.exportConfigTo(output, includeAudio) { bytes ->
+                        val mb = bytes / (1024 * 1024)
+                        if (mb >= lastReportedMb + 4) {
+                            lastReportedMb = mb
+                            _banner.value = "экспорт: $mb МБ…"
+                        }
+                    }
+                    output.flush()
+                } ?: return@runCatching null
+                file.name ?: "fckcensor-config.json"
+            }.getOrNull()
+        }
+        _banner.value = when {
+            fileName == null -> "не удалось сохранить файл"
+            includeAudio -> "конфиг с аудио экспортирован: $fileName"
+            else -> "конфиг экспортирован: $fileName"
+        }
     }
 
     fun downloadPlaylistAll(tracks: List<Track>) = viewModelScope.launch {
@@ -1323,8 +1723,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         // Всегда загружаем полный список треков плейлиста из API,
         // иначе будет загружена только текущая страница (первые 50),
         // и скачивание завершится сразу с "все треки уже скачаны".
-        if (!opened.isLiked) {
-            loadAllPlaylistTracks(opened.kind)
+        when {
+            opened.isLiked -> loadAllLikedTracks()
+            opened.isDisliked -> loadAllDislikedTracks()
+            !opened.isVirtual -> loadAllPlaylistTracks(opened.kind)
         }
 
         val allTracks = if (playlistAllTracks.isNotEmpty()) playlistAllTracks else tracks
@@ -1357,7 +1759,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val uid = accountUid() ?: return
         val ownerUid = playlistOwnerUid(kind, uid)
         val detail = loadPlaylistDetail(ownerUid, kind) ?: return
-        val all = detail.tracks.mapNotNull { it.track }.distinctBy { it.id }
+        val all = spoofedAll(detail.tracks.mapNotNull { it.track }.distinctBy { it.id })
         if (all.isNotEmpty()) {
             playlistAllTracks = all
             _playlistAllTracksFlow.value = all
@@ -1422,7 +1824,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun loadPlaylistPicker(track: Track) = viewModelScope.launch {
         val uid = music.uid ?: return@launch
-        val kinds = _playlists.value.map { it.kind }
+        // Виртуальные плейлисты (лайки/дизлайки/скачанные) не существуют на сервере.
+        val kinds = _playlists.value.filterNot { it.isVirtual }.map { it.kind }
         val details = kotlin.runCatching { container.api.playlistsWithTracks(uid, kinds) }
             .getOrDefault(emptyList())
         val byKind = details.associateBy { it.kind }

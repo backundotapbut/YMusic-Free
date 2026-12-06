@@ -34,11 +34,16 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbDownOffAlt
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,6 +77,7 @@ val LocalTrackMenuOpener = compositionLocalOf<((Track) -> Unit)?> { null }
 fun TrackMenuOverlay(
     track: Track?,
     isLiked: Boolean,
+    isDisliked: Boolean,
     isDownloaded: Boolean,
     downloadProgress: Float?,
     isSpoofed: Boolean,
@@ -80,6 +86,7 @@ fun TrackMenuOverlay(
     onAddToQueue: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onToggleLike: () -> Unit,
+    onToggleDislike: () -> Unit,
     onDownload: () -> Unit,
     onDeleteDownload: () -> Unit,
     onShare: () -> Unit,
@@ -88,6 +95,7 @@ fun TrackMenuOverlay(
     onOpenArtist: (Artist) -> Unit,
     onPlayOriginal: (() -> Unit)?,
     onPlayWaveFromTrack: (() -> Unit)?,
+    onOpenReplacements: (() -> Unit)? = null,
     bottomPadding: Dp = 0.dp,
 ) {
     if (track == null) return
@@ -158,6 +166,12 @@ fun TrackMenuOverlay(
                 tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 onClick = onToggleLike,
             )
+            MenuAction(
+                icon = if (isDisliked) Icons.Filled.ThumbDown else Icons.Filled.ThumbDownOffAlt,
+                label = if (isDisliked) "Убрать дизлайк" else "Не нравится",
+                tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                onClick = onToggleDislike,
+            )
             if (isDownloaded) {
                 MenuAction(
                     icon = Icons.Filled.DownloadDone,
@@ -200,7 +214,9 @@ fun TrackMenuOverlay(
                 onClick = onInfo,
             )
 
-            if (onOpenAlbum != null || track.artists.isNotEmpty() || (isSpoofed && onPlayOriginal != null) || onPlayWaveFromTrack != null) {
+            if (onOpenAlbum != null || track.artists.isNotEmpty() || (isSpoofed && onPlayOriginal != null) ||
+                onPlayWaveFromTrack != null || onOpenReplacements != null
+            ) {
                 MenuDivider()
             }
             if (onOpenAlbum != null) {
@@ -232,6 +248,18 @@ fun TrackMenuOverlay(
                     icon = Icons.AutoMirrored.Filled.QueueMusic,
                     label = "Моя волна по треку",
                     tint = MaterialTheme.colorScheme.primary,
+                    onClick = it,
+                )
+            }
+            onOpenReplacements?.let {
+                MenuAction(
+                    icon = Icons.Filled.Tune,
+                    label = "Подмены трека…",
+                    tint = if (!track.available || isSpoofed) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
                     onClick = it,
                 )
             }
@@ -547,7 +575,7 @@ private fun InfoRow(
 }
 
 @Composable
-private fun MenuAction(
+internal fun MenuAction(
     icon: ImageVector,
     label: String,
     onClick: () -> Unit,
@@ -582,7 +610,7 @@ private fun MenuAction(
 }
 
 @Composable
-private fun MenuDivider() {
+internal fun MenuDivider() {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -597,7 +625,7 @@ private fun MenuDivider() {
  * через [consumeClicks], чтобы тап по пункту меню не закрывал шторку.
  */
 @Composable
-private fun OverlayScrim(
+internal fun OverlayScrim(
     onDismiss: () -> Unit,
     content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit,
 ) {
@@ -614,7 +642,7 @@ private fun OverlayScrim(
 
 /** Поглощает нажатия по пустым местам панели, не пропуская их к затемнению. */
 @Composable
-private fun Modifier.consumeClicks(): Modifier = clickable(
+internal fun Modifier.consumeClicks(): Modifier = clickable(
     interactionSource = remember { MutableInteractionSource() },
     indication = null,
 ) { }

@@ -41,6 +41,21 @@ object Http {
             .build()
     }
 
+    /**
+     * Быстрый клиент для проверки реальной доступности Яндекса.
+     * Короткие таймауты и без повторов: если сеть «E» не тянет запрос,
+     * приложение должно узнать об этом за секунды, а не за минуты.
+     */
+    val probeClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(6, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
     /** Клиент для скачивания файлов треков: длинные таймауты, без логирования. */
     val downloadClient: OkHttpClient by lazy {
         client.newBuilder()

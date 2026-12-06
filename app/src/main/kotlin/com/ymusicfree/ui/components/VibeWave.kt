@@ -4,6 +4,7 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.util.Log
 import android.view.View
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
@@ -78,7 +79,7 @@ fun VibeWave(
     SideEffect {
         renderer.update(
             playing = playing,
-            colors = colors,
+            colors = if (playing) colors else PausedWaveColors,
             bands = bands,
             level = level,
             sensitivity = sensitivity,
@@ -94,6 +95,8 @@ fun VibeWave(
         GLSurfaceView(context).apply {
             setEGLContextClientVersion(2)
             setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+            // Фиксированный квадратный буфер 720×720 — волна рисуется в 1:1,
+            // затем масштабируется под размер карточки через параметр size.
             holder.setFixedSize(720, 720)
             // В Compose обычный SurfaceView прячется за окном: поднимаем
             // GL-слой над окном, иначе волна выглядит чёрным прямоугольником.
@@ -160,7 +163,7 @@ private const val TAG = "VibeWave"
 private const val NOISE_SIZE = 360
 private const val SPARK_SIZE = 512
 
-private val FALLBACK_COLORS = listOf(Color(0xFFFFDB4D), Color(0xFF8E7BFF))
+private val FALLBACK_COLORS = PausedWaveColors
 
 /** Цвета в порядке, который ждёт composite-шейдер: bottom, middle, top. */
 private fun shaderColors(colors: List<Color>): FloatArray {
@@ -732,8 +735,8 @@ float snoise3(vec3 v) {
 }
 
 vec2 getEffectUv() {
-  float invMinScreenScale = 1.0 / (min(vScreenSize.x, vScreenSize.y) * vScale);
-  return (textureUv * 2.0 - 1.0) * vScreenSize * invMinScreenScale;
+  vec2 invScreenScale = 1.0 / (vScreenSize * vScale);
+  return (textureUv * 2.0 - 1.0) * vScreenSize * invScreenScale;
 }
 
 float getLayerNoise(vec2 uv, float reaction, vec2 noiseOffset, float offset) {
@@ -894,8 +897,8 @@ float shapeSpark(float rawSpark) {
 }
 
 vec2 getEffectUv() {
-  float invMinScreenScale = 1.0 / (min(vScreenSize.x, vScreenSize.y) * vScale);
-  return (textureUv * 2.0 - 1.0) * vScreenSize * invMinScreenScale;
+  vec2 invScreenScale = 1.0 / (vScreenSize * vScale);
+  return (textureUv * 2.0 - 1.0) * vScreenSize * invScreenScale;
 }
 
 vec4 makeBlobFromCachedNoise(

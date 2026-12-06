@@ -31,18 +31,23 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import android.net.Uri
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.ui.PlayerViewModel
@@ -51,6 +56,7 @@ import com.ymusicfree.ui.components.VibeWave
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.components.rememberCoverPaletteForTrack
 import com.ymusicfree.ui.theme.TextSecondary
+import java.io.File
 
 /**
  * Главная: большая аудио-реактивная волна вместо «окна текущего трека»,
@@ -78,8 +84,45 @@ fun HomeScreen(
     val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
-    val palette = rememberCoverPaletteForTrack(current)
+    var replaceTrackId: Long? = null
+
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "track_$id.mp3")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackAudio(id, copied, settings.censorshipPriority == ReplacementPrioritySetting.REMOTE)
+        }
+        replaceTrackId = null
+    }
+
+    val coverPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "cover_$id.jpg")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackCover(id, copied)
+        }
+        replaceTrackId = null
+    }
+
+    val palette = rememberCoverPaletteForTrack(current, context)
 
     LazyColumn(
         modifier = Modifier
@@ -232,6 +275,14 @@ fun HomeScreen(
                     },
                     onLike = { viewModel.toggleLike(track) },
                     onPlayOriginal = { viewModel.playTrackOriginal(track) },
+                    onReplaceAudio = {
+                        replaceTrackId = track.id
+                        audioPicker.launch(arrayOf("audio/*"))
+                    },
+                    onReplaceCover = {
+                        replaceTrackId = track.id
+                        coverPicker.launch(arrayOf("image/*"))
+                    },
                 )
                 if (index == queue.lastIndex) {
                     Spacer(Modifier.height(8.dp))
@@ -247,6 +298,7 @@ private fun queueLabel(source: QueueSource): String {
     val prefix = when (source.kind) {
         QueueKind.WAVE -> "Волна"
         QueueKind.LIKED -> "Мне нравится"
+        QueueKind.DISLIKED -> "Мои дизлайки"
         QueueKind.PLAYLIST -> "Плейлист"
         QueueKind.ALBUM -> "Альбом"
         QueueKind.ARTIST -> "Исполнитель"

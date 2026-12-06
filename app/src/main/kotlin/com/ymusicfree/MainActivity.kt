@@ -1,12 +1,15 @@
 package com.ymusicfree
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -61,10 +64,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import java.io.File
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ymusicfree.AppContainer
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlaylistPickerItem
 import com.ymusicfree.ui.PlaylistPickerState
@@ -74,6 +79,7 @@ import com.ymusicfree.ui.components.LocalTrackMenuOpener
 import com.ymusicfree.ui.components.LoginSheet
 import com.ymusicfree.ui.components.MiniPlayer
 import com.ymusicfree.ui.components.PlaylistPickerOverlay
+import com.ymusicfree.ui.components.ReplacementsOverlay
 import com.ymusicfree.ui.components.TrackInfoOverlay
 import com.ymusicfree.ui.components.TrackMenuOverlay
 import com.ymusicfree.ui.components.glassSurface
@@ -151,6 +157,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val position by viewModel.positionMs.collectAsStateWithLifecycle()
     val duration by viewModel.durationMs.collectAsStateWithLifecycle()
     val liked by viewModel.likedIds.collectAsStateWithLifecycle()
+    val disliked by viewModel.dislikedIds.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val source by viewModel.queueSource.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
@@ -161,6 +168,84 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val playlistLoading by viewModel.playlistLoading.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val density = LocalDensity.current
+
+    val replacementsOpen by viewModel.replacementsOpen.collectAsStateWithLifecycle()
+    val replacementFocus by viewModel.replacementFocus.collectAsStateWithLifecycle()
+    val replacementEntries by viewModel.replacementEntries.collectAsStateWithLifecycle()
+
+    // Импорт конфига идёт через выбор папки: Samsung My Files не показывает
+    // .json в файловом пикере. Приложение само находит fckcensor-config.json.
+    val configPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        viewModel.importConfigFromFolder(uri)
+    }
+
+    var exportIncludeAudio by remember { mutableStateOf(false) }
+    val exportPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        viewModel.exportCensorConfigToFolder(uri, exportIncludeAudio)
+    }
+
+    // Пикеры для замены аудио/обложки из центра подмен. Требуют要知道 целевой трек.
+    var replaceTrackId by remember { mutableStateOf<Long?>(null) }
+
+    val audioPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "track_$id.mp3")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackAudio(
+                id,
+                copied,
+                settings.censorshipPriority == ReplacementPrioritySetting.REMOTE,
+            )
+        }
+        replaceTrackId = null
+    }
+
+    val coverPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "cover_$id.jpg")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackCover(id, copied)
+        }
+        replaceTrackId = null
+    }
 
     // Реальная высота мини-плеера и нижней навигации. Меняется при включении/
     // выключении прогресса в мини-плеере, поэтому меню нельзя сдвигать фиксированным отступом.
@@ -389,11 +474,13 @@ fun AppRoot(viewModel: PlayerViewModel) {
                         if (showMenu) {
                             menuTrack?.let { track ->
                                 val isLiked = liked.contains(track.id)
+                                val isDisliked = disliked.contains(track.id)
                                 val isDownloaded = downloadedIds.contains(track.id)
                                 val progress = viewModel.downloadProgress.value[track.id] ?: 0f
                                 TrackMenuOverlay(
                                     track = track,
                                     isLiked = isLiked,
+                                    isDisliked = isDisliked,
                                     isDownloaded = isDownloaded,
                                     downloadProgress = if (progress > 0f) progress else null,
                                     isSpoofed = viewModel.hasPlayerReplacement(track.id),
@@ -403,6 +490,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     onAddToQueue = { viewModel.addToQueue(track) },
                                     onAddToPlaylist = { viewModel.openPlaylistPicker(track) },
                                     onToggleLike = { viewModel.toggleLike(track) },
+                                    onToggleDislike = { viewModel.toggleDislike(track) },
                                     onDownload = { viewModel.download(track) },
                                     onDeleteDownload = { viewModel.deleteDownload(track.id) },
                                     onShare = { viewModel.shareTrack(track) },
@@ -411,6 +499,10 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     onOpenArtist = { viewModel.openArtistForTrack(track) },
                                     onPlayOriginal = { viewModel.playTrackOriginal(track) },
                                     onPlayWaveFromTrack = { viewModel.playWaveFromTrack(track.id, track.title, track.cover) },
+                                    onOpenReplacements = {
+                                        viewModel.closeTrackMenu()
+                                        viewModel.openReplacements(track)
+                                    },
                                 )
                             }
                         }
@@ -432,6 +524,55 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     onOpenArtist = { viewModel.openArtistForTrack(track) },
                                 )
                             }
+                        }
+
+                        val focusedEntry = replacementEntries.firstOrNull {
+                            it.track.id == replacementFocus?.id
+                        }
+                        if (replacementsOpen) {
+                            ReplacementsOverlay(
+                                focused = focusedEntry,
+                                focusedTrack = replacementFocus,
+                                entries = replacementEntries,
+                                bottomPadding = menuBottomPadding,
+                                onDismiss = { viewModel.closeReplacements() },
+                                onSelect = { viewModel.openReplacements(it) },
+                                onReplaceAudio = { track ->
+                                    viewModel.closeReplacements()
+                                    replaceTrackId = track.id
+                                    audioPicker.launch(arrayOf("audio/*"))
+                                },
+                                onReplaceCover = { track ->
+                                    viewModel.closeReplacements()
+                                    replaceTrackId = track.id
+                                    coverPicker.launch(arrayOf("image/*"))
+                                },
+                                onSaveTitle = { track, title ->
+                                    viewModel.closeReplacements()
+                                    viewModel.replaceTrackTitle(track.id, title)
+                                },
+                                onClearTitle = { track ->
+                                    viewModel.closeReplacements()
+                                    viewModel.clearTrackTitle(track.id)
+                                },
+                                onClearCover = { track ->
+                                    viewModel.closeReplacements()
+                                    viewModel.clearTrackCover(track.id)
+                                },
+                                onRemoveAll = { track ->
+                                    viewModel.closeReplacements()
+                                    viewModel.removeTrackReplacement(track.id)
+                                },
+                                onTogglePriority = { track ->
+                                    viewModel.closeReplacements()
+                                    viewModel.togglePriority(track.id)
+                                },
+                                onImportConfig = { configPicker.launch(null) },
+                                onExportConfig = { includeAudio ->
+                                    exportIncludeAudio = includeAudio
+                                    exportPicker.launch(null)
+                                },
+                            )
                         }
                     }
                 }

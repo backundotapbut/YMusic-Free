@@ -17,8 +17,10 @@ import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Sync
@@ -66,9 +68,12 @@ fun TrackRow(
     onAlbumClick: (() -> Unit)? = null,
     onLike: (() -> Unit)? = null,
     onPlayOriginal: (() -> Unit)? = null,
+    onReplaceAudio: (() -> Unit)? = null,
+    onReplaceCover: (() -> Unit)? = null,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val openGlobalMenu = LocalTrackMenuOpener.current
+    val unavailable = !track.available
 
     Row(
         modifier = modifier
@@ -89,6 +94,8 @@ fun TrackRow(
                     style = MaterialTheme.typography.titleMedium,
                     color = if (playing) {
                         MaterialTheme.colorScheme.primary
+                    } else if (unavailable) {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
                     } else {
                         MaterialTheme.colorScheme.onSurface
                     },
@@ -100,6 +107,14 @@ fun TrackRow(
                         imageVector = Icons.Filled.Sync,
                         contentDescription = "Подмена аудио",
                         tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp).padding(horizontal = 4.dp),
+                    )
+                }
+                if (unavailable) {
+                    Icon(
+                        imageVector = Icons.Filled.Error,
+                        contentDescription = "Трек недоступен",
+                        tint = MaterialTheme.colorScheme.error,
                         modifier = Modifier.size(14.dp).padding(horizontal = 4.dp),
                     )
                 }
@@ -232,6 +247,26 @@ fun TrackRow(
                         onClick = {
                             menuOpen = false
                             onPlayOriginal()
+                        },
+                    )
+                }
+                if (unavailable && onReplaceAudio != null) {
+                    DropdownMenuItem(
+                        text = { Text("Заменить треком из файла") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onReplaceAudio()
+                        },
+                    )
+                }
+                if (unavailable && onReplaceCover != null) {
+                    DropdownMenuItem(
+                        text = { Text("Заменить обложку из файла") },
+                        leadingIcon = { Icon(Icons.Filled.Image, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onReplaceCover()
                         },
                     )
                 }

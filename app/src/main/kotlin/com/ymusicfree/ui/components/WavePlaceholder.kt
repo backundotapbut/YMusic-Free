@@ -31,6 +31,9 @@ import kotlin.math.sin
 /** Пустой спектр — используется как «нет реальных данных». */
 val EmptyBands: FloatArray = FloatArray(0)
 
+/** Цвета волны в паузе: жёлтый и розовый, как в Яндекс.Музыке. */
+val PausedWaveColors: List<Color> = listOf(Color(0xFFFFDB4D), Color(0xFFFF6B81))
+
 /**
  * Аудио-реактивная волна.
  *
@@ -46,7 +49,7 @@ fun AudioWave(
     playing: Boolean,
     modifier: Modifier = Modifier,
     height: Dp = 180.dp,
-    colors: List<Color> = rememberCoverPaletteForTrack(track),
+    colors: List<Color>,
     bands: FloatArray = EmptyBands,
     level: Float = 0f,
     style: WaveStyle = WaveStyle.BOTH,
@@ -68,7 +71,7 @@ fun AudioWave(
         label = "phase",
     )
 
-    val palette = colors.ifEmpty { listOf(Color(0xFFFFDB4D), Color(0xFF8E7BFF)) }
+    val palette = if (playing) colors.ifEmpty { PausedWaveColors } else PausedWaveColors
     val start = palette.first()
     val hasRealBands = bands.isNotEmpty()
     // Смещение фазы, засеиваемое id трека: без реальных FFT-данных разные

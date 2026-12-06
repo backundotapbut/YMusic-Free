@@ -1,5 +1,6 @@
 package com.ymusicfree.ui.screens
 
+import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -20,18 +21,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import android.util.Log
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -43,6 +32,20 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,10 +58,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.io.File
+import kotlinx.coroutines.flow.collectLatest
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueKind
@@ -98,6 +105,46 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     var createDialogOpen by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
     var deleteConfirmPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    var replaceTrackId: Long? = null
+    val context = LocalContext.current
+
+    val audioPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: android.net.Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "track_$id.mp3")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackAudio(id, copied, settings.censorshipPriority == ReplacementPrioritySetting.REMOTE)
+        }
+        replaceTrackId = null
+    }
+
+    val coverPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: android.net.Uri? ->
+        uri ?: return@rememberLauncherForActivityResult
+        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val cache = File(context.cacheDir, "import").apply { mkdirs() }
+        val target = File(cache, "cover_$id.jpg")
+        val copied = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            target
+        }.getOrNull()
+        if (copied != null) {
+            viewModel.replaceTrackCover(id, copied)
+        }
+        replaceTrackId = null
+    }
 
     LaunchedEffect(Unit) { viewModel.loadPlaylists() }
 
@@ -131,6 +178,14 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             onDownloadAll = { viewModel.downloadPlaylistAll(tracks) },
             onDeleteDownloads = { viewModel.deletePlaylistDownloads(tracks) },
             onDeleteTrackDownload = { viewModel.deleteDownload(it.id) },
+            onReplaceAudio = { track ->
+                replaceTrackId = track.id
+                audioPicker.launch(arrayOf("audio/*"))
+            },
+            onReplaceCover = { track ->
+                replaceTrackId = track.id
+                coverPicker.launch(arrayOf("image/*"))
+            },
             viewModel = viewModel,
         )
         return
@@ -318,15 +373,19 @@ private fun PlaylistRow(
             expanded = menuOpen,
             onDismissRequest = { menuOpen = false },
         ) {
-            DropdownMenuItem(
-                text = { Text("Моя волна по плейлисту") },
-                leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                onClick = {
-                    menuOpen = false
-                    onWaveFromPlaylist()
-                },
-            )
-            if (playlist.kind != Playlist.LIKED_KIND && playlist.kind != Playlist.DOWNLOADS_KIND) {
+            // Волна строится только по реальному плейлисту: у виртуальных
+            // (лайки/дизлайки/скачанные) нет серверного kind.
+            if (!playlist.isVirtual) {
+                DropdownMenuItem(
+                    text = { Text("Моя волна по плейлисту") },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                    onClick = {
+                        menuOpen = false
+                        onWaveFromPlaylist()
+                    },
+                )
+            }
+            if (!playlist.isVirtual) {
                 DropdownMenuItem(
                     text = { Text("Удалить плейлист", color = MaterialTheme.colorScheme.error) },
                     leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
@@ -373,7 +432,11 @@ private fun PlaylistCover(playlist: Playlist, size: androidx.compose.ui.unit.Dp)
 
 private fun playlistSubtitle(playlist: Playlist): String {
     val count = "${playlist.trackCount} треков"
-    return if (playlist.isLiked) "Все ваши лайки · $count" else count
+    return when {
+        playlist.isLiked -> "Все ваши лайки · $count"
+        playlist.isDisliked -> "Все ваши дизлайки · $count"
+        else -> count
+    }
 }
 
 /** Внутренний экран плейлиста: шапка + треки. */
@@ -405,6 +468,8 @@ private fun PlaylistDetail(
     onDownloadAll: () -> Unit,
     onDeleteDownloads: () -> Unit,
     onDeleteTrackDownload: ((Track) -> Unit)? = null,
+    onReplaceAudio: ((Track) -> Unit)? = null,
+    onReplaceCover: ((Track) -> Unit)? = null,
     viewModel: PlayerViewModel,
 ) {
     val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
@@ -442,16 +507,23 @@ private fun PlaylistDetail(
         }
     }
 
-    // Догрузка, когда пользователь долистал до конца. snapshotFlow не даёт
-    // цепочке страниц грузиться без прокрутки: после вставки новых треков
-    // последний видимый индекс снова оказывается далеко от конца.
+    // Догрузка при приближении к концу (на 70% прокрутки), чтобы следующая
+    // страница успела загрузиться до того, как пользователь дошёл до конца.
     LaunchedEffect(listState, hasMore, loadingMore, displayedTracks.size) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
             .collectLatest { lastVisible ->
-                if (hasMore && !loadingMore && displayedTracks.isNotEmpty() && lastVisible >= displayedTracks.size - 1) {
+                if (hasMore && !loadingMore && displayedTracks.isNotEmpty() && lastVisible >= displayedTracks.size * 0.7) {
                     onLoadMore()
                 }
             }
+    }
+
+    // При поиске и пустых результатах — продолжаем догружать треки автоматически,
+    // а не показывать «ничего не найдено» после первой страницы.
+    LaunchedEffect(localSearchQuery, playlistAllTracks, hasMore, loadingMore) {
+        if (localSearchQuery.isNotBlank() && filteredTracks.isEmpty() && hasMore && !loadingMore) {
+            viewModel.loadMorePlaylistTracks()
+        }
     }
 
     if (confirmDelete) {
@@ -496,7 +568,11 @@ private fun PlaylistDetail(
                     )
                 }
                 Text(
-                    text = if (playlist.isLiked) "Мне нравится" else "Плейлист",
+                    text = when {
+                        playlist.isLiked -> "Мне нравится"
+                        playlist.isDisliked -> "Мои дизлайки"
+                        else -> "Плейлист"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     color = TextSecondary,
                 )
@@ -652,7 +728,11 @@ private fun PlaylistDetail(
                     val startIndex = sourceTracks.indexOfFirst { it.id == track.id }
                     if (startIndex >= 0) {
                         val source = QueueSource(
-                            kind = if (playlist.isLiked) QueueKind.LIKED else QueueKind.PLAYLIST,
+                            kind = when {
+                                playlist.isLiked -> QueueKind.LIKED
+                                playlist.isDisliked -> QueueKind.DISLIKED
+                                else -> QueueKind.PLAYLIST
+                            },
                             title = playlist.title,
                             subtitle = "${sourceTracks.size} треков",
                             coverUri = playlist.coverUri ?: tracks.firstOrNull()?.cover,
@@ -668,6 +748,12 @@ private fun PlaylistDetail(
                 onAlbumClick = { onAlbum(track) },
                 onLike = { onLike(track) },
                 onPlayOriginal = { onPlayOriginal(track) },
+                onReplaceAudio = {
+                    onReplaceAudio?.invoke(track)
+                },
+                onReplaceCover = {
+                    onReplaceCover?.invoke(track)
+                },
             )
         }
 

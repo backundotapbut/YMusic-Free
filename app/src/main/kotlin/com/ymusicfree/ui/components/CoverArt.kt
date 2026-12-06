@@ -2,6 +2,7 @@ package com.ymusicfree.ui.components
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -44,7 +46,7 @@ import kotlin.math.sqrt
 
 object CoverColors {
     /** Запасные цвета: тёплый жёлтый + фиолетовый Яндекс.Музыки. */
-    val fallback = listOf(Color(0xFFFFDB4D), Color(0xFF8E7BFF))
+    val fallback = listOf(Color(0xFFFFDB4D), Color(0xFFFF6B81))
 
     private val _palettes = MutableStateFlow<Map<String, List<Color>>>(emptyMap())
     val palettes: StateFlow<Map<String, List<Color>>> = _palettes.asStateFlow()
@@ -66,11 +68,11 @@ object CoverColors {
      * Гарантирует палитру для URL: скачивает обложку и считает 6 стопов
      * по алгоритму VibeColorizer. Возвращает null, если цветов нет.
      */
-    suspend fun ensure(url: String): List<Color>? {
+    suspend fun ensure(url: String, context: android.content.Context): List<Color>? {
         _palettes.value[url]?.let { return it }
         if (url in failed || !inFlight.add(url)) return null
         return try {
-            val colors = withContext(Dispatchers.IO) { downloadAndExtract(url) }
+            val colors = withContext(Dispatchers.IO) { downloadAndExtract(url, context) }
             if (colors.isNullOrEmpty()) {
                 failed.add(url)
                 null
@@ -83,7 +85,14 @@ object CoverColors {
         }
     }
 
-    private fun downloadAndExtract(url: String): List<Color>? = runCatching {
+    private fun downloadAndExtract(url: String, context: android.content.Context): List<Color>? = runCatching {
+        // Локальная подмена обложки: читаем файл напрямую, HttpURLConnection
+        // не умеет file://.
+        if (url.startsWith("file:")) {
+            val path = Uri.parse(url).path ?: return@runCatching null
+            val bitmap = BitmapFactory.decodeFile(File(path).absolutePath) ?: return@runCatching null
+            return@runCatching extractVibeColors(bitmap)
+        }
         val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 15_000
@@ -102,19 +111,19 @@ object CoverColors {
  * поэтому волна и фон плеера «оживают» сразу.
  */
 @Composable
-fun rememberCoverPalette(url: String?): List<Color> {
+fun rememberCoverPalette(url: String?, context: android.content.Context): List<Color> {
     val palettes by CoverColors.palettes.collectAsStateWithLifecycle()
     LaunchedEffect(url) {
-        if (url != null && !CoverColors.known(url)) CoverColors.ensure(url)
+        if (url != null && !CoverColors.known(url)) CoverColors.ensure(url, context)
     }
     return url?.let { palettes[it] } ?: CoverColors.fallback
 }
 
 /** Палитра обложки трека (URL берётся из модели). */
 @Composable
-fun rememberCoverPaletteForTrack(track: Track?): List<Color> {
+fun rememberCoverPaletteForTrack(track: Track?, context: android.content.Context): List<Color> {
     val url = track?.cover?.let { YandexApi.coverUrl(it) }
-    return rememberCoverPalette(url)
+    return rememberCoverPalette(url, context)
 }
 
 /**
@@ -149,7 +158,7 @@ fun CoverArt(
                     .clip(RoundedCornerShape(corner)),
             )
             if (withPalette || CoverColors.cached(coverUrl) === CoverColors.fallback) {
-                PaletteProbe(coverUrl, onPalette)
+                PaletteProbe(coverUrl, context, onPalette)
             }
         } else {
             Image(
@@ -167,11 +176,12 @@ fun CoverArt(
 @Composable
 private fun PaletteProbe(
     url: String,
+    context: android.content.Context,
     onPalette: (List<Color>) -> Unit,
 ) {
     LaunchedEffect(url) {
         if (CoverColors.known(url)) return@LaunchedEffect
-        val colors = CoverColors.ensure(url) ?: return@LaunchedEffect
+        val colors = CoverColors.ensure(url, context) ?: return@LaunchedEffect
         onPalette(colors)
     }
 }
@@ -390,7 +400,7 @@ fun BlurredCoverBackground(
 ) {
     val context = LocalContext.current
     val coverUrl = track?.cover?.let { YandexApi.coverUrl(it, 600) }
-    val palette = rememberCoverPaletteForTrack(track)
+    val palette = rememberCoverPaletteForTrack(track, context)
 
     Box(
         modifier = modifier

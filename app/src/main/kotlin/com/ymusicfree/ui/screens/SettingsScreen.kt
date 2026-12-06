@@ -23,21 +23,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Button
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -55,15 +54,9 @@ import com.ymusicfree.data.QueueEndBehaviour
 import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.WaveStyle
 import com.ymusicfree.ui.PlayerViewModel
-import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
-import java.io.File
 
-/**
- * Настройки: аккаунт, оформление (liquid glass), волна, очередь, офлайн,
- * качество звука, тексты и обход цензуры.
- */
 @UnstableApi
 @Composable
 fun SettingsScreen(viewModel: PlayerViewModel) {
@@ -75,19 +68,6 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
     val error by viewModel.error.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    var showCensorDialog by remember { mutableStateOf(false) }
-
-    val configPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        val text = runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.readText()
-        }.getOrNull()
-        if (text != null) viewModel.importConfig(text)
-    }
-
-    // Импорт правил из десктопного fckcensor_rules.json.
     val desktopRulesPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -98,15 +78,6 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         if (text != null) viewModel.importDesktopRules(text)
     }
 
-    // Экспорт всего конфига подмен в файл, выбранный пользователем.
-    val exportPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        viewModel.exportCensorConfig(uri)
-    }
-
-    // Выбор папки загрузок через Storage Access Framework.
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree(),
     ) { uri ->
@@ -118,28 +89,6 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
         viewModel.setDownloadPath(uri.toString())
-    }
-
-    val audioPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        val trackId = current?.id ?: return@rememberLauncherForActivityResult
-        val cache = File(context.cacheDir, "import").apply { mkdirs() }
-        val target = File(cache, "track_$trackId.mp3")
-        val copied = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output -> input.copyTo(output) }
-            }
-            target
-        }.getOrNull()
-        if (copied != null) {
-            viewModel.setLocalAudio(
-                trackId,
-                copied,
-                settings.censorshipPriority == ReplacementPrioritySetting.REMOTE,
-            )
-        }
     }
 
     Column(
@@ -166,7 +115,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             Spacer(Modifier.height(4.dp))
             if (auth.hasToken) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Аккаунт подключён", modifier = Modifier.weight(1f))
+                    Text("Вы вошли", modifier = Modifier.weight(1f))
                     AssistChip(
                         onClick = { viewModel.logout() },
                         label = { Text("Выйти") },
@@ -179,7 +128,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        "Токен не найден.",
+                        "Вход не выполнен. Для доступа к плейлистам, лайкам и скачиванию нужно войти в аккаунт Яндекса.",
                         color = TextSecondary,
                     )
                     Spacer(Modifier.height(8.dp))
@@ -195,41 +144,45 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         SettingsCard {
             SwitchRow(
                 title = "Liquid glass",
-                subtitle = "полупрозрачные панели и стеклянная навигация",
+                subtitle = "Прозрачные панели с размытием фона на главном экране и в плеере",
                 checked = settings.themeGlass,
                 onChange = viewModel::setThemeGlass,
             )
             SwitchRow(
                 title = "Светлая тема",
-                subtitle = "белая оформление вместо тёмного",
+                subtitle = "Переключить оформление с тёмного на светлое и обратно",
                 checked = settings.themeLight,
                 onChange = viewModel::setThemeLight,
             )
             SliderRow(
-                title = "Прозрачность стекла",
+                title = "Прозрачность стёкла",
                 valueText = "${settings.glassAlpha}%",
                 value = settings.glassAlpha.toFloat(),
                 range = 2f..35f,
                 steps = 32,
+                defaultValue = 10f,
                 onChange = { viewModel.setGlassAlpha(it.toInt()) },
+                onReset = { viewModel.setGlassAlpha(10) },
             )
             SliderRow(
-                title = "Скругление углов",
+                title = "Закругление углов",
                 valueText = "${settings.cornerRadius} dp",
                 value = settings.cornerRadius.toFloat(),
                 range = 4f..32f,
                 steps = 27,
+                defaultValue = 18f,
                 onChange = { viewModel.setCornerRadius(it.toInt()) },
+                onReset = { viewModel.setCornerRadius(18) },
             )
             SwitchRow(
-                title = "Уменьшить анимацию",
-                subtitle = "медленная волна, меньше движения",
+                title = "Снижение движения",
+                subtitle = "Отключает анимации переходов и плавное появление элементов",
                 checked = settings.reduceMotion,
                 onChange = viewModel::setReduceMotion,
             )
             SwitchRow(
-                title = "Не гасить экран",
-                subtitle = "пока приложение открыто",
+                title = "Экран всегда включён",
+                subtitle = "Экран не гаснет во время воспроизведения",
                 checked = settings.keepScreenOn,
                 onChange = viewModel::setKeepScreenOn,
             )
@@ -239,15 +192,15 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         SectionTitle("Волна")
         SettingsCard {
             SwitchRow(
-                title = "Анимация волны",
-                subtitle = "реагирует на энергию трека и цвета обложки",
+                title = "Волна звука",
+                subtitle = "Визуализация амплитуды трека в мини-плеере и полном экране",
                 checked = settings.waveEnabled,
                 onChange = viewModel::setWaveEnabled,
             )
             OptionRow(
                 title = "Стиль волны",
                 options = listOf(
-                    WaveStyle.BARS to "Столбики",
+                    WaveStyle.BARS to "Столбцы",
                     WaveStyle.LINE to "Линия",
                     WaveStyle.BOTH to "Оба",
                 ),
@@ -255,10 +208,10 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onSelect = viewModel::setWaveStyle,
             )
             OptionRow(
-                title = "Цвет волны",
+                title = "Источник цвета",
                 options = listOf(
-                    "cover" to "Обложка",
-                    "accent" to "Акцент",
+                    "cover" to "Из обложки трека",
+                    "accent" to "Акцентный цвет темы",
                 ),
                 selected = settings.waveColorSource,
                 onSelect = viewModel::setWaveColorSource,
@@ -269,15 +222,19 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.waveSensitivity * 100f,
                 range = 40f..200f,
                 steps = 15,
+                defaultValue = 100f,
                 onChange = { viewModel.setWaveSensitivity(it.toInt()) },
+                onReset = { viewModel.setWaveSensitivity(100) },
             )
             SliderRow(
-                title = "Сила энергии",
+                title = "Энергия",
                 valueText = "${(settings.waveEnergy * 100).toInt()}%",
                 value = settings.waveEnergy * 100f,
                 range = 0f..200f,
                 steps = 20,
+                defaultValue = 100f,
                 onChange = { viewModel.setWaveEnergy(it.toInt()) },
+                onReset = { viewModel.setWaveEnergy(100) },
             )
             SliderRow(
                 title = "Размер волны",
@@ -285,44 +242,35 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.waveSize,
                 range = 50f..200f,
                 steps = 15,
+                defaultValue = 100f,
                 onChange = { viewModel.setWaveSize(it.toInt()) },
+                onReset = { viewModel.setWaveSize(100) },
             )
             OptionRow(
-                title = "Настроение",
+                title = "Настроение станции",
                 options = listOf(
-                    "active" to "Бодрое",
+                    "active" to "Активное",
                     "fun" to "Весёлое",
                     "calm" to "Спокойное",
                     "sad" to "Грустное",
-                    "all" to "Любое",
+                    "all" to "Все",
                 ),
                 selected = settings.waveMood,
                 onSelect = viewModel::setWaveMood,
             )
             OptionRow(
-                title = "Характер",
-                options = listOf(
-                    "favorite" to "Любимое",
-                    "discover" to "Незнакомое",
-                    "popular" to "Популярное",
-                    "default" to "Любое",
-                ),
-                selected = settings.waveDiversity,
-                onSelect = viewModel::setWaveDiversity,
-            )
-            OptionRow(
-                title = "Язык",
+                title = "Язык текстов станции",
                 options = listOf(
                     "any" to "Любой",
                     "russian" to "Русский",
-                    "not-russian" to "Иностранный",
+                    "not-russian" to "Не русский",
                     "without-words" to "Без слов",
                 ),
                 selected = settings.waveLanguage,
                 onSelect = viewModel::setWaveLanguage,
             )
             Text(
-                "Станция: ${settings.station}",
+                "Радиостанция: ${settings.station}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )
@@ -332,10 +280,10 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         SectionTitle("Очередь")
         SettingsCard {
             OptionRow(
-                title = "Когда очередь закончилась",
+                title = "Действие в конце очереди",
                 options = listOf(
-                    QueueEndBehaviour.WAVE to "Волна",
-                    QueueEndBehaviour.OFFLINE to "Офлайн",
+                    QueueEndBehaviour.WAVE to "Радиостанция",
+                    QueueEndBehaviour.OFFLINE to "Скачанное офлайн",
                     QueueEndBehaviour.PAUSE to "Пауза",
                     QueueEndBehaviour.REPEAT to "Повтор",
                 ),
@@ -348,41 +296,37 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.seekStepSeconds.toFloat(),
                 range = 5f..60f,
                 steps = 10,
+                defaultValue = 10f,
                 onChange = { viewModel.setSeekStep(it.toInt()) },
+                onReset = { viewModel.setSeekStep(10) },
             )
             SwitchRow(
-                title = "Прогресс в мини-плеере",
-                subtitle = "тонкая полоса перемотки под обложкой",
-                checked = settings.showMiniProgress,
-                onChange = viewModel::setShowMiniProgress,
-            )
-            SwitchRow(
-                title = "Автозапуск при открытии",
-                subtitle = "восстанавливать последнюю очередь и сразу играть",
+                title = "Автоплей в конце очереди",
+                subtitle = "Автоматически включать радиостанцию или офлайн, когда очередь закончится",
                 checked = settings.autoplayOnLaunch,
                 onChange = viewModel::setAutoplayOnLaunch,
             )
         }
 
         SectionGap()
-        SectionTitle("Офлайн и загрузки")
+        SectionTitle("Офлайн")
         SettingsCard {
             Text(
-                "Скачано: ${downloads.size} треков · ${downloadsSize / 1024 / 1024} МБ",
+                "Скачано: ${downloads.size} треков, ${downloadsSize / 1024 / 1024} МБ",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { viewModel.playDownloaded() }) {
-                    Text("Играть скачанные")
+                    Text("Воспроизвести скачанное")
                 }
                 OutlinedButton(onClick = { viewModel.deleteAllDownloads() }) {
-                    Text("Удалить все")
+                    Text("Удалить всё скачанное")
                 }
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "Папка загрузок: ${folderLabel(settings.downloadPath)}",
+                "Папка для скачиваний: ${folderLabel(settings.downloadPath)}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )
@@ -403,7 +347,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             }
             Spacer(Modifier.height(4.dp))
             OptionRow(
-                title = "Качество загрузки",
+                title = "Качество скачивания",
                 options = listOf(
                     "normal" to "Эконом",
                     "high" to "Высокое",
@@ -414,65 +358,53 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onSelect = viewModel::setDownloadQuality,
             )
             SwitchRow(
-                title = "Скачивать только по Wi-Fi",
-                subtitle = "экономим мобильный трафик",
+                title = "Только по Wi-Fi",
+                subtitle = "Скачивать только при подключении к Wi-Fi, не использовать мобильный интернет",
                 checked = settings.downloadWifiOnly,
                 onChange = viewModel::setDownloadWifiOnly,
             )
             OptionRow(
-                title = "При потере интернета",
+                title = "Поведение офлайн",
                 options = listOf(
-                    OfflineBehaviour.RANDOM_DOWNLOADED to "Рандом",
+                    OfflineBehaviour.RANDOM_DOWNLOADED to "Случайное из скачанного",
                     OfflineBehaviour.PAUSE to "Пауза",
-                    OfflineBehaviour.ONLY_DOWNLOADED to "Только скачанные",
+                    OfflineBehaviour.ONLY_DOWNLOADED to "Только скачанное",
                 ),
                 selected = settings.offlineBehaviour,
                 onSelect = viewModel::setOfflineBehaviour,
             )
             SwitchRow(
-                title = "Предзагрузка грядущих треков",
-                subtitle = "чтобы обрыв связи не убил воспроизведение",
+                title = "Предзагрузка треков",
+                subtitle = "Загружать заранее несколько следующих треков для плавного переключения",
                 checked = settings.preloadEnabled,
                 onChange = viewModel::setPreloadEnabled,
             )
             SliderRow(
-                title = "Треков в предзагрузке",
+                title = "Количество на предзагрузку",
                 valueText = "${settings.preloadCount}",
                 value = settings.preloadCount.toFloat(),
                 range = 1f..10f,
                 steps = 9,
+                defaultValue = 3f,
                 onChange = { viewModel.setPreloadCount(it.toInt()) },
+                onReset = { viewModel.setPreloadCount(3) },
             )
             SliderRow(
-                title = "Одновременных загрузок",
+                title = "Максимум одновременных скачиваний",
                 valueText = "${settings.maxConcurrentDownloads}",
                 value = settings.maxConcurrentDownloads.toFloat(),
                 range = 1f..8f,
                 steps = 7,
+                defaultValue = 3f,
                 onChange = { viewModel.setMaxConcurrentDownloads(it.toInt()) },
+                onReset = { viewModel.setMaxConcurrentDownloads(3) },
             )
             Spacer(Modifier.height(8.dp))
             SwitchRow(
-                title = "Ручной офлайн-режим",
-                subtitle = "при включении автоматика не вернёт онлайн",
+                title = "Ручной офлайн",
+                subtitle = "Показывать только скачанное в офлайн-режиме, скрывать треки из интернета",
                 checked = settings.manualOffline,
                 onChange = viewModel::setManualOffline,
-            )
-        }
-
-        SectionGap()
-        SectionTitle("Качество звука")
-        SettingsCard {
-            OptionRow(
-                title = "Поток",
-                options = listOf(
-                    "normal" to "Эконом",
-                    "high" to "Высокое",
-                    "hq" to "HQ",
-                    "lossless" to "Lossless",
-                ),
-                selected = settings.audioQuality,
-                onSelect = viewModel::setAudioQuality,
             )
         }
 
@@ -481,18 +413,18 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         SettingsCard {
             SwitchRow(
                 title = "Автозагрузка текста",
-                subtitle = "при смене трека",
+                subtitle = "Загружать текст при смене трека",
                 checked = settings.autoLoadLyrics,
                 onChange = viewModel::setAutoLoadLyrics,
             )
             SwitchRow(
                 title = "Синхронизированный текст",
-                subtitle = "подсветка активной строки",
+                subtitle = "Подсветка активной строки по времени",
                 checked = settings.syncLyrics,
                 onChange = viewModel::setSyncLyrics,
             )
             OptionRow(
-                title = "Источник",
+                title = "Источник текста",
                 options = listOf(
                     "auto" to "Авто",
                     "yandex" to "Яндекс",
@@ -505,23 +437,23 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         }
 
         SectionGap()
-        SectionTitle("Обход цензуры (FckCensor)")
+        SectionTitle("Цензура / FckCensor")
         SettingsCard {
             SwitchRow(
-                title = "Включить подмены",
-                subtitle = "онлайн и офлайн подмены аудио и метаданных",
+                title = "Обход цензуры",
+                subtitle = "Подменять недоступные треки на альтернативные версии",
                 checked = settings.censorshipBypassEnabled,
                 onChange = viewModel::setCensorBypass,
             )
             SwitchRow(
-                title = "Онлайн-подмены",
-                subtitle = "список Hazzz895/FckCensorData",
+                title = "Удалённые подмены",
+                subtitle = "Онлайн-список подмен из Hazzz895/FckCensorData",
                 checked = settings.censorshipRemoteEnabled,
                 onChange = viewModel::setCensorRemote,
             )
             SwitchRow(
-                title = "Офлайн-подмены",
-                subtitle = "локальные файлы для конкретных треков",
+                title = "Локальные подмены",
+                subtitle = "Замена аудио, названия и обложки для конкретных треков",
                 checked = settings.censorshipLocalEnabled,
                 onChange = viewModel::setCensorLocal,
             )
@@ -535,8 +467,8 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onSelect = viewModel::setCensorPriority,
             )
             SwitchRow(
-                title = "Показывать индикатор подмены",
-                subtitle = "иконка sync на треках с заменой аудио",
+                title = "Индикатор подмены",
+                subtitle = "Показывать иконку sync на треках с заменой аудио",
                 checked = settings.censorshipShowIndicator,
                 onChange = viewModel::setCensorShowIndicator,
             )
@@ -545,25 +477,15 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (current != null) {
-                    OutlinedButton(onClick = { showCensorDialog = true }) {
-                        Text("Подмены текущего трека")
-                    }
-                }
-                OutlinedButton(onClick = { configPicker.launch(arrayOf("application/json", "*/*")) }) {
-                    Icon(Icons.Filled.FileUpload, contentDescription = null)
+                OutlinedButton(onClick = { viewModel.openReplacements(null) }) {
+                    Icon(Icons.Filled.Tune, contentDescription = null)
                     Spacer(Modifier.width(4.dp))
-                    Text("Импорт конфига")
+                    Text("Центр подмен")
                 }
                 OutlinedButton(onClick = { desktopRulesPicker.launch(arrayOf("application/json", "*/*")) }) {
                     Icon(Icons.Filled.FileUpload, contentDescription = null)
                     Spacer(Modifier.width(4.dp))
                     Text("Импорт правил (desktop)")
-                }
-                OutlinedButton(onClick = { exportPicker.launch("fckcensor-config.json") }) {
-                    Icon(Icons.Filled.FileDownload, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Экспорт конфига")
                 }
             }
         }
@@ -577,31 +499,6 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         Spacer(Modifier.height(24.dp))
     }
 
-    val dialogTrack = current
-    if (showCensorDialog && dialogTrack != null) {
-        CensorTrackDialog(
-            trackId = dialogTrack.id,
-            title = dialogTrack.title,
-            hasReplacement = viewModel.hasPlayerReplacement(dialogTrack.id),
-            hasException = viewModel.hasException(dialogTrack.id),
-            remotePriority = viewModel.localReplacementPriority(dialogTrack.id),
-            onException = {
-                viewModel.setException(dialogTrack.id)
-                // Не закрываем диалог — пользователь может продолжить настройку
-            },
-            onTogglePriority = {
-                viewModel.togglePriority(dialogTrack.id)
-                // Не закрываем диалог
-            },
-            onRemove = {
-                viewModel.removeReplacement(dialogTrack.id)
-                // Не закрываем диалог
-            },
-            onImport = { audioPicker.launch(arrayOf("audio/*")) },
-            onDismiss = { showCensorDialog = false },
-            coverTrack = dialogTrack,
-        )
-    }
 }
 
 /** Человекочитаемое имя выбранной папки загрузок. */
@@ -675,12 +572,26 @@ private fun SliderRow(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     steps: Int,
+    defaultValue: Float,
     onChange: (Float) -> Unit,
+    onReset: (() -> Unit)? = null,
 ) {
     Column(modifier = Modifier.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             Text(valueText, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            if (onReset != null && value != defaultValue) {
+                TextButton(
+                    onClick = onReset,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                ) {
+                    Text(
+                        text = "Сбросить",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
         }
         Slider(
             value = value.coerceIn(range.start, range.endInclusive),
@@ -715,62 +626,4 @@ private fun <T> OptionRow(
             }
         }
     }
-}
-
-@Composable
-private fun CensorTrackDialog(
-    trackId: Long,
-    title: String,
-    hasReplacement: Boolean,
-    hasException: Boolean,
-    remotePriority: Boolean,
-    onException: () -> Unit,
-    onTogglePriority: () -> Unit,
-    onRemove: () -> Unit,
-    onImport: () -> Unit,
-    onDismiss: () -> Unit,
-    coverTrack: com.ymusicfree.data.model.Track,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title, maxLines = 2) },
-        text = {
-            Column(modifier = Modifier.width(280.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CoverArt(track = coverTrack, boxSize = 48.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("id $trackId")
-                }
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    "Локальная подмена: ${if (hasReplacement) "есть" else "нет"}\n" +
-                        "Приоритет: ${if (remotePriority) "интернет" else "локальный файл"}\n" +
-                        "Исключение: ${if (hasException) "да — подмены отключены" else "нет"}",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Spacer(Modifier.height(16.dp))
-                Column {
-                    TextButton(
-                        onClick = { onImport() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Импорт аудио-файла") }
-                    TextButton(
-                        onClick = { onTogglePriority() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Сменить приоритет") }
-                    TextButton(
-                        onClick = { onException() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (hasException) "Убрать исключение" else "Сделать исключением") }
-                    TextButton(
-                        onClick = { onRemove() },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Удалить подмену") }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Закрыть") }
-        },
-    )
 }

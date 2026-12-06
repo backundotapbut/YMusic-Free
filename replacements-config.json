@@ -1,0 +1,398 @@
+{
+  "format": "fckcensor-local-config",
+  "version": 1,
+  "app": "FckCensor",
+  "addonVersion": "android",
+  "exportedAt": "2026-12-02T00:00:00",
+  "tables": {
+    "tracks": [
+      {
+        "id": "54798445",
+        "fileName": "54798445.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "36063271",
+        "fileName": "36063271.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "146122668",
+        "fileName": "146122668.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "139703719",
+        "fileName": "139703719.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "36063269",
+        "fileName": "36063269.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "137259993",
+        "fileName": "137259993.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "108864304",
+        "fileName": "108864304.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "138672454",
+        "fileName": "138672454.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "43410114",
+        "fileName": "43410114.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "54654706",
+        "fileName": "54654706.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "29863102",
+        "fileName": "29863102.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "29863100",
+        "fileName": "29863100.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "138670457",
+        "fileName": "138670457.mp3",
+        "priority": "local"
+      },
+      {
+        "id": "138783024",
+        "fileName": "138783024.mp3",
+        "priority": "local"
+      }
+    ],
+    "track_spoofs": {
+      "138783024": {
+        "title": null,
+        "artists": null,
+        "coverUri": "file:/data/user/0/com.ymusicfree.debug/files/replacements/138783024.cover.jpg",
+        "error": null,
+        "available": true,
+        "durationMs": null,
+        "originalTitle": null,
+        "originalArtists": null,
+        "originalCoverUri": null
+      }
+    },
+    "album_spoofs": {},
+    "artists_spoofs": {},
+    "artists_insertions": {},
+    "cover_data": {},
+    "desktop_rules": [
+      {
+        "artist": "9mice",
+        "title": "dry lips freestyle",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F9mice%20-%20dry%20lips%20freestyle.mp3",
+        "name": "9mice - dry lips freestyle.mp3"
+      },
+      {
+        "artist": null,
+        "title": "your love",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F9mice%20-%20your%20love%20(1).mp3",
+        "name": "9mice - your love (1).mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "╨Ь╨╜╨╛╨│╨╛ ╨┤╨╡╨╗",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoH%20-%20%D0%9C%D0%BD%D0%BE%D0%B3%D0%BE%20%D0%94%D0%B5%D0%BB%20Prod.%20by%20ColdSiemens.mp3",
+        "name": "PharaoH - ╨Ь╨╜╨╛╨│╨╛ ╨Ф╨╡╨╗ Prod. by ColdSiemens.mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "Pink Phloyd",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoH%20-%20Pink%20Phloyd.mp3",
+        "name": "PharaoH - Pink Phloyd.mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "10:13",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPHARAOH%20-%2010_13%20(hitmo.net).mp3",
+        "name": "PHARAOH - 10_13 (hitmo.net).mp3"
+      },
+      {
+        "artist": "╨С╨░╤Б╤В╨░, GUF",
+        "title": "╨Ъ╨░╨║ ╨╡╤Б╤В╤М",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%91%D0%B0%D1%81%D1%82%D0%B0%20%D0%B8%20%D0%93%D1%83%D1%84%20-%2005%20%D0%91%D0%B0%D1%81%D1%82%D0%B0%20%D0%B8%20%D0%93%D1%83%D1%84%20-%20%D0%9A%D0%B0%D0%BA%20%D0%B5%D1%81%D1%82%D1%8C.mp3",
+        "name": "╨С╨░╤Б╤В╨░ ╨╕ ╨У╤Г╤Д - 05 ╨С╨░╤Б╤В╨░ ╨╕ ╨У╤Г╤Д - ╨Ъ╨░╨║ ╨╡╤Б╤В╤М.mp3"
+      },
+      {
+        "artist": "╤Г╤А╨░╨╗ ╨│╨░╨╣╤Б╨╕╨╜, ╤Б╨╜╤П╨╗╤Ж╨╡╨┐╨╕",
+        "title": "╤В╤Л ╨▓ ╨╝╨╛╨╕╤Е ╨╝╤Л╤Б╨╗╤П╤Е ╨╜╨░╨▓╤Б╨╡╨│╨┤╨░",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D1%83%D1%80%D0%B0%D0%BB%20%D0%B3%D0%B0%D0%B8%CC%86%D1%81%D0%B8%D0%BD%2C%20%D1%81%D0%BD%D1%8F%D0%BB%D1%86%D0%B5%D0%BF%D0%B8%20-%20%D1%82%D1%8B%20%D0%B2%20%D0%BC%D0%BE%D0%B8%D1%85%20%D0%BC%D1%8B%D1%81%D0%BB%D1%8F%D1%85%20%D0%BD%D0%B0%D0%B2%D1%81%D0%B5%D0%B3%D0%B4%D0%B0%20(%D0%BC%D1%83%D0%B7%D1%8B%D0%BA%D0%B0%D0%BB%D1%8C%D0%BD%D1%8B%D0%B5%20%D0%BD%D0%BE%D0%B2%D0%B8%D0%BD%D0%BA%D0%B8%202026).mp3",
+        "name": "╤Г╤А╨░╨╗ ╨│╨░╨╕╠Ж╤Б╨╕╨╜, ╤Б╨╜╤П╨╗╤Ж╨╡╨┐╨╕ - ╤В╤Л ╨▓ ╨╝╨╛╨╕╤Е ╨╝╤Л╤Б╨╗╤П╤Е ╨╜╨░╨▓╤Б╨╡╨│╨┤╨░ (╨╝╤Г╨╖╤Л╨║╨░╨╗╤М╨╜╤Л╨╡ ╨╜╨╛╨▓╨╕╨╜╨║╨╕ 2026).mp3"
+      },
+      {
+        "artist": "nexizes",
+        "title": "╨╝╨░╨╗╤Л╤И╨║╨░ 2010 prod.by rayx",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fnexizes%20-%20%D0%9C%D0%B0%D0%BB%D1%8B%D1%88%D0%BA%D0%B0%202010%20(hitmo.net).mp3",
+        "name": "nexizes - ╨Ь╨░╨╗╤Л╤И╨║╨░ 2010 (hitmo.net).mp3"
+      },
+      {
+        "artist": "PHARAOH, ╨Ы╨б╨Я",
+        "title": "╨Я╨╛╤А╨╜╨╛╨╖╨▓╨╡╨╖╨┤╨░",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%9B%D1%81%D0%BF%20-%20%D0%9F%D0%BE%D1%80%D0%BD%D0%BE%D0%B7%D0%B2%D0%B5%D0%B7%D0%B4%D0%B0%20Ft%20Pharaoh.mp3",
+        "name": "╨Ы╤Б╨┐ - ╨Я╨╛╤А╨╜╨╛╨╖╨▓╨╡╨╖╨┤╨░ Ft Pharaoh.mp3"
+      },
+      {
+        "artist": "PHARAOH, Ca$$xttx",
+        "title": "╨С╨╛╨╣╤Б╨▒╤Н╨╜╨┤",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoh%20-%20%D0%91%D0%BE%D0%B9%D1%81%D0%B1%D1%8D%D0%BD%D0%B4%20(Feat.%20Ca%24%24Xttx).mp3",
+        "name": "Pharaoh - ╨С╨╛╨╣╤Б╨▒╤Н╨╜╨┤ (Feat. Ca$$Xttx).mp3"
+      },
+      {
+        "artist": "Big Baby Tape, kizaru",
+        "title": "Million",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FBig%20Baby%20Tape%2C%20kizaru%20-%20Million.mp3",
+        "name": "Big Baby Tape, kizaru - Million.mp3"
+      },
+      {
+        "artist": "PHARAOH, Boulevard Depo",
+        "title": "Louis Vuitton Kiss",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoH%20-%20Louis%20Vuitton%20Kiss%20(ft.%20Boulevard%20Depo).mp3",
+        "name": "PharaoH - Louis Vuitton Kiss (ft. Boulevard Depo).mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "╨б╨╛╨╜╨░╤В╨░ ╨Х╨╣",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoH%20-%20%D0%A1%D0%BE%D0%BD%D0%B0%D1%82%D0%B0%20%D0%95%D0%B9.mp3",
+        "name": "PharaoH - ╨б╨╛╨╜╨░╤В╨░ ╨Х╨╣.mp3"
+      },
+      {
+        "artist": "╨┤╨▓╨╡ ╤В╤Л╤Б╤П╤З╨╕ ╤П╤А╨┤╨╛╨▓",
+        "title": "╨Я╨╛╤Б╤В╨░╤А╨╡╨╗╨╕",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%94%D0%B2%D0%B5%20%D1%82%D1%8B%D1%81%D1%8F%D1%87%D0%B8%20%D1%8F%D1%80%D0%B4%D0%BE%D0%B2%20-%20%D0%9F%D0%BE%D1%81%D1%82%D0%B0%D1%80%D0%B5%D0%BB%D0%B8%20(hitmo.net).mp3",
+        "name": "╨Ф╨▓╨╡ ╤В╤Л╤Б╤П╤З╨╕ ╤П╤А╨┤╨╛╨▓ - ╨Я╨╛╤Б╤В╨░╤А╨╡╨╗╨╕ (hitmo.net).mp3"
+      },
+      {
+        "artist": "kizaru, ICEGERGERT",
+        "title": "Fake ID",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fkizaru%2C%20ICEGERGERT%20-%20Fake%20ID%20(%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D1%83%D0%B7%D1%8B%D0%BA%D0%B0%202025).mp3",
+        "name": "kizaru, ICEGERGERT - Fake ID (╨╜╨╛╨▓╨░╤П ╨╝╤Г╨╖╤Л╨║╨░ 2025).mp3"
+      },
+      {
+        "artist": "madk1d",
+        "title": "╨╖╨░╤Б╨╛╤Б╤Л",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fmadk1d%20-%20%D0%B7%D0%B0%D1%81%D0%BE%D1%81%D1%8B.mp3",
+        "name": "madk1d - ╨╖╨░╤Б╨╛╤Б╤Л.mp3"
+      },
+      {
+        "artist": "sqwiij, smikels",
+        "title": "╨Э╨Р╨е╨г╨Щ ╨б╨Х╨Ъ╨б",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fsqwiij_fuck_sex.mp3",
+        "name": "sqwiij_fuck_sex.mp3"
+      },
+      {
+        "artist": "FORTUNA 812",
+        "title": "ParisLove",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FFORTUNA%20812%20-%20ParisLove.mp3",
+        "name": "FORTUNA 812 - ParisLove.mp3"
+      },
+      {
+        "artist": "ICEGERGERT, SKY RAE",
+        "title": "╨Э╨░╤Б╨╗╨╡╨┤╤Б╤В╨▓╨╛",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FICEGERGERT%2C%20SKY%20RAE%20-%20%D0%9D%D0%B0%D1%81%D0%BB%D0%B5%D0%B4%D1%81%D1%82%D0%B2%D0%BE%20(%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D1%83%D0%B7%D1%8B%D0%BA%D0%B0%202025).mp3",
+        "name": "ICEGERGERT, SKY RAE - ╨Э╨░╤Б╨╗╨╡╨┤╤Б╤В╨▓╨╛ (╨╜╨╛╨▓╨░╤П ╨╝╤Г╨╖╤Л╨║╨░ 2025).mp3"
+      },
+      {
+        "artist": "madk1d",
+        "title": "╤Б╤Г╨┐╨╡╤А╨╝╨░╤А╨║╨╡╤В",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fmadk1d%20-%20%D1%81%D1%83%D0%BF%D0%B5%D1%80%D0%BC%D0%B0%D1%80%D0%BA%D0%B5%D1%82.mp3",
+        "name": "madk1d - ╤Б╤Г╨┐╨╡╤А╨╝╨░╤А╨║╨╡╤В.mp3"
+      },
+      {
+        "artist": "madk1d",
+        "title": "╤В╨░╨║ ╨┐╨╛***",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fmadk1d%20-%20%D1%82%D0%B0%D0%BA%20%D0%BF%D0%BE.mp3",
+        "name": "madk1d - ╤В╨░╨║ ╨┐╨╛.mp3"
+      },
+      {
+        "artist": "madk1d",
+        "title": "sexyswag2010",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fmadk1d%20-%20sexyswag2010.mp3",
+        "name": "madk1d - sexyswag2010.mp3"
+      },
+      {
+        "artist": "╨С╨Р╨Э╨Ф'╨н╨а╨Ю╨б",
+        "title": "╨Я╤А╨╛ ╨║╤А╨░╤Б╨╕╨▓╤Г╤О ╨╢╨╕╨╖╨╜╤М",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FBANDJEROS_-_Pro_krasivuyu_zhizn_48386894.mp3",
+        "name": "BANDJEROS_-_Pro_krasivuyu_zhizn_48386894.mp3"
+      },
+      {
+        "artist": "4n Way",
+        "title": "╨Ъ╤Г╨┤╨░-╨╜╨╕╨▒╤Г╨┤╤М",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F4n%20Way%20-%20%D0%9A%D1%83%D0%B4%D0%B0-%D0%BD%D0%B8%D0%B1%D1%83%D0%B4%D1%8C.mp3",
+        "name": "4n Way - ╨Ъ╤Г╨┤╨░-╨╜╨╕╨▒╤Г╨┤╤М.mp3"
+      },
+      {
+        "artist": "madk1d, ╤В╤С╨╝╨╜╤Л╨╣ ╨┐╤А╨╕╨╜╤Ж",
+        "title": "╤В╤Л ╤З╨╡ ╨╛╨▒╨╕╨┤╨╡╨╗╨░╤Б╤М",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fmadk1d%2C%20%D1%82%D1%91%D0%BC%D0%BD%D1%8B%D0%B9%20%D0%BF%D1%80%D0%B8%D0%BD%D1%86%20-%20%D1%82%D1%8B%20%D1%87%D0%B5%20%D0%BE%D0%B1%D0%B8%D0%B4%D0%B5%D0%BB%D0%B0%D1%81%D1%8C.mp3",
+        "name": "madk1d, ╤В╤С╨╝╨╜╤Л╨╣ ╨┐╤А╨╕╨╜╤Ж - ╤В╤Л ╤З╨╡ ╨╛╨▒╨╕╨┤╨╡╨╗╨░╤Б╤М.mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "╨Ы╨░╨╗╨╗╨╕╨┐╨░╨┐",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoH%20-%20%D0%9B%D0%B0%D0%BB%D0%BB%D0%B8%D0%BF%D0%B0%D0%BF.mp3",
+        "name": "PharaoH - ╨Ы╨░╨╗╨╗╨╕╨┐╨░╨┐.mp3"
+      },
+      {
+        "artist": "PHARAOH, Boulevard Depo",
+        "title": "Tearz",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPHARAOH%20%26%20BOULEVARD%20DEPO%20-%20TEARZ.mp3",
+        "name": "PHARAOH & BOULEVARD DEPO - TEARZ.mp3"
+      },
+      {
+        "artist": "PHARAOH, Boulevard Depo",
+        "title": "5 ╨╝╨╕╨╜╤Г╤В ╨╜╨░╨╖╨░╨┤",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%A4%D0%B0%D1%80%D0%B0%D0%BE%D0%BD%20-%205%20%D0%9C%D0%B8%D0%BD%D1%83%D1%82%20%D0%9D%D0%B0%D0%B7%D0%B0%D0%B4.mp3",
+        "name": "╨д╨░╤А╨░╨╛╨╜ - 5 ╨Ь╨╕╨╜╤Г╤В ╨Э╨░╨╖╨░╨┤.mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "╨Ф╨╕╨║╨╛, ╨╜╨░╨┐╤А╨╕╨╝╨╡╤А",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoh%20-%20%D0%94%D0%B8%D0%BA%D0%BE%2C%20%D0%9D%D0%B0%D0%BF%D1%80%D0%B8%D0%BC%D0%B5%D1%80.mp3",
+        "name": "Pharaoh - ╨Ф╨╕╨║╨╛, ╨Э╨░╨┐╤А╨╕╨╝╨╡╤А.mp3"
+      },
+      {
+        "artist": "PHARAOH, Boulevard Depo",
+        "title": "Zatoichi",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FNotorious_Sounds_-_PHARAOH_Boulevard_Depo_-_Zatoichi_(SkySound7.com).mp3",
+        "name": "Notorious_Sounds_-_PHARAOH_Boulevard_Depo_-_Zatoichi_(SkySound7.com).mp3"
+      },
+      {
+        "artist": "PHARAOH",
+        "title": "Caramel",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FPharaoh%20-%20Caramel%20(bazamp3.com).mp3",
+        "name": "Pharaoh - Caramel (bazamp3.com).mp3"
+      },
+      {
+        "artist": "Kai Angel",
+        "title": "ANGEL MAY CRY",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FKai%20Angel%20-%20ANGEL%20MAY%20CRY.mp3",
+        "name": "Kai Angel - ANGEL MAY CRY.mp3"
+      },
+      {
+        "artist": "INSTASAMKA",
+        "title": "POPSTAR",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FInstaSamka%20-%20POPSTAR.mp3",
+        "name": "InstaSamka - POPSTAR.mp3"
+      },
+      {
+        "artist": "SEREBRO",
+        "title": "╨Ш╤Г╨╝",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fserebro-opium.mp3",
+        "name": "serebro-opium.mp3"
+      },
+      {
+        "artist": "9mice",
+        "title": "Anora",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F9mice%20-%20anora.mp3",
+        "name": "9mice - anora.mp3"
+      },
+      {
+        "artist": "9mice",
+        "title": "famous",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F9mice%20-%20famous%20(%D0%BD%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BC%D1%83%D0%B7%D1%8B%D0%BA%D0%B0%202025).mp3",
+        "name": "9mice - famous (╨╜╨╛╨▓╨░╤П ╨╝╤Г╨╖╤Л╨║╨░ 2025).mp3"
+      },
+      {
+        "artist": "Kai Angel, 9mice",
+        "title": "LIPSTICK",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fkai-angel-feat.-9mice-lipstick.mp3",
+        "name": "kai-angel-feat.-9mice-lipstick.mp3"
+      },
+      {
+        "artist": "╨н╨╗╨┤╨╢╨╡╨╣",
+        "title": "╨г╨╗╤М╤В╤А╨░╨╝╨░╤А╨╕╨╜╨╛╨▓╤Л╨╡ ╤В╨░╨╜╤Ж╤Л",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%AD%D0%BB%D0%B4%D0%B6%D0%B5%D0%B9%20-%20%D0%A3%D0%BB%D1%8C%D1%82%D1%80%D0%B0%D0%BC%D0%B0%D1%80%D0%B8%D0%BD%D0%BE%D0%B2%D1%8B%D0%B5%20%D1%82%D0%B0%D0%BD%D1%86%D1%8B.mp3",
+        "name": "╨н╨╗╨┤╨╢╨╡╨╣ - ╨г╨╗╤М╤В╤А╨░╨╝╨░╤А╨╕╨╜╨╛╨▓╤Л╨╡ ╤В╨░╨╜╤Ж╤Л.mp3"
+      },
+      {
+        "artist": "╨н╨╗╨┤╨╢╨╡╨╣",
+        "title": "╨а╨▓╨░╨╜╤Л╨╡ ╨┤╨╢╨╕╨╜╤Б╤Л",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%AD%D0%BB%D0%B4%D0%B6%D0%B5%D0%B9%20-%20%D0%A0%D0%B2%D0%B0%D0%BD%D1%8B%D0%B5%20%D0%94%D0%B6%D0%B8%D0%BD%D1%81%D1%8B.mp3",
+        "name": "╨н╨╗╨┤╨╢╨╡╨╣ - ╨а╨▓╨░╨╜╤Л╨╡ ╨Ф╨╢╨╕╨╜╤Б╤Л.mp3"
+      },
+      {
+        "artist": "╨н╨╗╨┤╨╢╨╡╨╣, FEDUK",
+        "title": "╨а╨╛╨╖╨╛╨▓╨╛╨╡ ╨▓╨╕╨╜╨╛",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%AD%D0%BB%D0%B4%D0%B6%D0%B5%D0%B9%20-%20%D0%A0%D0%BE%D0%B7%D0%BE%D0%B2%D0%BE%D0%B5%20%D0%B2%D0%B8%D0%BD%D0%BE%20(ft.%20Feduk).mp3",
+        "name": "╨н╨╗╨┤╨╢╨╡╨╣ - ╨а╨╛╨╖╨╛╨▓╨╛╨╡ ╨▓╨╕╨╜╨╛ (ft. Feduk).mp3"
+      },
+      {
+        "artist": "╨н╨╗╨┤╨╢╨╡╨╣, Era Istrefi",
+        "title": "Sayonara ╨┤╨╡╤В╨║╨░",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2F%D0%AD%D0%BB%D0%B4%D0%B6%D0%B5%D0%B9%20-%20Sayonara%20%D0%94%D0%B5%D1%82%D0%BA%D0%B0%20(feat%20Era%20Istrefi).mp3",
+        "name": "╨н╨╗╨┤╨╢╨╡╨╣ - Sayonara ╨Ф╨╡╤В╨║╨░ (feat Era Istrefi).mp3"
+      },
+      {
+        "artist": "Big Baby Tape, kizaru",
+        "title": "Bandana",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FBig_Baby_Tape_kizaru_-_Bandana_73212029.mp3",
+        "name": "Big_Baby_Tape_kizaru_-_Bandana_73212029.mp3"
+      },
+      {
+        "artist": "Big Baby Tape, kizaru",
+        "title": "99 Problems",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FBig_Baby_Tape_kizaru_-_99_Problems_73212020.mp3",
+        "name": "Big_Baby_Tape_kizaru_-_99_Problems_73212020.mp3"
+      },
+      {
+        "artist": "MORGENSHTERN",
+        "title": "╨з╤С╤А╨╜╤Л╨╣ ╨а╤Г╤Б╤Б╨║╨╕╨╣",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FMORGENSHTERN%20-%20%D0%A7%D1%91%D1%80%D0%BD%D1%8B%D0%B9%20%D0%A0%D1%83%D1%81%D1%81%D0%BA%D0%B8%D0%B9.mp3",
+        "name": "MORGENSHTERN - ╨з╤С╤А╨╜╤Л╨╣ ╨а╤Г╤Б╤Б╨║╨╕╨╣.mp3"
+      },
+      {
+        "artist": "MORGENSHTERN",
+        "title": "ICE",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FMorgenshtern%20-%20ICE%20(ft.%20Morgenshtern).mp3",
+        "name": "Morgenshtern - ICE (ft. Morgenshtern).mp3"
+      },
+      {
+        "artist": "MORGENSHTERN, Lil Pump",
+        "title": "WATAFUK?!",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2FMorgenshtern%20%26%20Lil%20Pump%20-%20Watafuk_!.mp3",
+        "name": "Morgenshtern & Lil Pump - Watafuk_!.mp3"
+      },
+      {
+        "artist": "╨┐╨░╤А╨░╨╜╨╛╨╣╤П, ╨║╨╛╤А╨╛╨╗╨╡╨▓╤Б╨║╨╕╨╣ XVII, tewiq",
+        "title": "╨┐╨╛╨┤╨╕╤Г╨╝",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Ftewiq_-_podium_korolevskij_XVII_paranojya_(SkySound7.net).mp3",
+        "name": "tewiq_-_podium_korolevskij_XVII_paranojya_(SkySound7.net).mp3"
+      },
+      {
+        "artist": "nexizes",
+        "title": "╨╝╨░╨╗╤Л╤И╨║╨░ 2010",
+        "uri": "content://com.android.externalstorage.documents/document/primary%3AYandexMusicCensoredTracks%2Fnexizes%20-%20%D0%9C%D0%B0%D0%BB%D1%8B%D1%88%D0%BA%D0%B0%202010%20(hitmo.net).mp3",
+        "name": "nexizes - ╨Ь╨░╨╗╤Л╤И╨║╨░ 2010 (hitmo.net).mp3"
+      }
+    ]
+  },
+  "replacements": [
+    {
+      "id": "138783024",
+      "title": null,
+      "originalTitle": null,
+      "cover": "138783024.cover.jpg",
+      "originalCover": null,
+      "artists": null
+    }
+  ]
+}
