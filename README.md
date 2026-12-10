@@ -68,8 +68,8 @@ Android-клиент для Яндекс Музыки с поддержкой De
 Требуется JDK 21.
 
 ```powershell
-$env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.12.101-hotspot"
-cd C:\ymusic-free\YMusicFree
+$env:JAVA_HOME="C:\Program Files\Microsoft\jdk-21.0.12.101-hotspot" `или путь к другой версии jdk`
+cd `путь к вашей папке`\YMusicFree
 .\gradlew.bat assembleDebug
 ```
 
@@ -96,22 +96,6 @@ adb -s *id устройства* install -r app\build\outputs\apk\debug\app-debu
 6. При подтверждении — приходит `access_token` + `refresh_token`, сохраняется в `EncryptedSharedPreferences`
 7. Токен живет 365 дней, ротируется через `refresh_token`
 
-Важный нюанс: Yandex OAuth требует `grant_type=device_code`, а не `authorization_code` или RFC 8628 `urn:ietf:params:oauth:grant-type:device_code`.
-
----
-
-## Нюансы и ограничения
-
-| Нюанс | Описание |
-|-------|----------|
-| `bad_verification_code` | Яндекс возвращает эту ошибку, пока пользователь не нажал «Accept» на ya.ru/device. Не воспринимать как фатальную — продолжать опрашивать до истечения кода. |
-| Сетевые ошибки при опросе | DNS-ошибки (`Unable to resolve host`) и потери пакетов обрабатываются как ретрай, а не как отказ авторизации. |
-| Скачивание плейлиста | Перед «Скачать всё» загружается полный список треков из API. Если открыть плейлист заново, ViewModel пересоздаётся и список сбрасывается — поэтому каждый раз делается повторный запрос полного списка. |
-| Подмена длины трека | `durationMs` обновляется из `RemoteTrackSpoof` / `LocalTrackSpoof`. Если поле не задано — остаётся длина оригинала. |
-| Волна и клики | Волна — поверх всего окна (`setZOrderOnTop`). Клик по ней открывает полноэкранный плеер. |
-| Кнопка «Отмена» во время ожидания кода | Возвращает на главный экран листа входа (Device Flow / токен / позже), не закрывает модальное окно полностью. |
-| Выход из аккаунта | Сбрасывает флаг закрытия входа, чтобы окно входа показалось снова. |
-
 ---
 
 ## Структура проекта
@@ -133,7 +117,7 @@ app/src/main/kotlin/com/ymusicfree/
 │   └── DownloadStore.kt       # Хранилище закачек, прогресс, семафор параллельности
 ├── playback/                  # Проигрывание (ExoPlayer / media3)
 ├── spoof/                     # FckCensor engine: подмена аудио и метаданных
-└── lyrics/                    # Лирика
+└── lyrics/                    # Тексты треков
 ```
 
 ---
