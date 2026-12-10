@@ -89,6 +89,7 @@ import kotlinx.coroutines.flow.collectLatest
 @Composable
 fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val historyState by viewModel.history.collectAsStateWithLifecycle()
     val tracks by viewModel.playlistTracks.collectAsStateWithLifecycle()
     val playlistAllTracks by viewModel.playlistAllTracksFlow.collectAsStateWithLifecycle()
     val opened by viewModel.openedPlaylist.collectAsStateWithLifecycle()
@@ -147,6 +148,11 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     }
 
     LaunchedEffect(Unit) { viewModel.loadPlaylists() }
+
+    if (historyState.open) {
+        HistoryScreen(viewModel)
+        return
+    }
 
     val detail = opened
     if (detail != null) {
@@ -244,7 +250,18 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                     }
                 }
             }
-            itemsIndexed(playlists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+            // Группируем список: основные (служебные) плейлисты, затем
+            // пользовательские, потом «Скачанные» и в самом низу дизлайки.
+            val dislikedPlaylist = playlists.firstOrNull { it.kind == Playlist.DISLIKED_KIND }
+            val downloadsPlaylist = playlists.firstOrNull { it.kind == Playlist.DOWNLOADS_KIND }
+            val mainPlaylists = playlists.filter {
+                it.isVirtual &&
+                    it.kind != Playlist.DISLIKED_KIND &&
+                    it.kind != Playlist.DOWNLOADS_KIND
+            }
+            val userPlaylists = playlists.filter { !it.isVirtual }
+
+            itemsIndexed(mainPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
                 PlaylistRow(
                     playlist = playlist,
                     onOpen = { viewModel.openPlaylist(playlist.kind) },
@@ -252,6 +269,45 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                     onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
                     onDelete = { deleteConfirmPlaylist = playlist },
                 )
+            }
+            if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
+                item(key = "playlists-divider-main-user") { PlaylistSectionDivider() }
+            }
+            itemsIndexed(userPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                PlaylistRow(
+                    playlist = playlist,
+                    onOpen = { viewModel.openPlaylist(playlist.kind) },
+                    onPlay = { viewModel.playPlaylist(playlist.kind) },
+                    onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
+                    onDelete = { deleteConfirmPlaylist = playlist },
+                )
+            }
+            val hasBottomSection = downloadsPlaylist != null || dislikedPlaylist != null
+            if (hasBottomSection && (mainPlaylists.isNotEmpty() || userPlaylists.isNotEmpty())) {
+                item(key = "playlists-divider-bottom") { PlaylistSectionDivider() }
+            }
+            // «Скачанные» — под вторым разделителем, но выше дизлайков.
+            downloadsPlaylist?.let { playlist ->
+                item(key = playlist.kind) {
+                    PlaylistRow(
+                        playlist = playlist,
+                        onOpen = { viewModel.openPlaylist(playlist.kind) },
+                        onPlay = { viewModel.playPlaylist(playlist.kind) },
+                        onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
+                        onDelete = { deleteConfirmPlaylist = playlist },
+                    )
+                }
+            }
+            dislikedPlaylist?.let { playlist ->
+                item(key = playlist.kind) {
+                    PlaylistRow(
+                        playlist = playlist,
+                        onOpen = { viewModel.openPlaylist(playlist.kind) },
+                        onPlay = { viewModel.playPlaylist(playlist.kind) },
+                        onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
+                        onDelete = { deleteConfirmPlaylist = playlist },
+                    )
+                }
             }
         }
     }
@@ -308,6 +364,18 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     }
 }
 
+/** Тонкий разделитель между основными и пользовательскими плейлистами. */
+@Composable
+private fun PlaylistSectionDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp, bottom = 6.dp)
+            .height(1.dp)
+            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)),
+    )
+}
+
 /** Карточка плейлиста в общем списке. */
 @Composable
 private fun PlaylistRow(
@@ -345,55 +413,59 @@ private fun PlaylistRow(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        IconButton(onClick = onPlay, modifier = Modifier.size(44.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.primary),
-                contentAlignment = Alignment.Center,
-            ) {
+        // У истории нет отдельной очереди для кнопки play — её открывает тап
+        // по строке, а внутри уже выбирается сессия.
+        if (!playlist.isHistory) {
+            IconButton(onClick = onPlay, modifier = Modifier.size(44.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Filled.PlayArrow,
+                        contentDescription = "Играть",
+                        tint = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(44.dp)) {
                 Icon(
-                    Icons.Filled.PlayArrow,
-                    contentDescription = "Играть",
-                    tint = MaterialTheme.colorScheme.surface,
+                    Icons.Default.MoreVert,
+                    contentDescription = "Ещё",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(22.dp),
                 )
             }
-        }
-        IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(44.dp)) {
-            Icon(
-                Icons.Default.MoreVert,
-                contentDescription = "Ещё",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-        DropdownMenu(
-            expanded = menuOpen,
-            onDismissRequest = { menuOpen = false },
-        ) {
-            // Волна строится только по реальному плейлисту: у виртуальных
-            // (лайки/дизлайки/скачанные) нет серверного kind.
-            if (!playlist.isVirtual) {
-                DropdownMenuItem(
-                    text = { Text("Моя волна по плейлисту") },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                    onClick = {
-                        menuOpen = false
-                        onWaveFromPlaylist()
-                    },
-                )
-            }
-            if (!playlist.isVirtual) {
-                DropdownMenuItem(
-                    text = { Text("Удалить плейлист", color = MaterialTheme.colorScheme.error) },
-                    leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
-                    onClick = {
-                        menuOpen = false
-                        onDelete()
-                    },
-                )
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+            ) {
+                // Волна строится только по реальному плейлисту: у виртуальных
+                // (лайки/дизлайки/скачанные) нет серверного kind.
+                if (!playlist.isVirtual) {
+                    DropdownMenuItem(
+                        text = { Text("Моя волна по плейлисту") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onWaveFromPlaylist()
+                        },
+                    )
+                }
+                if (!playlist.isVirtual) {
+                    DropdownMenuItem(
+                        text = { Text("Удалить плейлист", color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onDelete()
+                        },
+                    )
+                }
             }
         }
     }
@@ -435,6 +507,7 @@ private fun playlistSubtitle(playlist: Playlist): String {
     return when {
         playlist.isLiked -> "Все ваши лайки · $count"
         playlist.isDisliked -> "Все ваши дизлайки · $count"
+        playlist.isHistory -> "Недавно прослушанное"
         else -> count
     }
 }
@@ -708,7 +781,8 @@ private fun PlaylistDetail(
             }
         }
 
-        itemsIndexed(displayedTracks, key = { _, track -> track.id }) { _, track ->
+        // В плейлисте один трек может встречаться несколько раз.
+        itemsIndexed(displayedTracks, key = { index, track -> "$index:${track.id}" }) { _, track ->
             TrackRow(
                 track = track,
                 playing = track.id == currentTrackId,
@@ -727,15 +801,32 @@ private fun PlaylistDetail(
                     val sourceTracks = if (localSearchQuery.isNotEmpty()) filteredTracks else tracks
                     val startIndex = sourceTracks.indexOfFirst { it.id == track.id }
                     if (startIndex >= 0) {
+                        val isLiked = playlist.isLiked
+                        val isDisliked = playlist.isDisliked
+                        val isDownloads = playlist.kind == Playlist.DOWNLOADS_KIND
+                        val contextItem = when {
+                            isLiked -> playlist.uid.takeIf { it != 0L }?.let { "$it:3" }
+                            isDisliked || isDownloads -> null
+                            else -> playlist.uid.takeIf { it != 0L }?.let { "$it:${playlist.kind}" }
+                        }
                         val source = QueueSource(
                             kind = when {
-                                playlist.isLiked -> QueueKind.LIKED
-                                playlist.isDisliked -> QueueKind.DISLIKED
+                                isLiked -> QueueKind.LIKED
+                                isDisliked -> QueueKind.DISLIKED
+                                isDownloads -> QueueKind.DOWNLOADED
                                 else -> QueueKind.PLAYLIST
                             },
                             title = playlist.title,
                             subtitle = "${sourceTracks.size} треков",
                             coverUri = playlist.coverUri ?: tracks.firstOrNull()?.cover,
+                            context = if (contextItem != null) "playlist" else "other",
+                            contextItem = contextItem,
+                            playlistId = contextItem,
+                            from = if (isDownloads) {
+                                "desktop-downloaded-default"
+                            } else {
+                                "desktop-playlist-playlist-default"
+                            },
                         )
                         viewModel.playTracks(sourceTracks, startIndex, source, keepStart = true)
                     }

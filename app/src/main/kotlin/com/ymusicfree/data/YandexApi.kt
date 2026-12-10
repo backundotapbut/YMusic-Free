@@ -5,8 +5,13 @@ import android.util.Log
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Cover
+import com.ymusicfree.data.model.HistoryDay
+import com.ymusicfree.data.model.HistorySession
+import com.ymusicfree.data.model.HistoryTrackRef
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.PlaylistOwner
+import com.ymusicfree.data.model.QueueKind
+import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.R128
 import com.ymusicfree.data.model.SearchBundle
 import com.ymusicfree.data.model.Track
@@ -207,6 +212,7 @@ class YandexApi(
         rawJson: String? = null,
         form: Map<String, String> = emptyMap(),
         noBody: Boolean = false,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): String? = withContext(Dispatchers.IO) {
         val url = buildString {
             append(baseUrl).append(path)
@@ -216,6 +222,7 @@ class YandexApi(
             }
         }
         val builder = request(url).apply {
+            extraHeaders.forEach { (name, value) -> header(name, value) }
             when {
                 noBody -> post(byteArrayOf().toRequestBody(null))
                 rawJson != null -> post(rawJson.toRequestBody(jsonMediaType))
@@ -545,6 +552,217 @@ class YandexApi(
         return detail
     }
 
+    // ── История прослушиваний ─────────────────────────────────────────
+
+    /**
+     * Возвращает вкладки истории за последние дни.
+     *
+     * Сервер отдаёт дату и сессии (контекст + ссылки на треки), но полные
+     * модели только для первых `fullModelsCount` элементов — остальные
+     * догружаются через [resolveHistoryDay].
+     */
+    suspend fun musicHistory(fullModelsCount: Int = 25): List<HistoryDay>? {
+        val result = get(
+            "/music-history",
+            params = mapOf("fullModelsCount" to fullModelsCount.toString()),
+        ) ?: return null
+        val tabs = result.optJSONArray("historyTabs") ?: return emptyList()
+        val days = tabs.objectList().mapNotNull { tab ->
+            val date = tab.optString("date").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val sessions = tab.optJSONArray("items").objectList().mapNotNull(::parseHistorySession)
+            HistoryDay(date = date, sessions = sessions)
+        }
+        Log.d(
+            TAG,
+            "musicHistory() days=${days.size} sessions=${days.sumOf { it.sessions.size }}",
+        )
+        return days
+    }
+
+    /**
+     * Догружает полные модели треков и контекстов одной вкладки истории.
+     * Запросы идут пакетами по 50 элементов, как в десктопном клиенте.
+     */
+    suspend fun resolveHistoryDay(day: HistoryDay): HistoryDay {
+        if (!day.needsResolution) return day
+
+        val requests = JSONArray()
+        val requestedTracks = HashSet<Long>()
+        val requestedContexts = HashSet<String>()
+
+        for (session in day.sessions) {
+            if (session.type == "playlist" && session.title.isBlank()) {
+                val uid = session.contextUid
+                val kind = session.contextKind
+                if (uid != null && kind != null) {
+                    val key = "playlist:$uid:$kind"
+                    if (requestedContexts.add(key)) {
+                        requests.put(
+                            historyRequest(
+                                "playlist",
+                                JSONObject().put("uid", uid).put("kind", kind),
+                            ),
+                        )
+                    }
+                }
+            }
+            if (session.type == "wave" && session.title.isBlank() && session.contextSeeds.isNotEmpty()) {
+                val key = "wave:" + session.contextSeeds.joinToString("|")
+                if (requestedContexts.add(key)) {
+                    val seeds = JSONArray()
+                    session.contextSeeds.forEach { seeds.put(it) }
+                    requests.put(
+                        historyRequest("wave", JSONObject().put("seeds", seeds)),
+                    )
+                }
+            }
+            for (ref in session.tracks) {
+                if (ref.track != null) continue
+                if (!requestedTracks.add(ref.trackId)) continue
+                val itemId = JSONObject().put("trackId", ref.trackId.toString())
+                ref.albumId?.let { itemId.put("albumId", it.toString()) }
+                requests.put(historyRequest("track", itemId))
+            }
+        }
+        if (requests.length() == 0) return day
+
+        val tracks = HashMap<Long, Track>()
+        val contexts = HashMap<String, HistoryContextInfo>()
+        var start = 0
+        while (start < requests.length()) {
+            val end = minOf(start + 50, requests.length())
+            val chunk = JSONArray()
+            for (index in start until end) chunk.put(requests.opt(index))
+            val response = post(
+                "/music-history/items",
+                rawJson = JSONObject().put("items", chunk).toString(),
+            ) ?: break
+            val parsed = runCatching { JSONObject(response) }.getOrNull() ?: break
+            val root = parsed.optJSONObject("result") ?: parsed
+            root.optJSONArray("items").objectList().forEach { item ->
+                val type = item.optString("type")
+                val data = item.optJSONObject("data") ?: return@forEach
+                val fullModel = data.optJSONObject("fullModel") ?: return@forEach
+                val itemId = data.optJSONObject("itemId")
+                when (type) {
+                    "track" -> {
+                        val track = (decode(fullModel, Track.serializer()) ?: lenientTrack(fullModel))
+                            ?: return@forEach
+                        val id = track.id.takeIf { it != 0L }
+                            ?: itemId?.optLongOrNull("trackId")
+                            ?: return@forEach
+                        tracks[id] = if (track.id == id) track else track.copy(id = id)
+                    }
+                    "playlist" -> {
+                        val uid = itemId?.optLongOrNull("uid") ?: return@forEach
+                        val kind = itemId?.optLongOrNull("kind") ?: return@forEach
+                        contexts["playlist:$uid:$kind"] = parseHistoryContext("playlist", fullModel)
+                    }
+                    "wave" -> {
+                        val seeds = itemId?.optJSONArray("seeds").stringList()
+                        if (seeds.isNotEmpty()) {
+                            contexts["wave:" + seeds.joinToString("|")] =
+                                parseHistoryContext("wave", fullModel)
+                        }
+                    }
+                }
+            }
+            start = end
+        }
+        if (tracks.isEmpty() && contexts.isEmpty()) return day
+
+        return day.copy(
+            sessions = day.sessions.map { session ->
+                val info = when (session.type) {
+                    "playlist" -> {
+                        val uid = session.contextUid
+                        val kind = session.contextKind
+                        if (uid != null && kind != null) contexts["playlist:$uid:$kind"] else null
+                    }
+                    "wave" -> contexts["wave:" + session.contextSeeds.joinToString("|")]
+                    else -> null
+                }
+                session.copy(
+                    title = info?.title?.takeIf { it.isNotBlank() } ?: session.title,
+                    subtitle = info?.subtitle ?: session.subtitle,
+                    coverUri = info?.coverUri ?: session.coverUri,
+                    tracks = session.tracks.map { ref ->
+                        if (ref.track != null) ref else ref.copy(track = tracks[ref.trackId])
+                    },
+                )
+            },
+        )
+    }
+
+    private data class HistoryContextInfo(
+        val title: String,
+        val subtitle: String?,
+        val coverUri: String?,
+    )
+
+    private fun parseHistorySession(obj: JSONObject): HistorySession? {
+        val context = obj.optJSONObject("context")
+        val type = context?.optString("type")?.takeIf { it.isNotBlank() } ?: "other"
+        val data = context?.optJSONObject("data")
+        val itemId = data?.optJSONObject("itemId")
+        val info = parseHistoryContext(type, data?.optJSONObject("fullModel"))
+
+        val uid = if (type == "playlist") itemId?.optLongOrNull("uid") else null
+        val kind = if (type == "playlist") itemId?.optLongOrNull("kind") else null
+        val seeds = if (type == "wave") itemId?.optJSONArray("seeds").stringList() else emptyList()
+
+        val refs = obj.optJSONArray("tracks").objectList().mapNotNull { item ->
+            val trackData = item.optJSONObject("data") ?: return@mapNotNull null
+            val trackItem = trackData.optJSONObject("itemId") ?: return@mapNotNull null
+            val trackId = trackItem.optLongOrNull("trackId") ?: return@mapNotNull null
+            val albumId = trackItem.optLongOrNull("albumId")
+            val track = trackData.optJSONObject("fullModel")?.let { full ->
+                decode(full, Track.serializer()) ?: lenientTrack(full)
+            }
+            HistoryTrackRef(trackId = trackId, albumId = albumId, track = track)
+        }
+
+        return HistorySession(
+            type = type,
+            title = info.title,
+            subtitle = info.subtitle,
+            coverUri = info.coverUri,
+            tracks = refs,
+            contextUid = uid,
+            contextKind = kind,
+            contextSeeds = seeds,
+        )
+    }
+
+    private fun parseHistoryContext(type: String, fullModel: JSONObject?): HistoryContextInfo =
+        when (type) {
+            "playlist" -> {
+                val playlist = fullModel?.optJSONObject("playlist")
+                HistoryContextInfo(
+                    title = playlist?.optStringOrNull("title").orEmpty(),
+                    subtitle = null,
+                    coverUri = playlist?.optJSONObject("cover")?.optStringOrNull("uri"),
+                )
+            }
+            "wave" -> {
+                val wave = fullModel?.optJSONObject("wave")
+                HistoryContextInfo(
+                    title = wave?.optStringOrNull("title").orEmpty(),
+                    subtitle = wave?.optStringOrNull("header"),
+                    coverUri = wave?.optJSONObject("agent")
+                        ?.optJSONObject("cover")
+                        ?.optStringOrNull("uri"),
+                )
+            }
+            "search" -> HistoryContextInfo("Поиск", null, null)
+            else -> HistoryContextInfo("", null, null)
+        }
+
+    private fun historyRequest(type: String, itemId: JSONObject): JSONObject =
+        JSONObject()
+            .put("type", type)
+            .put("data", JSONObject().put("itemId", itemId))
+
     /**
      * Состав нескольких плейлистов одним запросом.
      *
@@ -645,6 +863,271 @@ class YandexApi(
             decode(array.getJSONObject(index), Track.serializer())
         }
     }
+
+    /**
+     * Собирает отчёт START о начале прослушивания — точная копия десктопного
+     * клиента.
+     *
+     * Десктоп шлёт на `POST /plays?clientNow=...` два отчёта с одним и тем же
+     * `playId`: START при фактическом старте воспроизведения (нулевые позиции)
+     * и END при переходе/завершении. Сервер зачисляет прослушивание в историю
+     * только по паре отчётов, поэтому START обязателен.
+     *
+     * Сам отчёт не отправляется: [MusicRepository] кладёт его в надёжную
+     * очередь [PlayReportStore] и отправляет через [sendPlayPayload]. Так
+     * прослушивание не теряется без сети.
+     */
+    fun buildPlayStart(
+        playId: String,
+        track: Track,
+        source: QueueSource,
+        isRestored: Boolean = false,
+        radioSessionId: String? = null,
+        batchId: String? = null,
+        trackLengthSeconds: Double? = null,
+        fromCache: Boolean = false,
+    ): JSONObject {
+        val lengthSec = trackLengthSeconds ?: trackLengthSeconds(track)
+        val now = java.time.Instant.now().toString()
+        val obj = buildPlayObject(
+            playId = playId,
+            track = track,
+            source = source,
+            timestamp = now,
+            totalPlayedSeconds = 0.0,
+            endPositionSeconds = 0.0,
+            trackLengthSeconds = lengthSec,
+            changeReason = null,
+            maxPlayerStage = null,
+            seek = false,
+            pause = false,
+            isRepeated = false,
+            startTimestamp = null,
+            isRestored = isRestored,
+            addTracksToPlayerTime = addTracksToPlayerTime(),
+            fromCache = fromCache,
+            radioSessionId = radioSessionId,
+            batchId = batchId,
+        )
+        Log.d(
+            TAG,
+            "play START prepared track=${track.id} playId=$playId " +
+                "ctx=${source.context ?: source.kind} item=${source.contextItem}",
+        )
+        return obj
+    }
+
+    /**
+     * Собирает отчёт END о завершении/пропуске прослушивания.
+     *
+     * [totalPlayedSeconds] — сколько реально играло (без пауз и перемоток),
+     * [endPositionSeconds] — позиция на момент завершения. Для волны, как и в
+     * десктопном клиенте, обе величины совпадают.
+     */
+    fun buildPlayEnd(
+        playId: String,
+        track: Track,
+        source: QueueSource,
+        startTimestamp: String?,
+        totalPlayedSeconds: Double,
+        endPositionSeconds: Double,
+        changeReason: String,
+        maxPlayerStage: String = "play",
+        seek: Boolean = false,
+        pause: Boolean = false,
+        isRepeated: Boolean = false,
+        isRestored: Boolean = false,
+        radioSessionId: String? = null,
+        batchId: String? = null,
+        trackLengthSeconds: Double? = null,
+        fromCache: Boolean = false,
+    ): JSONObject {
+        val lengthSec = trackLengthSeconds ?: trackLengthSeconds(track)
+        // Десктоп округляет значения, близкие к длине трека, до полной длины.
+        var total = totalPlayedSeconds.coerceIn(0.0, lengthSec)
+        var end = endPositionSeconds.coerceIn(0.0, lengthSec)
+        if (kotlin.math.abs(lengthSec - total) < 0.5) total = lengthSec
+        if (kotlin.math.abs(lengthSec - end) < 0.5) end = lengthSec
+        if (source.kind == QueueKind.WAVE) end = total
+        val now = java.time.Instant.now().toString()
+        val obj = buildPlayObject(
+            playId = playId,
+            track = track,
+            source = source,
+            timestamp = now,
+            totalPlayedSeconds = total,
+            endPositionSeconds = end,
+            trackLengthSeconds = lengthSec,
+            changeReason = changeReason,
+            maxPlayerStage = maxPlayerStage,
+            seek = seek,
+            pause = pause,
+            isRepeated = isRepeated,
+            startTimestamp = startTimestamp,
+            isRestored = isRestored,
+            addTracksToPlayerTime = "",
+            fromCache = fromCache,
+            radioSessionId = radioSessionId,
+            batchId = batchId,
+        )
+        Log.d(
+            TAG,
+            "play END prepared track=${track.id} playId=$playId " +
+                "played=${"%.1f".format(total)} end=${"%.1f".format(end)} " +
+                "reason=$changeReason ctx=${source.context ?: source.kind}",
+        )
+        return obj
+    }
+
+    private fun trackLengthSeconds(track: Track): Double =
+        (track.durationMs / 1000.0).coerceAtLeast(1.0)
+
+    /** Формат `addTracksToPlayerTime` десктопного клиента: случайное число-время. */
+    private fun addTracksToPlayerTime(): String {
+        val salt = kotlin.math.abs(java.util.Random().nextLong())
+            .toString().take(13)
+        return "$salt-${System.currentTimeMillis() / 1000}"
+    }
+
+    private fun buildPlayObject(
+        playId: String,
+        track: Track,
+        source: QueueSource,
+        timestamp: String,
+        totalPlayedSeconds: Double,
+        endPositionSeconds: Double,
+        trackLengthSeconds: Double,
+        changeReason: String?,
+        maxPlayerStage: String?,
+        seek: Boolean,
+        pause: Boolean,
+        isRepeated: Boolean,
+        startTimestamp: String?,
+        isRestored: Boolean,
+        addTracksToPlayerTime: String,
+        fromCache: Boolean,
+        radioSessionId: String?,
+        batchId: String?,
+    ): JSONObject {
+        val context = source.context ?: playContext(source)
+        val rawContextItem = source.contextItem
+            ?: when (context) {
+                "playlist" -> source.playlistId
+                "album" -> source.albumId?.toString()
+                else -> null
+            }
+        // Плейлист/альбом/исполнитель без идентификатора сервер может
+        // отклонить: такой трек безопаснее отправить как ordinary play.
+        val contextItem = rawContextItem
+        val safeContext = if (contextItem == null &&
+            context in setOf("playlist", "album", "artist", "radio")
+        ) {
+            "other"
+        } else {
+            context
+        }
+        val obj = JSONObject()
+            .put("playId", playId)
+            .put("from", source.from ?: playFrom(source))
+            .put("totalPlayedSeconds", totalPlayedSeconds)
+            .put("endPositionSeconds", endPositionSeconds)
+            .put("trackLengthSeconds", trackLengthSeconds)
+            .put("timestamp", timestamp)
+            .put("context", safeContext)
+            .put("addTracksToPlayerTime", addTracksToPlayerTime)
+            .put("fromCache", fromCache)
+            .put("isRestored", isRestored)
+            .put("audioAuto", "none")
+            .put("audioOutputName", "Динамики")
+            .put("audioOutputType", "Speaker")
+            .put("trackId", track.id.toString())
+            .put("seek", seek)
+            .put("pause", pause)
+            .put("isRepeated", isRepeated)
+            .put("isLivePlayableIndex", false)
+        val albumId = source.albumId ?: track.albumId
+        if (albumId != null) obj.put("albumId", albumId.toString())
+        if (contextItem != null) obj.put("contextItem", contextItem)
+        if (source.playlistId != null) obj.put("playlistId", source.playlistId)
+        if (startTimestamp != null) obj.put("startTimestamp", startTimestamp)
+        if (maxPlayerStage != null) obj.put("maxPlayerStage", maxPlayerStage)
+        if (changeReason != null) obj.put("changeReason", changeReason)
+        if (radioSessionId != null) obj.put("radioSessionId", radioSessionId)
+        if (batchId != null) obj.put("batchId", batchId)
+        return obj
+    }
+
+    private fun playContext(source: QueueSource): String = when (source.kind) {
+        QueueKind.WAVE -> "radio"
+        QueueKind.PLAYLIST, QueueKind.LIKED -> "playlist"
+        QueueKind.SEARCH -> "search"
+        QueueKind.ALBUM -> "album"
+        QueueKind.ARTIST -> "artist"
+        else -> "other"
+    }
+
+    private fun playFrom(source: QueueSource): String = when (source.kind) {
+        QueueKind.WAVE -> "desktop-sidebar-radio-default"
+        QueueKind.PLAYLIST, QueueKind.LIKED -> "desktop-playlist-playlist-default"
+        QueueKind.SEARCH -> "desktop-search-search-default"
+        QueueKind.ALBUM -> "desktop-album-album-default"
+        QueueKind.ARTIST -> "desktop-artist-artist-default"
+        QueueKind.DOWNLOADED -> "desktop-downloaded-default"
+        else -> "desktop-playlist-playlist-default"
+    }
+
+    /**
+     * Отправляет один отчёт `/plays` с десктопными заголовками.
+     *
+     * Возвращает [PlaySendResult], чтобы очередь понимала, стоит ли повторять
+     * отправку: сетевые сбои и 5xx — повторяем, 4xx — окончательный отказ.
+     */
+    suspend fun sendPlayPayload(payload: JSONObject): PlaySendResult =
+        withContext(Dispatchers.IO) {
+            val now = java.time.Instant.now().toString()
+            val body = JSONObject().put("plays", JSONArray().put(payload)).toString()
+            val url = "$baseUrl/plays?clientNow=${now.urlEncode()}"
+            val request = request(url).apply {
+                header("Origin", "music-application://desktop")
+                header("User-Agent", DESKTOP_USER_AGENT)
+                header("x-yandex-music-client", DESKTOP_PLAYS_CLIENT)
+                header("x-yandex-music-without-invocation-info", "1")
+                header("x-request-id", java.util.UUID.randomUUID().toString())
+                post(body.toRequestBody(jsonMediaType))
+            }.build()
+            try {
+                Http.client.newCall(request).execute().use { response ->
+                    val text = response.body?.string() ?: ""
+                    when {
+                        response.isSuccessful -> {
+                            onConnectionAlive?.invoke()
+                            PlaySendResult.SENT
+                        }
+                        response.code in 400..499 -> {
+                            // Сеть работает, но сервер отверг сам отчёт.
+                            onConnectionAlive?.invoke()
+                            Log.w(
+                                TAG,
+                                "plays rejected HTTP ${response.code}: ${text.take(300)}",
+                            )
+                            PlaySendResult.REJECTED
+                        }
+                        else -> {
+                            onConnectionLost?.invoke()
+                            Log.w(
+                                TAG,
+                                "plays temporary error HTTP ${response.code}: ${text.take(200)}",
+                            )
+                            PlaySendResult.RETRY
+                        }
+                    }
+                }
+            } catch (error: IOException) {
+                onConnectionLost?.invoke()
+                Log.w(TAG, "plays send failed: ${error.message}")
+                PlaySendResult.RETRY
+            }
+        }
 
     suspend fun likeTrack(trackId: Long, uid: Long): Boolean =
         post("/users/$uid/likes/tracks/add", form = mapOf("track-id" to trackId.toString())) != null
@@ -976,6 +1459,23 @@ class YandexApi(
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
 
+    /** Число или строка с числом: Яндекс в itemId отдаёт id строкой. */
+    private fun JSONObject.optLongOrNull(key: String): Long? {
+        if (!has(key) || isNull(key)) return null
+        return when (val value = opt(key)) {
+            is Number -> value.toLong()
+            is String -> value.toLongOrNull()
+            else -> null
+        }
+    }
+
+    private fun JSONArray?.stringList(): List<String> {
+        if (this == null) return emptyList()
+        return (0 until length()).mapNotNull { index ->
+            optString(index).takeIf { it.isNotBlank() }
+        }
+    }
+
     private fun JSONArray?.objectList(): List<JSONObject> {
         if (this == null) return emptyList()
         return (0 until length()).mapNotNull { optJSONObject(it) }
@@ -1083,6 +1583,11 @@ class YandexApi(
 
     companion object {
         private const val DESKTOP_CLIENT = "YandexMusicDesktopAppWindows/5.0.0"
+        private const val DESKTOP_PLAYS_CLIENT = "YandexMusicDesktopAppWindows/5.130.1"
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) YandexMusic/5.130.1 Chrome/140.0.7339.133 " +
+                "Electron/38.2.2 Safari/537.36"
         private const val TRANSPORT = "raw"
 
         /** Ключ подписи эндпоинта потока (win32-клиент). */

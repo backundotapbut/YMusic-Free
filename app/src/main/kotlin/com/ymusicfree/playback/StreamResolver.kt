@@ -15,14 +15,17 @@ private const val TAG = "StreamResolver"
  * Получение URL для воспроизведения трека.
  *
  * Порядок источников (важен для обхода цензуры и офлайна):
- *  1. скачанный ранее трек (включая скачанную подмену);
- *  2. подмена FckCensor — только если трека нет в скачанных;
- *  3. кэш stream URL (нескачанные треки);
- *  4. официальный эндпоинт потока `get-file-info` с транспортом `raw`;
- *  5. резерв — прямая ссылка из `download-info`.
+ *  1. скачанный подменённый трек (локальная копия подмены);
+ *  2. локальная подмена FckCensor / desktop-правило;
+ *  3. удалённая подмена (только при наличии сети);
+ *  4. скачанный оригинал;
+ *  5. кэш stream URL;
+ *  6. официальный эндпоинт потока `get-file-info` с транспортом `raw`;
+ *  7. резерв — прямая ссылка из `download-info`.
  *
- * Без сети шаги 4–5 пропускаются, а локальная подмена получает приоритет
- * над удалённой, даже если в настройках выбран «интернет».
+ * Если подмена настроена, но недоступна (например, удалённая — без сети),
+ * оригинал не подставляется: лучше пропустить трек, чем сыграть
+ * зацензуренную версию.
  */
 class StreamResolver(
     private val api: YandexApi,
@@ -32,25 +35,43 @@ class StreamResolver(
     private val streamUrlCache: StreamUrlCache,
     private val offline: () -> Boolean,
 ) {
-    /** Полный путь получения ссылки: подмена → скачанное → кэш → поток → резерв. */
+    /** Полный путь получения ссылки: скачанная подмена → подмена → оригинал → поток. */
     suspend fun resolve(track: Track): String? {
-        Log.d(TAG, "resolve(trackId=${track.id}, title=${track.title}) start")
+        val offlineNow = offline()
+        Log.d(TAG, "resolve(trackId=${track.id}, title=${track.title}, offline=$offlineNow) start")
 
-        // 1. Подмена FckCensor — приоритет над скачанным файлом, потому что
-        // пользователь явно выбрал подменённую (например, незацензуренную) версию.
-        // Если трека нет в скачанных, подмена — единственный источник аудио.
-        spoofUrl(track)?.let { url ->
-            Log.d(TAG, "resolve(trackId=${track.id}) using SPOOF: $url")
+        // 1. Скачанная подмена — уже локальная копия нужной версии. Ей не нужна
+        // сеть, поэтому она важнее удалённого URL, который может отвалиться.
+        downloads.localSpoofUrlById(track.id)?.let { url ->
+            Log.d(TAG, "resolve(trackId=${track.id}) using DOWNLOADED SPOOF: $url")
             return url
         }
 
-        // 2. Скачанный трек — локальный файл работает без сети и не зависает.
+        // 2. Подмена FckCensor: desktop-правило или локальный файл, иначе
+        // удалённая ссылка (только пока сеть доступна).
+        val replacement = censor.audioReplacement(track.id, track = track, offline = offlineNow)
+        if (replacement is FckCensorEngine.AudioReplacement.Url) {
+            if (!replacement.remote) {
+                Log.d(TAG, "resolve(trackId=${track.id}) using LOCAL SPOOF: ${replacement.url}")
+                return replacement.url
+            }
+            if (!offlineNow) {
+                Log.d(TAG, "resolve(trackId=${track.id}) using REMOTE SPOOF: ${replacement.url}")
+                return replacement.url
+            }
+            // Удалённая подмена настроена, но без сети не загрузится. Не
+            // откатываемся к оригиналу — это включило бы цензурированную версию.
+            Log.d(TAG, "resolve(trackId=${track.id}) remote spoof unavailable offline")
+            return null
+        }
+
+        // 3. Скачанный оригинал — локальный файл работает без сети и не зависает.
         downloads.localUrlById(track.id)?.let { url ->
             Log.d(TAG, "resolve(trackId=${track.id}) using LOCAL DOWNLOAD: $url")
             return url
         }
 
-        // 3. Кэш stream URL.
+        // 4. Кэш stream URL.
         val quality = runCatching { settings.current().streamQuality }.getOrDefault("hq")
         streamUrlCache.get(track.id, quality)?.let { url ->
             Log.d(TAG, "resolve(trackId=${track.id}) using CACHE: $url")
@@ -58,29 +79,22 @@ class StreamResolver(
         }
 
         // Дальше нужен интернет.
-        if (offline()) {
+        if (offlineNow) {
             Log.d(TAG, "resolve(trackId=${track.id}) offline, returning null")
             return null
         }
 
-        // 4. Официальный эндпоинт потока.
+        // 5. Официальный эндпоинт потока.
         streamUrl(track.id, quality)?.let { url ->
             Log.d(TAG, "resolve(trackId=${track.id}) using STREAM URL: $url")
             streamUrlCache.put(track.id, quality, url)
             return url
         }
 
-        // 5. Резерв — прямая ссылка из download-info.
+        // 6. Резерв — прямая ссылка из download-info.
         val fallback = downloadInfoUrl(track.id)
         Log.d(TAG, "resolve(trackId=${track.id}) using FALLBACK: $fallback")
         return fallback
-    }
-
-    private fun spoofUrl(track: Track): String? = when (
-        val replacement = censor.audioReplacement(track.id, track = track, offline = offline())
-    ) {
-        is FckCensorEngine.AudioReplacement.Url -> replacement.url
-        FckCensorEngine.AudioReplacement.None -> null
     }
 
     private suspend fun downloadInfoUrl(trackId: Long): String? {

@@ -146,7 +146,11 @@ data class Playlist(
     val isDisliked: Boolean
         get() = kind == DISLIKED_KIND
 
-    /** Виртуальный плейлист (лайки, дизлайки, скачанное) — его нельзя удалить/изменить на сервере. */
+    /** Служебный флаг для виртуального плейлиста «История». */
+    val isHistory: Boolean
+        get() = kind == HISTORY_KIND
+
+    /** Виртуальный плейлист (лайки, дизлайки, скачанное, история) — его нельзя удалить/изменить на сервере. */
     val isVirtual: Boolean
         get() = kind < 0L
 
@@ -157,7 +161,59 @@ data class Playlist(
         const val DOWNLOADS_KIND = -2L
         /** Виртуальный плейлист «Мои дизлайки». */
         const val DISLIKED_KIND = -3L
+        /** Виртуальный плейлист «История прослушиваний». */
+        const val HISTORY_KIND = -4L
     }
+}
+
+/** Ссылка на трек в истории: id и альбом, пока сервер не отдал полную модель. */
+@Serializable
+data class HistoryTrackRef(
+    val trackId: Long = 0,
+    val albumId: Long? = null,
+    val track: Track? = null,
+)
+
+/**
+ * Одна сессия прослушивания из истории Яндекс.Музыки.
+ *
+ * `type` — источник: `playlist`, `wave`, `search` или `other`.
+ * Треки лежат в том порядке, в котором они играли внутри сессии.
+ */
+@Serializable
+data class HistorySession(
+    val type: String = "other",
+    val title: String = "",
+    val subtitle: String? = null,
+    val coverUri: String? = null,
+    val tracks: List<HistoryTrackRef> = emptyList(),
+    /** Данные контекста, нужные для дозагрузки названия/обложки. */
+    val contextUid: Long? = null,
+    val contextKind: Long? = null,
+    val contextSeeds: List<String> = emptyList(),
+) {
+    /** Треки, у которых уже есть полные метаданные. */
+    val resolvedTracks: List<Track>
+        get() = tracks.mapNotNull { it.track }
+
+    /** Осталось ли что-то догрузить через /music-history/items. */
+    val needsResolution: Boolean
+        get() = tracks.any { it.track == null } ||
+            (type == "playlist" && title.isBlank() && contextUid != null && contextKind != null) ||
+            (type == "wave" && title.isBlank() && contextSeeds.isNotEmpty())
+}
+
+/** Один день истории: вкладка с датой и сессиями прослушивания. */
+@Serializable
+data class HistoryDay(
+    val date: String = "",
+    val sessions: List<HistorySession> = emptyList(),
+) {
+    val trackCount: Int
+        get() = sessions.sumOf { it.tracks.size }
+
+    val needsResolution: Boolean
+        get() = sessions.any { it.needsResolution }
 }
 
 @Serializable
@@ -237,6 +293,16 @@ data class QueueSource(
     val title: String = "",
     val subtitle: String? = null,
     val coverUri: String? = null,
+    /** Контекст прослушивания для отчёта в Яндекс: "playlist", "wave", "search" или null. */
+    val context: String? = null,
+    /** Идентификатор контекста (например, "uid:kind" для плейлиста, "seeds" для волны). */
+    val contextItem: String? = null,
+    /** ID плейлиста для отчёта (например, "uid:kind"). */
+    val playlistId: String? = null,
+    /** ID альбома трека для отчёта. */
+    val albumId: Long? = null,
+    /** Значение `from` для отчёта о прослушивании (например, "desktop-sidebar-radio-default"). */
+    val from: String? = null,
 )
 
 /** ── Подмены FckCensor ───────────────────────────────────────────────── */

@@ -218,7 +218,7 @@ fun DetailScreen(
                 }
             }
 
-            itemsIndexed(detail.tracks, key = { _, track -> track.id }) { index, track ->
+            itemsIndexed(detail.tracks, key = { index, track -> "$index:${track.id}" }) { index, track ->
                 TrackRow(
                     track = track,
                     playing = track.id == current?.id,
@@ -236,11 +236,24 @@ fun DetailScreen(
                             // Клик на текущий трек — пауза/воспроизведение вместо перезапуска.
                             viewModel.toggle()
                         } else {
+                            val contextKind = if (sourceKind == QueueKind.ALBUM) "album" else "artist"
+                            val contextId = when (route) {
+                                is DetailRoute.Album -> route.id
+                                is DetailRoute.Artist -> route.id
+                            }.takeIf { it != 0L }
                             val source = QueueSource(
                                 kind = sourceKind,
                                 title = detail.title,
                                 subtitle = detail.subtitle,
                                 coverUri = detail.coverUri,
+                                context = contextKind,
+                                contextItem = contextId?.toString(),
+                                albumId = (route as? DetailRoute.Album)?.id,
+                                from = if (sourceKind == QueueKind.ALBUM) {
+                                    "desktop-album-album-default"
+                                } else {
+                                    "desktop-artist-artist-default"
+                                },
                             )
                             viewModel.playTracks(detail.tracks, index, source, keepStart = true)
                         }

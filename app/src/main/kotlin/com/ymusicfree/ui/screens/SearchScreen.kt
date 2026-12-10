@@ -47,6 +47,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.data.model.QueueKind
+import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.ui.components.AlbumRow
 import com.ymusicfree.ui.components.ArtistRow
 import com.ymusicfree.ui.components.TrackRow
@@ -219,7 +221,7 @@ private fun TrackResults(
     }
     Spacer(Modifier.height(4.dp))
     LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
-        itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+        itemsIndexed(tracks, key = { index, track -> "$index:${track.id}" }) { index, track ->
             TrackRow(
                 track = track,
                 playing = track.id == currentId,
@@ -237,7 +239,19 @@ private fun TrackResults(
                         // Клик на текущий трек — пауза/воспроизведение вместо перезапуска.
                         viewModel.toggle()
                     } else {
-                        viewModel.playTracks(tracks, index, keepStart = true)
+                        viewModel.playTracks(
+                            tracks = tracks,
+                            startIndex = index,
+                            source = QueueSource(
+                                kind = QueueKind.SEARCH,
+                                title = "Поиск",
+                                subtitle = "${tracks.size} треков",
+                                coverUri = track.cover,
+                                context = "search",
+                                from = "desktop-search-search-default",
+                            ),
+                            keepStart = true,
+                        )
                     }
                 },
                 onDownload = { viewModel.download(track) },

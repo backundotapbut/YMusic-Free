@@ -536,7 +536,11 @@ fun QueueList(
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(modifier = modifier) {
-        items(queue, key = { it.id }) { track ->
+        // В очереди один и тот же трек может встречаться несколько раз
+        // (плейлист с дублями). Ключ только по id тогда повторяется, и
+        // Compose падает с "Key ... was already used". Индекс делает ключ
+        // уникальным и не ломает порядок очереди.
+        itemsIndexed(queue, key = { index, track -> "$index:${track.id}" }) { _, track ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

@@ -19,6 +19,8 @@ import com.ymusicfree.data.WaveStyle
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Cover
+import com.ymusicfree.data.model.HistoryDay
+import com.ymusicfree.data.model.HistorySession
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
@@ -72,6 +74,17 @@ data class DetailState(
     val error: String? = null,
     val artist: Artist? = null,
     val album: Album? = null,
+)
+
+/** Состояние экрана истории прослушиваний. */
+data class HistoryState(
+    val open: Boolean = false,
+    val days: List<HistoryDay> = emptyList(),
+    val selectedDate: String? = null,
+    val loading: Boolean = false,
+    /** Дата, для которой сейчас догружаются треки. */
+    val resolvingDate: String? = null,
+    val error: String? = null,
 )
 
 /** Строка в центре подмен: трек и какие именно замены у него есть. */
@@ -132,6 +145,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _playlistsLoading = MutableStateFlow(false)
     val playlistsLoading: StateFlow<Boolean> = _playlistsLoading.asStateFlow()
+
+    private val _history = MutableStateFlow(HistoryState())
+    val history: StateFlow<HistoryState> = _history.asStateFlow()
 
     private val _openedPlaylist = MutableStateFlow<Playlist?>(null)
     val openedPlaylist: StateFlow<Playlist?> = _openedPlaylist.asStateFlow()
@@ -359,6 +375,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _openedPlaylist.value?.takeIf { !it.isLiked }?.let { refreshOpenedPlaylistSilently(it.kind) }
             }
         }
+        // Служебные сообщения репозитория (например, волна остановилась без сети).
+        viewModelScope.launch {
+            music.userMessages.collect { message -> _banner.value = message }
+        }
     }
 
     // ── Авторизация ────────────────────────────────────────────────────
@@ -472,10 +492,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleLike() {
-        music.currentTrack.value?.let { music.toggleLike(it) }
+        music.currentTrack.value?.let { toggleLike(it) }
     }
 
-    fun toggleLike(track: Track) = music.toggleLike(track)
+    fun toggleLike(track: Track) {
+        // Обложка «Мне нравится» — последний добавленный трек, поэтому
+        // обновляем её сразу, не дожидаясь перезагрузки списка плейлистов.
+        val willLike = !music.likedIds.value.contains(track.id)
+        music.toggleLike(track)
+        if (willLike) updatePlaylistCover(Playlist.LIKED_KIND, track.cover)
+    }
 
     fun toggleDislike() {
         music.currentTrack.value?.let { music.toggleDislike(it) }
@@ -553,6 +579,51 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
+     * Обложка «Мне нравится» — обложка последнего добавленного лайка.
+     *
+     * `likedIdsOrdered()` отдаёт id от новых к старым, а старый кэш треков
+     * `likedTracks()` хранится в обратном порядке. Поэтому ищем трек по
+     * первому id, а не берём `firstOrNull()` из кэша. Если самого нового
+     * трека в кэше ещё нет — догружаем его с сервера.
+     */
+    private suspend fun resolveLikedCover(uid: Long, likedIds: List<Long>): String? {
+        val newestId = likedIds.firstOrNull()
+        val cached = container.cache.likedTracks()
+        if (newestId != null) {
+            val cachedNewest = cached.firstOrNull { it.id == newestId }
+            cachedNewest?.cover?.takeIf { it.isNotBlank() }?.let { return it }
+            if (!isOffline.value) {
+                val fetched = runCatching {
+                    container.api.likedTracksByIds(uid, listOf(newestId))
+                }.getOrDefault(emptyList()).firstOrNull()
+                if (fetched != null) {
+                    container.cache.mergeLikedTracks(listOf(fetched))
+                    fetched.cover?.takeIf { it.isNotBlank() }?.let { return it }
+                }
+            }
+        }
+        // У самого нового трека может не быть обложки — берём ближайший.
+        return cached.asReversed().firstNotNullOfOrNull {
+            it.cover?.takeIf { cover -> cover.isNotBlank() }
+        }
+    }
+
+    /** Подтягивает обложку «Мне нравится» из кэша, не ходя в сеть. */
+    private suspend fun patchLikedCoverFromCache() {
+        if (_playlists.value.none { it.kind == Playlist.LIKED_KIND }) return
+        val newestId = container.cache.likedIds().firstOrNull() ?: return
+        val cached = container.cache.likedTracks()
+        val cover = cached.firstOrNull { it.id == newestId }
+            ?.cover
+            ?.takeIf { it.isNotBlank() }
+            ?: cached.asReversed().firstNotNullOfOrNull {
+                it.cover?.takeIf { value -> value.isNotBlank() }
+            }
+            ?: return
+        updatePlaylistCover(Playlist.LIKED_KIND, cover)
+    }
+
+    /**
      * Догружает обложки плейлистов, у которых нет собственной.
      *
      * Сначала пробуем кэш треков (мгновенно), затем — полный ответ API.
@@ -561,7 +632,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      */
     private fun enrichPlaylistCovers(uid: Long, playlists: List<Playlist>) {
         coverFetchJob?.cancel()
-        val missing = playlists.filter { !it.isLiked && it.coverUri == null }
+        val missing = playlists.filter { !it.isVirtual && it.coverUri == null }
         if (missing.isEmpty() || isOffline.value) return
         coverFetchJob = viewModelScope.launch {
             for (batch in missing.chunked(2)) {
@@ -604,6 +675,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         Log.d(TAG, "loadPlaylists() cached=${cachedList.size}")
         if (cachedList.isNotEmpty()) {
             _playlists.value = cachedList
+            // Даже офлайн обложка «Мне нравится» должна показывать последний
+            // добавленный трек, а не первый из старого кэша.
+            patchLikedCoverFromCache()
         }
         if (isOffline.value) {
             Log.d(TAG, "loadPlaylists() offline, returning")
@@ -619,14 +693,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         try {
             val real = kotlin.runCatching { container.api.playlists(uid) }.getOrDefault(emptyList())
             val likedIds = music.likedIdsOrdered(refresh = false)
-            val likedPreview = container.cache.likedTracks().firstOrNull()
+            // Порядок id — от новых к старым, поэтому обложку берём у первого.
+            // В старом кэше треков порядок обратный, из-за чего годами
+            // показывалась обложка самого старого лайка.
+            val likedCover = resolveLikedCover(uid, likedIds)
             val likedPlaylist = Playlist(
                 kind = Playlist.LIKED_KIND,
                 uid = uid,
                 title = "Мне нравится",
                 description = "Все треки, которые вы лайкнули",
                 trackCount = likedIds.size,
-                cover = likedPreview?.cover?.let { Cover(uri = it) },
+                cover = likedCover?.let { Cover(uri = it) },
             )
             val dislikedIds = music.dislikedIdsOrdered(refresh = false)
             val dislikedPreview = container.cache.dislikedTracks().firstOrNull()
@@ -638,6 +715,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 trackCount = dislikedIds.size,
                 cover = dislikedPreview?.cover?.let { Cover(uri = it) },
             )
+            val cachedHistory = container.cache.history()
+            val historyCover = cachedHistory.asSequence()
+                .flatMap { it.sessions.asSequence() }
+                .mapNotNull { it.coverUri ?: it.resolvedTracks.firstOrNull()?.cover }
+                .firstOrNull()
+            val historyPlaylist = Playlist(
+                kind = Playlist.HISTORY_KIND,
+                uid = uid,
+                title = "История",
+                description = "Недавно прослушанное",
+                trackCount = cachedHistory.sumOf { it.trackCount },
+                cover = historyCover?.let { Cover(uri = it) },
+            )
             // Сохраняем уже найденные обложки: сервер не отдаёт `cover` для
             // автоматических обложек, но мы могли получить её из треков раньше.
             val cachedCovers = cachedList.associate { it.kind to it.coverUri }
@@ -648,7 +738,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     playlist
                 }
             }
-            val list = listOf(likedPlaylist, dislikedPlaylist) + withCovers
+            val list = listOf(likedPlaylist, historyPlaylist) + withCovers
             // Добавляем виртуальный плейлист «Скачанные».
             val downloadsEntry = Playlist(
                 kind = Playlist.DOWNLOADS_KIND,
@@ -657,7 +747,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 description = "${container.downloads.tracks.value.size} треков на устройстве",
                 trackCount = container.downloads.tracks.value.size,
             )
-            val listWithDownloads = list + downloadsEntry
+            // Отображаемый порядок: лайки и история → пользовательские
+            // плейлисты → «Скачанные» → «Мои дизлайки» (последними).
+            val listWithDownloads = list + downloadsEntry + dislikedPlaylist
             _playlists.value = listWithDownloads
             container.cache.savePlaylists(listWithDownloads)
             enrichPlaylistCovers(uid, list)
@@ -666,6 +758,215 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _playlistsLoading.value = false
         }
     }
+
+    // ── История прослушиваний ──────────────────────────────────────────
+
+    fun openHistory() {
+        if (!_history.value.open) {
+            _history.value = _history.value.copy(open = true, error = null)
+        }
+        // Всегда обновляем: новый трек, сыгранный только что, должен появиться
+        // при повторном открытии истории.
+        loadHistory()
+    }
+
+    fun closeHistory() {
+        _history.value = _history.value.copy(open = false)
+    }
+
+    fun refreshHistory() = loadHistory()
+
+    private fun loadHistory() = viewModelScope.launch {
+        if (_history.value.loading) return@launch
+        _history.value = _history.value.copy(loading = true, error = null)
+        try {
+            if (_history.value.days.isEmpty()) {
+                val cached = container.cache.history()
+                if (cached.isNotEmpty()) {
+                    _history.value = _history.value.copy(
+                        days = cached,
+                        selectedDate = cached.firstOrNull()?.date,
+                    )
+                }
+            }
+            if (isOffline.value) {
+                if (_history.value.days.isEmpty()) {
+                    _history.value = _history.value.copy(error = "история недоступна без сети")
+                }
+                return@launch
+            }
+
+            val fresh = runCatching { container.api.musicHistory() }.getOrNull()
+            if (fresh == null) {
+                _history.value = _history.value.copy(error = "не удалось загрузить историю")
+                return@launch
+            }
+            if (fresh.isEmpty()) {
+                _history.value = _history.value.copy(days = emptyList(), selectedDate = null)
+                container.cache.saveHistory(emptyList())
+                return@launch
+            }
+            val merged = mergeHistoryDays(fresh, _history.value.days)
+            val selected = _history.value.selectedDate
+                ?.takeIf { date -> merged.any { it.date == date } }
+                ?: merged.firstOrNull()?.date
+            _history.value = _history.value.copy(days = merged, selectedDate = selected)
+            container.cache.saveHistory(merged)
+            resolveHistoryDate(selected)
+        } finally {
+            _history.value = _history.value.copy(loading = false)
+        }
+    }
+
+    fun selectHistoryDate(date: String) {
+        if (_history.value.selectedDate == date) return
+        _history.value = _history.value.copy(selectedDate = date)
+        resolveHistoryDate(date)
+    }
+
+    /** Повторная попытка догрузить треки выбранной даты. */
+    fun retryHistoryDate() {
+        resolveHistoryDate(_history.value.selectedDate)
+    }
+
+    /** Догружает полные модели выбранной даты и обновляет состояние. */
+    private fun resolveHistoryDate(date: String?) = viewModelScope.launch {
+        if (date == null || isOffline.value) return@launch
+        if (_history.value.resolvingDate == date) return@launch
+        val day = _history.value.days.firstOrNull { it.date == date } ?: return@launch
+        if (!day.needsResolution) return@launch
+
+        _history.value = _history.value.copy(resolvingDate = date)
+        try {
+            val resolved = runCatching { container.api.resolveHistoryDay(day) }.getOrNull()
+                ?: return@launch
+            val current = _history.value
+            val currentDay = current.days.firstOrNull { it.date == date } ?: return@launch
+            val merged = mergeResolvedDay(currentDay, resolved)
+            val days = current.days.map { if (it.date == date) merged else it }
+            _history.value = _history.value.copy(days = days)
+            container.cache.saveHistory(days)
+        } finally {
+            if (_history.value.resolvingDate == date) {
+                _history.value = _history.value.copy(resolvingDate = null)
+            }
+        }
+    }
+
+    /** Сохраняет уже догруженные метаданные при обновлении вкладок с сервера. */
+    private fun mergeHistoryDays(
+        fresh: List<HistoryDay>,
+        previous: List<HistoryDay>,
+    ): List<HistoryDay> {
+        if (previous.isEmpty()) return fresh
+        val byDate = previous.associateBy { it.date }
+        return fresh.map { day -> mergeCachedHistoryDay(byDate[day.date], day) }
+    }
+
+    private fun mergeCachedHistoryDay(previous: HistoryDay?, fresh: HistoryDay): HistoryDay {
+        if (previous == null) return fresh
+        return fresh.copy(
+            sessions = fresh.sessions.mapIndexed { index, session ->
+                val old = previous.sessions.getOrNull(index)
+                    ?.takeIf { it.type == session.type } ?: return@mapIndexed session
+                val oldTracks = old.tracks.mapNotNull { ref ->
+                    ref.track?.let { ref.trackId to it }
+                }.toMap()
+                session.copy(
+                    title = session.title.ifBlank { old.title },
+                    subtitle = session.subtitle ?: old.subtitle,
+                    coverUri = session.coverUri ?: old.coverUri,
+                    tracks = session.tracks.map { ref ->
+                        ref.copy(track = ref.track ?: oldTracks[ref.trackId])
+                    },
+                )
+            },
+        )
+    }
+
+    /** Переносит догруженные треки в актуальную (возможно, уже обновлённую) вкладку. */
+    private fun mergeResolvedDay(current: HistoryDay, resolved: HistoryDay): HistoryDay =
+        current.copy(
+            sessions = current.sessions.mapIndexed { index, session ->
+                val resolvedSession = resolved.sessions.getOrNull(index)
+                    ?.takeIf { it.type == session.type } ?: return@mapIndexed session
+                val byId = resolvedSession.tracks.mapNotNull { ref ->
+                    ref.track?.let { ref.trackId to it }
+                }.toMap()
+                session.copy(
+                    title = session.title.ifBlank { resolvedSession.title },
+                    subtitle = session.subtitle ?: resolvedSession.subtitle,
+                    coverUri = session.coverUri ?: resolvedSession.coverUri,
+                    tracks = session.tracks.map { ref ->
+                        ref.copy(track = ref.track ?: byId[ref.trackId])
+                    },
+                )
+            },
+        )
+
+    /**
+     * Играет сессию истории: очередь — её треки, подпись — источник и дата.
+     */
+    fun playHistorySession(date: String, sessionIndex: Int, startIndex: Int = 0) =
+        viewModelScope.launch {
+            val day = _history.value.days.firstOrNull { it.date == date } ?: return@launch
+            val session = day.sessions.getOrNull(sessionIndex) ?: return@launch
+            val tracks = session.resolvedTracks
+            if (tracks.isEmpty()) {
+                _banner.value = "треки истории ещё загружаются"
+                return@launch
+            }
+            val kind = when (session.type) {
+                "playlist" -> QueueKind.PLAYLIST
+                "wave" -> QueueKind.WAVE
+                "search" -> QueueKind.SEARCH
+                else -> QueueKind.OTHER
+            }
+            val title = when {
+                session.title.isNotBlank() -> session.title
+                session.type == "wave" -> "Волна"
+                session.type == "playlist" -> "Плейлист"
+                session.type == "search" -> "Поиск"
+                else -> "История"
+            }
+            val playlistItem = if (session.type == "playlist") {
+                session.contextUid?.takeIf { it != 0L }
+                    ?.let { uid -> session.contextKind?.let { "$uid:$it" } }
+            } else {
+                null
+            }
+            val waveItem = if (session.type == "wave") {
+                session.contextSeeds.joinToString(",").takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            val contextItem = playlistItem ?: waveItem
+            val context = when {
+                playlistItem != null -> "playlist"
+                waveItem != null -> "radio"
+                session.type == "search" -> "search"
+                else -> "other"
+            }
+            music.playTracks(
+                tracks = tracks,
+                startIndex = startIndex.coerceIn(0, tracks.lastIndex),
+                source = QueueSource(
+                    kind = kind,
+                    title = title,
+                    subtitle = "История · $date",
+                    coverUri = session.coverUri ?: tracks.firstOrNull()?.cover,
+                    context = context,
+                    contextItem = contextItem,
+                    playlistId = playlistItem,
+                    from = when (context) {
+                        "radio" -> "desktop-sidebar-radio-default"
+                        "search" -> "desktop-search-search-default"
+                        else -> "desktop-playlist-playlist-default"
+                    },
+                ),
+                keepStart = true,
+            )
+        }
 
     /** Создаёт новый плейлист с указанным названием. */
     fun createPlaylist(title: String) = viewModelScope.launch {
@@ -713,6 +1014,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Открывает плейлист и загружает первую страницу треков. */
     fun openPlaylist(kind: Long) {
+        if (kind == Playlist.HISTORY_KIND) {
+            openHistory()
+            return
+        }
         Log.d(TAG, "openPlaylist(kind=$kind) start")
         val playlist = _playlists.value.firstOrNull { it.kind == kind } ?: run {
             Log.d(TAG, "openPlaylist(kind=$kind) playlist not found")
@@ -1275,6 +1580,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 title = "Поиск: ${_searchQuery.value}",
                 subtitle = "${tracks.size} треков",
                 coverUri = tracks.firstOrNull()?.cover,
+                context = "search",
+                from = "desktop-search-search-default",
             ),
         )
     }
@@ -1287,6 +1594,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 title = "Поиск: ${_searchQuery.value}",
                 subtitle = track.artistNames,
                 coverUri = track.cover,
+                context = "search",
+                from = "desktop-search-search-default",
             ),
         )
     }

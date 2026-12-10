@@ -42,7 +42,6 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 object CoverColors {
     /** Запасные цвета: тёплый жёлтый + фиолетовый Яндекс.Музыки. */
@@ -189,11 +188,10 @@ private fun PaletteProbe(
 // ─── VibeColorizer: извлечение 6 стопов ────────────────────────────────
 //
 // Порт ключевой части аддона: выборка 160×160, квантование RGB, фильтр
-// по насыщенности/светлоте, hue-priority скоринг, кластеризация и
-// раскладка цветов в порядок стопов шейдера волны.
+// по насыщенности/светлоте, взвешенный скоринг (частота × насыщенность),
+// кластеризация и раскладка цветов в порядок стопов шейдера волны.
 
 private const val BLACK_LIGHTNESS_MAX = 0.05f
-private const val NEUTRAL_SAT_THRESHOLD = 0.12f
 
 private data class Hsl(val h: Float, val s: Float, val l: Float)
 private data class Rgb(val r: Int, val g: Int, val b: Int)
@@ -256,22 +254,17 @@ private fun normalizeHue(h: Float): Float {
     return if (v < 0f) v + 360f else v
 }
 
-private fun inHueRange(h: Float, start: Float, end: Float): Boolean {
-    val nh = normalizeHue(h)
-    return if (start <= end) nh in start..end else nh >= start || nh <= end
-}
-
-/** Тот же hue-priority, что в VibeColorizer: тёплые → зелёные → остальные. */
-private fun huePriorityScore(h: Float, s: Float, l: Float, frequency: Float): Float {
+/**
+ * Взвешенный алгоритм VibeColorizer (`colorAlgorithm: "weight"`):
+ * частота × (0.5 + насыщенность × 0.5).
+ *
+ * Частые насыщенные цвета получают больший вес, но, в отличие от
+ * hue-priority, никакой оттенок не имеет врождённого преимущества.
+ * Чёрный (l <= 0.05) исключён.
+ */
+private fun weightedScore(s: Float, l: Float, frequency: Float): Float {
     if (l <= BLACK_LIGHTNESS_MAX) return -Float.MAX_VALUE
-    val hueBoost = when {
-        inHueRange(h, 15f, 60f) -> 2.5f
-        inHueRange(h, 60f, 180f) -> 1.2f
-        else -> 0.5f
-    }
-    val satWeight = if (s > NEUTRAL_SAT_THRESHOLD) 1f + s * 1.5f else 0.6f
-    val freqWeight = sqrt(frequency) * 0.8f
-    return (0.5f + hueBoost) * satWeight * (1f + freqWeight)
+    return frequency * (0.5f + s * 0.5f)
 }
 
 private fun quantizeChannel(v: Int, step: Float): Int =
@@ -342,7 +335,7 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
             l = hsl.l,
             frequency = frequency,
             count = bucket.count,
-            weight = huePriorityScore(hsl.h, hsl.s, hsl.l, frequency),
+            weight = weightedScore(hsl.s, hsl.l, frequency),
         )
     }.sortedByDescending { it.weight }
 
@@ -361,8 +354,7 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
             cluster.l = (cluster.l * cluster.count + entry.l * entry.count) / total
             cluster.count = total
             cluster.frequency = total.toFloat() / accepted
-            cluster.weight = huePriorityScore(
-                cluster.h,
+            cluster.weight = weightedScore(
                 cluster.s,
                 cluster.l,
                 cluster.frequency,

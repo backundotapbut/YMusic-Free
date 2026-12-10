@@ -1,6 +1,7 @@
 package com.ymusicfree.data
 
 import android.content.Context
+import com.ymusicfree.data.model.HistoryDay
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.Track
@@ -57,6 +58,7 @@ class AccountCache(context: Context) {
     private val dislikedIdsFile = File(dir, "disliked_ids.json")
     private val dislikedTracksFile = File(dir, "disliked_tracks.json")
     private val playlistsFile = File(dir, "playlists.json")
+    private val historyFile = File(dir, "history.json")
     private val queueFile = File(dir, "queue.json")
 
     private suspend fun <T> read(file: File, serializer: KSerializer<T>): T? =
@@ -136,6 +138,12 @@ class AccountCache(context: Context) {
 
     suspend fun savePlaylistTracks(kind: Long, tracks: List<Track>) =
         write(playlistTracksFile(kind), tracks, ListSerializer(Track.serializer()))
+
+    suspend fun history(): List<HistoryDay> =
+        read(historyFile, ListSerializer(HistoryDay.serializer())) ?: emptyList()
+
+    suspend fun saveHistory(days: List<HistoryDay>) =
+        write(historyFile, days, ListSerializer(HistoryDay.serializer()))
 
     suspend fun queue(): QueueSnapshot? = read(queueFile, QueueSnapshot.serializer())
 

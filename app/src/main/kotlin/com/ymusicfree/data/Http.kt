@@ -21,9 +21,16 @@ object Http {
             .callTimeout(90, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .addInterceptor { chain ->
-                val request = chain.request().newBuilder()
-                    .header("User-Agent", USER_AGENT)
-                    .build()
+                val original = chain.request()
+                // Не перетираем User-Agent, если конкретный запрос задал свой
+                // (например, /plays должен выглядеть как десктопный клиент).
+                val request = if (original.header("User-Agent") != null) {
+                    original
+                } else {
+                    original.newBuilder()
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                }
                 runCatching { chain.proceed(request) }.getOrElse { error ->
                     // Одна автоматическая повторная попытка помогает при обрывах TLS.
                     runCatching { chain.proceed(request) }.getOrElse { throw error }

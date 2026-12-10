@@ -27,10 +27,12 @@ import com.ymusicfree.playback.StreamUrlCache
 import com.ymusicfree.spoof.FckCensorEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -64,7 +66,8 @@ class MusicRepository(
     // репозитория живут на Main; сеть и диск уходят в IO внутри suspend-функций.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val resolver = StreamResolver(api, censor, downloads, settings, streamUrlCache) {
-        _isOffline.value
+        // Ручной офлайн — тоже офлайн: не ходим в сеть за ссылками.
+        _isOffline.value || _manualOffline.value
     }
 
     private val _tracks = MutableStateFlow<List<Track>>(emptyList())
@@ -132,6 +135,13 @@ class MusicRepository(
     private val _networkEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val networkEvents: MutableSharedFlow<Unit> = _networkEvents
 
+    /** Сообщения для баннера UI (например, волна остановилась без сети). */
+    private val _userMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val userMessages: SharedFlow<String> = _userMessages
+
+    /** Очередь отчётов /plays: переживает потерю сети и перезапуск приложения. */
+    private val playReports = PlayReportStore(context)
+
     // ── Состояние волны ────────────────────────────────────────────────
     private var station: String = USER_WAVE
     private var batchId: String? = null
@@ -152,9 +162,19 @@ class MusicRepository(
     private var seenIds: MutableSet<Long> = mutableSetOf()
     private var radioStartedSent = false
     private var waveActive = false
+    /** Волну не удалось продлить из-за сети: ждём возврата подключения. */
+    private var wavePendingExtend = false
+    /** Волна остановилась в конце загруженной пачки именно из-за отсутствия сети. */
+    private var waveStoppedOffline = false
+    /** Следующий переход — служебный (подготовка трека после офлайна), без feedback. */
+    private var suppressNextTransitionFeedback = false
     private var previousTrackId: Long? = null
+    private var previousTrack: Track? = null
+    private var previousSource: QueueSource? = null
     private var previousStartedAtMs: Long = 0L
     private var previousAccumulatedSec: Int = 0
+    /** Текущая пара отчётов START/END для сервера Яндекса. */
+    private var activePlay: ActivePlay? = null
     private var queueEndHandling = false
     private var extendingWave = false
     /** Для трека, по которому skip уже отправлен из onPlayerError, чтобы не дублировать. */
@@ -195,6 +215,10 @@ class MusicRepository(
             while (true) {
                 _positionMs.value = player.currentPosition.coerceAtLeast(0)
                 if (player.duration > 0) _durationMs.value = player.duration
+                capturePlayPosition()
+                // Страховка: если переход был бесшовным и колбэки не пришли,
+                // START всё равно уйдёт, пока трек реально играет.
+                ensureActivePlayStarted()
                 val now = System.currentTimeMillis()
                 if (now - lastSnapshotAt > 10_000) {
                     lastSnapshotAt = now
@@ -224,6 +248,16 @@ class MusicRepository(
                         probeFailures++
                         if (probeFailures >= 2) enterOffline("фоновая проверка сети")
                     }
+                }
+            }
+        }
+        // Дослать отчёты о прослушивании, накопившиеся без сети. Работает и
+        // при «формально онлайн», но очень плохом соединении.
+        scope.launch {
+            while (true) {
+                delay(30_000)
+                if (!realOffline.value && playReports.hasPending()) {
+                    flushPlayReports()
                 }
             }
         }
@@ -296,6 +330,9 @@ class MusicRepository(
                 title = "Моя волна",
                 subtitle = waveSubtitle(current),
                 coverUri = tracks.firstOrNull()?.cover,
+                context = "radio",
+                contextItem = seeds.joinToString(","),
+                from = waveFrom,
             )
             setPlaylist(tracks, 0, applyShuffle = false)
         } finally {
@@ -378,6 +415,10 @@ class MusicRepository(
                 title = detail?.title?.ifBlank { "Плейлист" } ?: "Плейлист",
                 subtitle = "${tracks.size} треков",
                 coverUri = detail?.coverUri ?: tracks.firstOrNull()?.cover,
+                context = "playlist",
+                contextItem = "$uid:$kind",
+                playlistId = "$uid:$kind",
+                from = "desktop-playlist-playlist-default",
             )
             setPlaylist(tracks, startIndex)
         } finally {
@@ -420,6 +461,10 @@ class MusicRepository(
                 title = "Мне нравится",
                 subtitle = "${ids.size} треков",
                 coverUri = tracks.firstOrNull()?.cover,
+                context = "playlist",
+                contextItem = "$id:$LIKED_PLAYLIST_KIND",
+                playlistId = "$id:$LIKED_PLAYLIST_KIND",
+                from = "desktop-playlist-playlist-default",
             )
             setPlaylist(tracks, startIndex)
         } finally {
@@ -456,6 +501,7 @@ class MusicRepository(
                 title = "Мои дизлайки",
                 subtitle = "${ids.size} треков",
                 coverUri = tracks.firstOrNull()?.cover,
+                context = "other",
             )
             setPlaylist(tracks, startIndex)
         } finally {
@@ -593,6 +639,9 @@ class MusicRepository(
                 title = title.ifBlank { "Волна по плейлисту" },
                 subtitle = "Сгенерировано из плейлиста · ${tracks.size} треков",
                 coverUri = coverUri ?: tracks.firstOrNull()?.cover,
+                context = "radio",
+                contextItem = if (uid != 0L) "playlist:${uid}_$kind" else "playlist:$kind",
+                from = waveFrom,
             )
             setPlaylist(tracks, -1, applyShuffle = false)
         } finally {
@@ -641,6 +690,9 @@ class MusicRepository(
                 title = trackTitle.ifBlank { "Волна по треку" },
                 subtitle = "Сгенерировано из трека · ${tracks.size} треков",
                 coverUri = coverUri ?: tracks.firstOrNull()?.cover,
+                context = "radio",
+                contextItem = "track:$trackId",
+                from = waveFrom,
             )
             setPlaylist(tracks, -1, applyShuffle = false)
         } finally {
@@ -691,6 +743,7 @@ class MusicRepository(
                 title = "Оригинал",
                 subtitle = "без подмены",
                 coverUri = track.cover,
+                context = "other",
             )
             val items = listOf(mediaItem(url, track))
             _addedIds.value = listOf(track.id)
@@ -721,6 +774,10 @@ class MusicRepository(
             title = album.title.ifBlank { "Альбом" },
             subtitle = album.artistNames.ifBlank { album.year?.toString() ?: "Альбом" },
             coverUri = album.cover ?: tracks.firstOrNull()?.cover,
+            context = "album",
+            contextItem = album.id.takeIf { it != 0L }?.toString(),
+            albumId = album.id.takeIf { it != 0L },
+            from = "desktop-album-album-default",
         )
         setPlaylist(tracks, startIndex)
     }
@@ -734,6 +791,9 @@ class MusicRepository(
             title = artist.name.ifBlank { "Исполнитель" },
             subtitle = "${tracks.size} треков",
             coverUri = artist.coverUri ?: tracks.firstOrNull()?.cover,
+            context = "artist",
+            contextItem = artist.id.takeIf { it != 0L }?.toString(),
+            from = "desktop-artist-artist-default",
         )
         setPlaylist(tracks, startIndex)
     }
@@ -758,6 +818,7 @@ class MusicRepository(
             title = "Скачанные",
             subtitle = "${tracks.size} треков",
             coverUri = tracks.firstOrNull()?.cover,
+            context = "other",
         )
         setPlaylist(tracks, 0)
     }
@@ -788,6 +849,10 @@ class MusicRepository(
         if (tracks.isEmpty()) {
             return onError("нет треков для воспроизведения")
         }
+        // Новая очередь — закрываем прослушивание предыдущего трека как
+        // other_track, иначе его END потеряется при замене media items.
+        capturePlayPosition()
+        finalizeActivePlay(changeReason = "other_track")
 
         val shuffle = applyShuffle && _shuffleEnabled.value
         if (applyShuffle) _originalTracks = tracks
@@ -819,12 +884,11 @@ class MusicRepository(
         }
 
         _addedIds.value = addedTracks.map { it.id }
-        player.setMediaItems(items)
+        player.setMediaItems(items, safeStart, 0)
         // Всегда false: порядок очереди задаём сами через `queue`.
         player.shuffleModeEnabled = false
         applyPlayerRepeatMode()
         player.prepare()
-        player.seekTo(safeStart.coerceIn(0, items.lastIndex), 0)
         player.play()
         ensureService()
         _currentIndex.value = player.currentMediaItemIndex
@@ -884,6 +948,7 @@ class MusicRepository(
         val index = (0 until player.mediaItemCount)
             .firstOrNull { player.getMediaItemAt(it).localConfiguration?.tag as? Long == trackId }
         if (index != null) {
+            capturePlayPosition()
             player.seekTo(index, 0)
             player.play()
             ensureService()
@@ -942,6 +1007,9 @@ class MusicRepository(
 
     private fun placeholderUrl(trackId: Long): String = "placeholder://track/$trackId"
 
+    /** Уникальный id для каждого MediaItem: по нему MediaSession обновляет уведомление. */
+    private var mediaItemSeq = 0L
+
     private fun mediaItem(url: String, track: Track): MediaItem {
         val coverUri = track.cover?.let { coverId ->
             val coverUrl = YandexApi.coverUrl(coverId)
@@ -952,6 +1020,11 @@ class MusicRepository(
         }
 
         return MediaItem.Builder()
+            // Пустой mediaId у всех элементов не даёт Media3 понять, что
+            // текущий трек сменился, и уведомление может «залипнуть» на
+            // предыдущих метаданных. Индекс делает id уникальным даже для
+            // дублей одного трека в очереди.
+            .setMediaId("${track.id}:${mediaItemSeq++}")
             .setUri(url)
             .setTag(track.id)
             .setMediaMetadata(
@@ -1070,6 +1143,7 @@ class MusicRepository(
         } else {
             positionMs.coerceAtLeast(0)
         }
+        activePlay?.let { if (it.started) it.seek = true }
         player.seekTo(target)
         _positionMs.value = target
     }
@@ -1087,6 +1161,7 @@ class MusicRepository(
             return
         }
         if (player.hasNextMediaItem()) {
+            capturePlayPosition()
             player.seekToNextMediaItem()
         } else {
             scope.launch { handleQueueEnd() }
@@ -1102,6 +1177,7 @@ class MusicRepository(
         if (player.currentPosition > 5000) {
             seekTo(0)
         } else if (index > 0) {
+            capturePlayPosition()
             player.seekToPreviousMediaItem()
         }
     }
@@ -1489,14 +1565,20 @@ class MusicRepository(
      * последнего трека. Дедупликация обязательна: сервер любит повторять
      * уже выданные треки.
      */
-    private suspend fun extendWave() {
+    private suspend fun extendWave(): Boolean {
         // Не запускаем несколько продлений одновременно: иначе пачки дублируются,
         // а batchId перезаписывается и feedback уходит не к той партии.
-        if (extendingWave) return
+        if (extendingWave) return false
+        // Без сети не тратим время на таймауты: запомним, что пачку нужно
+        // дозагрузить, и сделаем это после возврата подключения.
+        if (realOffline.value) {
+            wavePendingExtend = true
+            return false
+        }
         extendingWave = true
-        try {
+        return try {
             val sessionId = radioSessionId
-            if (usingSession && !sessionId.isNullOrBlank()) {
+            val added = if (usingSession && !sessionId.isNullOrBlank()) {
                 val next = api.waveSessionTracks(sessionId, waveQueue())
                 if (next == null || next.unknownSession) {
                     // Сессия истекла/недоступна: возвращаемся на старую станцию,
@@ -1512,30 +1594,42 @@ class MusicRepository(
             } else {
                 extendLegacyWave()
             }
-            preloadUpcoming()
+            if (added) {
+                wavePendingExtend = false
+                preloadUpcoming()
+            }
+            added
+        } catch (error: Exception) {
+            Log.w(TAG, "не удалось продлить волну: ${error.message}")
+            wavePendingExtend = true
+            false
         } finally {
             extendingWave = false
         }
     }
 
-    private suspend fun extendLegacyWave() {
-        val lastPlayed = currentTrackId() ?: return
-        val next = api.stationTracks(station, queue = lastPlayed) ?: return
+    private suspend fun extendLegacyWave(): Boolean {
+        val lastPlayed = currentTrackId() ?: return false
+        val next = api.stationTracks(station, queue = lastPlayed) ?: return false
         batchId = next.batchId
-        appendWaveBatch(next.sequence.mapNotNull { it.track }, next.batchId)
+        return appendWaveBatch(next.sequence.mapNotNull { it.track }, next.batchId)
     }
 
-    private suspend fun appendWaveBatch(tracks: List<Track>, newBatchId: String?) {
+    private suspend fun appendWaveBatch(tracks: List<Track>, newBatchId: String?): Boolean {
+        val playable = tracks
+            .filter { it.id !in seenIds }
+            .mapNotNull { track ->
+                resolveForPlayback(track)?.let { url -> track to mediaItem(url, spoofed(track)) }
+            }
+        if (playable.isEmpty()) return false
         batchId = newBatchId
-        val fresh = tracks.filter { seenIds.add(it.id) }
+        val fresh = playable.map { it.first }
+        fresh.forEach { seenIds.add(it.id) }
         if (usingSession) rememberTrackBatch(fresh, newBatchId)
-        if (fresh.isEmpty()) return
         _tracks.value = _tracks.value + fresh
-        val items = fresh.mapNotNull { track ->
-            resolveForPlayback(track)?.let { mediaItem(it, spoofed(track)) }
-        }
         _addedIds.value = _addedIds.value + fresh.map { it.id }
-        if (items.isNotEmpty()) player.addMediaItems(items)
+        player.addMediaItems(playable.map { it.second })
+        return true
     }
 
     /** Последние два начатых трека; если истории ещё нет — текущий. */
@@ -1751,15 +1845,31 @@ class MusicRepository(
         )
         playTracks(
             tracks = listOf(track),
-            source = QueueSource(QueueKind.DOWNLOADED, "Скачанные", "офлайн", record.coverUri),
+            source = QueueSource(
+                QueueKind.DOWNLOADED,
+                "Скачанные",
+                "офлайн",
+                record.coverUri,
+                context = "other",
+            ),
         )
     }
 
     private suspend fun handleNetworkRestored() {
+        flushPlayReports()
         refreshOnlineData(notify = true)
         refreshQueueSubstitutions()
-        if (waveActive && player.mediaItemCount <= 1) {
-            runCatching { extendWave() }
+        if (!waveActive) return
+        val remaining = player.mediaItemCount - player.currentMediaItemIndex - 1
+        if (wavePendingExtend || remaining <= 2) {
+            val extended = runCatching { extendWave() }.getOrDefault(false)
+            if (extended && waveStoppedOffline && !player.isPlaying) {
+                // Готовим следующий трек, но не включаем звук самовольно:
+                // пользователь мог специально оставить паузу.
+                suppressNextTransitionFeedback = true
+                player.seekToNextMediaItem()
+                waveStoppedOffline = false
+            }
         }
     }
 
@@ -1788,19 +1898,27 @@ class MusicRepository(
         if (count == 0) return
         val currentIndex = player.currentMediaItemIndex.coerceIn(0, count - 1)
         val end = (currentIndex + 10).coerceAtMost(count)
-        val wasPlaying = player.isPlaying
         for (index in currentIndex until end) {
-            val tag = player.getMediaItemAt(index).localConfiguration?.tag as? Long ?: continue
+            val item = player.getMediaItemAt(index)
+            val tag = item.localConfiguration?.tag as? Long ?: continue
             val track = _tracks.value.firstOrNull { it.id == tag } ?: continue
             val url = resolveForPlayback(track) ?: continue
-            val existing = player.getMediaItemAt(index).localConfiguration?.uri?.toString()
+            val existing = item.localConfiguration?.uri?.toString()
             if (existing == url) continue
-            val position = if (index == currentIndex) player.currentPosition.coerceAtLeast(0) else 0L
+            val isCurrent = index == currentIndex
+            // Активно играющий (или буферизующий) текущий трек не трогаем:
+            // replaceMediaItem перезапускает элемент, и слышна пауза ~0.5 с,
+            // а уведомление теряет актуальные метаданные. Новая ссылка
+            // применится при следующем переходе. Placeholder текущего трека
+            // (player в IDLE) заменять можно — он ещё не звучит.
+            if (isCurrent && player.playWhenReady && player.playbackState != Player.STATE_IDLE) {
+                continue
+            }
+            val position = if (isCurrent) player.currentPosition.coerceAtLeast(0) else 0L
             player.replaceMediaItem(index, mediaItem(url, spoofed(track)))
-            if (index == currentIndex) {
+            if (isCurrent && player.playbackState != Player.STATE_IDLE) {
                 player.prepare()
                 player.seekTo(index, position)
-                if (wasPlaying) player.play()
             }
         }
     }
@@ -1817,11 +1935,19 @@ class MusicRepository(
         queueEndHandling = true
         try {
             if (waveActive) {
-                extendWave()
+                if (realOffline.value) {
+                    stopWaveOffline()
+                    return
+                }
+                val extended = extendWave()
                 if (player.hasNextMediaItem()) {
                     player.seekToNextMediaItem()
                 } else {
+                    wavePendingExtend = true
                     player.pause()
+                    _userMessages.tryEmit(
+                        "Не удалось продлить волну. Проверьте подключение.",
+                    )
                 }
                 return
             }
@@ -1860,6 +1986,20 @@ class MusicRepository(
         } finally {
             queueEndHandling = false
         }
+    }
+
+    /**
+     * Волна закончила загруженную пачку, а сети нет. Не крутим бесконечные
+     * таймауты и не очищаем очередь: останавливаемся и ждём подключения.
+     * После возврата сети пачка догрузится, пользователь сможет продолжить.
+     */
+    private fun stopWaveOffline() {
+        wavePendingExtend = true
+        waveStoppedOffline = true
+        player.pause()
+        _userMessages.tryEmit(
+            "Нет сети — волна остановлена. Продолжит, когда появится подключение.",
+        )
     }
 
     // ── Тексты песен ───────────────────────────────────────────────────
@@ -2000,6 +2140,198 @@ class MusicRepository(
         }
     }
 
+    // ── Отчёты о прослушивании ─────────────────────────────────────────
+
+    /**
+     * Начинает новую пару START/END. Сам START уходит только когда плеер
+     * реально начал играть — до этого трек мог не резолвиться.
+     */
+    private fun beginPlay(trackId: Long) {
+        val track = _tracks.value.firstOrNull { it.id == trackId } ?: return
+        activePlay = ActivePlay(
+            track = track,
+            source = _queueSource.value,
+            index = player.currentMediaItemIndex,
+            lastPositionMs = player.currentPosition.coerceAtLeast(0),
+        )
+    }
+
+    /**
+     * Отправляет START, как только плеер реально заиграл.
+     *
+     * Вызывается не только из onIsPlayingChanged: при бесшовном переходе
+     * Media3 не меняет isPlaying (следующий трек уже загружен), поэтому
+     * колбэк не срабатывает. Без явного вызова START нового трека терялся
+     * бы вместе с END: finalizeActivePlay не отправляет END, пока не был
+     * отправлен START.
+     */
+    private fun ensureActivePlayStarted() {
+        val play = activePlay ?: return
+        if (play.started || play.ended) return
+        if (!player.isPlaying) return
+        val now = System.currentTimeMillis()
+        play.started = true
+        play.startedAtMs = now
+        play.lastResumeAtMs = now
+        play.startPositionMs = player.currentPosition.coerceAtLeast(0)
+        play.lastPositionMs = play.startPositionMs
+        val source = play.source
+        val sessionId = if (source.kind == QueueKind.WAVE && waveActive) {
+            radioSessionId
+        } else {
+            null
+        }
+        val batch = if (source.kind == QueueKind.WAVE && waveActive) {
+            trackBatchIds[play.track.id] ?: batchId
+        } else {
+            null
+        }
+        play.startJob = scope.launch {
+            runCatching {
+                playReports.add(
+                    "start",
+                    play.playId,
+                    api.buildPlayStart(
+                        playId = play.playId,
+                        track = play.track,
+                        source = source,
+                        radioSessionId = sessionId,
+                        batchId = batch,
+                        trackLengthSeconds = player.duration
+                            .takeIf { it > 0 }
+                            ?.div(1000.0),
+                        fromCache = isTrackCached(play.track),
+                    ),
+                )
+            }
+        }
+        // Отправляем сразу, не дожидаясь следующего трека.
+        play.startJob?.let { job ->
+            scope.launch {
+                job.join()
+                flushPlayReports()
+            }
+        }
+    }
+
+    /** Запоминает последнюю позицию, пока плеер ещё на текущем элементе. */
+    private fun capturePlayPosition() {
+        val play = activePlay ?: return
+        if (player.mediaItemCount == 0) return
+        if (player.currentMediaItemIndex != play.index) return
+        val position = player.currentPosition.coerceAtLeast(0)
+        play.lastPositionMs = position
+        if (play.started && position > 0) play.maxStage = "play"
+    }
+
+    /**
+     * Закрывает текущую пару START/END. END отправляется ровно один раз;
+     * START всегда уходит раньше END (ждём job старта).
+     */
+    private fun finalizeActivePlay(
+        changeReason: String,
+        completed: Boolean = false,
+        isRepeated: Boolean = false,
+    ) {
+        val play = activePlay ?: return
+        if (play.ended) return
+        play.ended = true
+        activePlay = null
+        if (!play.started) return
+
+        val now = System.currentTimeMillis()
+        var playedMs = play.accumulatedMs
+        if (play.lastResumeAtMs > 0) {
+            playedMs += (now - play.lastResumeAtMs).coerceAtLeast(0)
+            play.lastResumeAtMs = 0
+        }
+        capturePositionFor(play)
+        val positionMs = play.lastPositionMs.coerceAtLeast(0)
+        val positionDeltaMs = (positionMs - play.startPositionMs).coerceAtLeast(0)
+        // Без перемоток позиция точнее «настенных» часов: буферизация не
+        // съедает прослушанное время. С перемоткой считаем реально игравшее.
+        val listenedMs = if (play.seek) playedMs else maxOf(playedMs, positionDeltaMs)
+        val lengthSec = (play.track.durationMs / 1000.0).takeIf { it > 1.0 }
+            ?: (player.duration.takeIf { it > 0 }?.div(1000.0) ?: 1.0)
+        val totalSec = (listenedMs / 1000.0).coerceIn(0.0, lengthSec)
+        val endSec = when {
+            completed -> lengthSec
+            play.source.kind == QueueKind.WAVE -> totalSec
+            else -> (positionMs / 1000.0).coerceIn(0.0, lengthSec)
+        }
+        val source = play.source
+        val sessionId = if (source.kind == QueueKind.WAVE && waveActive) radioSessionId else null
+        val batch = if (source.kind == QueueKind.WAVE && waveActive) {
+            trackBatchIds[play.track.id] ?: batchId
+        } else {
+            null
+        }
+        val startJob = play.startJob
+        val startTimestamp = play.startTimestamp
+        val maxStage = play.maxStage
+        val endPayload = api.buildPlayEnd(
+            playId = play.playId,
+            track = play.track,
+            source = source,
+            startTimestamp = startTimestamp,
+            totalPlayedSeconds = totalSec,
+            endPositionSeconds = endSec,
+            changeReason = changeReason,
+            maxPlayerStage = maxStage,
+            seek = play.seek,
+            pause = play.pause,
+            isRepeated = isRepeated,
+            radioSessionId = sessionId,
+            batchId = batch,
+            trackLengthSeconds = lengthSec,
+            fromCache = isTrackCached(play.track),
+        )
+        scope.launch {
+            runCatching {
+                // START должен попасть в очередь раньше END с тем же playId.
+                startJob?.join()
+                playReports.add("end", play.playId, endPayload)
+            }
+            flushPlayReports()
+        }
+    }
+
+    /** Трек играет из скачанного файла/кэша, а не из сети. */
+    private fun isTrackCached(track: Track): Boolean = downloads.isDownloaded(track.id)
+
+    /** Отправляет накопившиеся отчёты, если сеть доступна. */
+    private suspend fun flushPlayReports() {
+        if (realOffline.value) return
+        runCatching { playReports.flush { api.sendPlayPayload(it) } }
+    }
+
+    private fun capturePositionFor(play: ActivePlay) {
+        if (player.mediaItemCount == 0) return
+        if (player.currentMediaItemIndex != play.index) return
+        play.lastPositionMs = player.currentPosition.coerceAtLeast(0)
+    }
+
+    private fun transitionChangeReason(reason: Int, previousIndex: Int, newIndex: Int): String =
+        when (reason) {
+            Player.MEDIA_ITEM_TRANSITION_REASON_AUTO,
+            Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> "finish"
+            Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> when {
+                previousIndex >= 0 && newIndex < previousIndex -> "back_skip"
+                previousIndex >= 0 && newIndex > previousIndex -> "skip"
+                else -> "other_track"
+            }
+            else -> "other_track"
+        }
+
+    /**
+     * Best-effort END при остановке сервиса: иначе последний трек перед
+     * закрытием приложения не попадёт в историю.
+     */
+    fun finalizeCurrentPlayForShutdown() {
+        capturePlayPosition()
+        finalizeActivePlay(changeReason = "other_track")
+    }
+
     // ── Слушатель плеера ───────────────────────────────────────────────
 
     private inner class PlayerListener : Player.Listener {
@@ -2007,6 +2339,13 @@ class MusicRepository(
             _isLoading.value = state == Player.STATE_BUFFERING
             _isPlaying.value = player.isPlaying
             if (state == Player.STATE_ENDED) {
+                // Последний трек в очереди доигрался — onMediaItemTransition
+                // может не сработать (нет следующего трека), поэтому закрываем
+                // пару START/END здесь, а не только на переходе.
+                finalizeActivePlay(
+                    changeReason = "finish",
+                    completed = true,
+                )
                 scope.launch { handleQueueEnd() }
             }
         }
@@ -2015,15 +2354,57 @@ class MusicRepository(
             _isPlaying.value = isPlaying
             if (isPlaying) {
                 _durationMs.value = if (player.duration > 0) player.duration else _durationMs.value
+                if (activePlay == null) {
+                    val trackId = player.currentMediaItem?.localConfiguration?.tag as? Long
+                    if (trackId != null) beginPlay(trackId)
+                }
+                ensureActivePlayStarted()
+                activePlay?.let { play ->
+                    // После паузы возвращаемся к накоплению времени.
+                    if (play.started && play.lastResumeAtMs == 0L) {
+                        play.lastResumeAtMs = System.currentTimeMillis()
+                    }
+                }
+                // Пользователь продолжил воспроизведение — волна больше не
+                // считается остановленной из-за сети.
+                waveStoppedOffline = false
+            } else {
+                activePlay?.let { play ->
+                    if (play.started && play.lastResumeAtMs > 0) {
+                        val now = System.currentTimeMillis()
+                        play.accumulatedMs += (now - play.lastResumeAtMs).coerceAtLeast(0)
+                        play.lastResumeAtMs = 0
+                        if (!player.playWhenReady) play.pause = true
+                    }
+                }
             }
             saveQueueSnapshot()
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val trackId = mediaItem?.localConfiguration?.tag as? Long ?: return
+            val suppressFeedback = suppressNextTransitionFeedback
+            suppressNextTransitionFeedback = false
+            val previousIndex = activePlay?.index ?: -1
+            val newIndex = player.currentMediaItemIndex
+            val sameEntity = activePlay?.let {
+                !it.ended && it.index == newIndex && it.track.id == trackId
+            } == true
+            val auto = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+            // Закрываем пару START/END предыдущего трека: авто-переход — finish,
+            // ручной — skip/back_skip. Для повтора трека isRepeated=true.
+            // sameEntity — это замена placeholder на реальный URL, а не новый трек.
+            if (!sameEntity) {
+                finalizeActivePlay(
+                    changeReason = transitionChangeReason(reason, previousIndex, newIndex),
+                    completed = auto,
+                    isRepeated = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT,
+                )
+            }
             // Предыдущий трек считается прослушанным (или пропущенным).
             val previous = previousTrackId
-            if (previous != null && previous != trackId) {
+            if (previous != null && previous != trackId && !suppressFeedback) {
                 val seconds = previousAccumulatedSec +
                     ((System.currentTimeMillis() - previousStartedAtMs) / 1000.0).coerceAtLeast(0.0)
                 // Автопереход означает, что трек дослушан. Ручной переход/выбор
@@ -2042,9 +2423,18 @@ class MusicRepository(
                     }
                 }
             }
+            // Запоминаем трек и источник перед обновлением.
+            previousTrack = _tracks.value.firstOrNull { it.id == trackId }
+            previousSource = _queueSource.value
             previousTrackId = trackId
             previousStartedAtMs = System.currentTimeMillis()
             previousAccumulatedSec = 0
+            if (!sameEntity) {
+                beginPlay(trackId)
+                // Бесшовный автопереход не вызывает onIsPlayingChanged,
+                // поэтому START нового трека запускаем здесь же.
+                ensureActivePlayStarted()
+            }
 
             // Скачанный трек не требует сети: даём защитное окно, чтобы
             // фоновые проверки не перевели приложение в офлайн сразу после
@@ -2092,11 +2482,41 @@ class MusicRepository(
             scope.launch {
                 val trackId = currentTrackId() ?: return@launch
                 val track = _tracks.value.firstOrNull { it.id == trackId }
-                // Сначала пробуем скачанный файл или локальную замену, затем новый URL.
-                val fallback = downloads.localUrlById(trackId)
-                    ?: track?.let { censor.localFileUrl(it.id) }
-                    ?: if (_isOffline.value) null
-                    else runCatching { resolver.streamUrl(trackId) }.getOrNull()
+                val networkAllowed = !_isOffline.value && !_manualOffline.value
+                val replacementConfigured =
+                    track != null && censor.hasConfiguredAudioReplacement(trackId, track)
+                val currentUri = player.currentMediaItem?.localConfiguration?.uri?.toString()
+
+                // Сначала только источники подмены: скачанная подмена, локальный
+                // файл, desktop-правило, затем удалённый URL при наличии сети.
+                // Оригинал здесь нельзя брать: он может быть зацензурен.
+                val spoofCandidates = mutableListOf<String>()
+                if (track != null) {
+                    downloads.localSpoofUrlById(trackId)?.let { spoofCandidates += it }
+                    censor.localFileUrl(trackId)?.let { spoofCandidates += it }
+                    censor.desktopAudioReplacement(track)?.let { spoofCandidates += it }
+                    if (networkAllowed) {
+                        (censor.audioReplacement(trackId, track = track)
+                            as? FckCensorEngine.AudioReplacement.Url)
+                            ?.takeIf { it.remote }?.url?.let { spoofCandidates += it }
+                    }
+                }
+                // Не повторяем URL, на котором уже упали: иначе бесконечный цикл.
+                val spoofFallback = spoofCandidates.firstOrNull { it != currentUri }
+
+                // Оригинал — только если подмена вообще не настроена.
+                val originalFallback = if (spoofFallback == null && !replacementConfigured) {
+                    (downloads.localUrlById(trackId)
+                        ?: if (networkAllowed) {
+                            runCatching { resolver.streamUrl(trackId) }.getOrNull()
+                        } else {
+                            null
+                        })?.takeIf { it != currentUri }
+                } else {
+                    null
+                }
+
+                val fallback = spoofFallback ?: originalFallback
                 if (fallback != null) {
                     val index = player.currentMediaItemIndex
                     val current = player.currentMediaItem
@@ -2112,6 +2532,8 @@ class MusicRepository(
                     runCatching { sendFeedback("skip", trackId, seconds = elapsedSeconds()) }
                     skipFeedbackSentFor = trackId
                 }
+                capturePlayPosition()
+                finalizeActivePlay(changeReason = "skip")
                 if (player.hasNextMediaItem()) {
                     player.seekToNextMediaItem()
                 } else {
@@ -2136,7 +2558,10 @@ class MusicRepository(
     /** Инициализация хранилищ: локальные подмены, удалённый список, загрузки, очередь. */
     suspend fun init() {
         if (initialized) {
-            if (!_isOffline.value) refreshOnlineData(notify = false)
+            if (!_isOffline.value) {
+                refreshOnlineData(notify = false)
+                flushPlayReports()
+            }
             return
         }
         initialized = true
@@ -2152,12 +2577,41 @@ class MusicRepository(
         restoreQueue()
 
         // Сеть и токен трогаем только если она реально есть.
-        if (!_isOffline.value) refreshOnlineData(notify = false)
+        if (!_isOffline.value) {
+            refreshOnlineData(notify = false)
+            // Отчёты, оставшиеся с прошлого запуска без сети.
+            flushPlayReports()
+        }
     }
 
     companion object {
         private const val TAG = "MusicRepository"
         private const val SESSION_FROM = "desktop-sidebar-radio-default"
+        /** kind серверного плейлиста «Мне нравится» (не путать с локальным -1). */
+        private const val LIKED_PLAYLIST_KIND = 3L
         const val USER_WAVE = "user:onyourwave"
     }
 }
+
+/**
+ * Состояние одной пары отчётов START/END о прослушивании.
+ * `playId` общий: без него сервер не связывает начало и конец.
+ */
+private data class ActivePlay(
+    val playId: String = java.util.UUID.randomUUID().toString(),
+    val track: Track,
+    val source: QueueSource,
+    val startTimestamp: String = java.time.Instant.now().toString(),
+    val index: Int,
+    var started: Boolean = false,
+    var ended: Boolean = false,
+    var startedAtMs: Long = 0L,
+    var lastResumeAtMs: Long = 0L,
+    var accumulatedMs: Long = 0L,
+    var startPositionMs: Long = 0L,
+    var lastPositionMs: Long = 0L,
+    var seek: Boolean = false,
+    var pause: Boolean = false,
+    var maxStage: String = "prepare",
+    var startJob: Job? = null,
+)

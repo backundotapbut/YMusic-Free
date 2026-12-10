@@ -245,7 +245,8 @@ fun HomeScreen(
                 )
             }
         } else {
-            itemsIndexed(queue, key = { _, track -> track.id }) { index, track ->
+            // Индекс в ключе: в очереди возможны дубли одного и того же трека.
+            itemsIndexed(queue, key = { index, track -> "$index:${track.id}" }) { index, track ->
                 TrackRow(
                     track = track,
                     playing = track.id == current?.id,

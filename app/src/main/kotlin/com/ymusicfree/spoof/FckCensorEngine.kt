@@ -414,6 +414,18 @@ class FckCensorEngine(
         }
     }
 
+    /**
+     * Настроена ли для трека аудио-подмена вообще (локальный файл, desktop-правило
+     * или удалённая ссылка). Нужно, чтобы при ошибке воспроизведения не откатиться
+     * на оригинальную (зацензуренную) версию, когда подмена недоступна.
+     */
+    fun hasConfiguredAudioReplacement(trackId: Long, track: Track? = null): Boolean {
+        if (hasException(trackId)) return false
+        if (track != null && desktopAudioReplacement(track) != null) return true
+        if (localFileUrl(trackId) != null) return true
+        return remoteUrl(trackId) != null
+    }
+
     // ── Управление локальными записями ──────────────────────────────────
 
     /** Сохраняет файл как локальную замену аудио трека. */

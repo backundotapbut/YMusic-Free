@@ -113,6 +113,17 @@ class DownloadStore(
         return record?.let { localUrl(it) }
     }
 
+    /**
+     * URL скачанного файла, только если он был скачан в подменённой форме.
+     * Такой файл важнее удалённой подмены: он уже на устройстве и гарантированно
+     * содержит нужную версию, даже когда сеть плохая или приложение в фоне.
+     */
+    suspend fun localSpoofUrlById(trackId: Long): String? {
+        val record = downloadedTrack(trackId) ?: return null
+        if (!record.isSpoofed) return null
+        return localUrl(record)
+    }
+
     private fun playerUrl(track: DownloadedTrack): String {
         val url = track.uri ?: File(SettingsStore.downloadsDir(context), track.fileName).toURI().toString()
         Log.d(TAG, "playerUrl(trackId=${track.id}) url=$url exists=${exists(track)}")
@@ -155,7 +166,9 @@ class DownloadStore(
 
         val temp = File(context.cacheDir, "download_${track.id}.part")
         try {
-            val spoofReplacement = censor.audioReplacement(track.id)
+            // Передаём трек: desktop-правила подмены ищутся по артисту и названию,
+            // без него скачивался оригинал, хотя подмена настроена.
+            val spoofReplacement = censor.audioReplacement(track.id, track = track)
             val isSpoofed = spoofReplacement is FckCensorEngine.AudioReplacement.Url
             Log.d(TAG, "download(trackId=${track.id}) spoofReplacement=$spoofReplacement isSpoofed=$isSpoofed")
             val ok = when (spoofReplacement) {
@@ -193,9 +206,17 @@ class DownloadStore(
 
     /** Копирует готовый локальный файл подмены во временный файл. */
     private fun copyLocal(url: String, target: File): Boolean = runCatching {
-        val source = File(java.net.URI(url))
-        if (!source.exists()) return false
-        source.copyTo(target, overwrite = true)
+        val uri = Uri.parse(url)
+        if (uri.scheme == "content") {
+            // Desktop-правила могут ссылаться на SAF-документ (content://).
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            } ?: return false
+        } else {
+            val source = File(java.net.URI(url))
+            if (!source.exists()) return false
+            source.copyTo(target, overwrite = true)
+        }
         true
     }.getOrDefault(false)
 
