@@ -217,11 +217,11 @@ fun HistoryScreen(viewModel: PlayerViewModel) {
 private fun androidx.compose.foundation.lazy.LazyListScope.HistoryDayContent(
     day: HistoryDay,
     resolving: Boolean,
-    currentTrackId: Long?,
-    liked: Set<Long>,
-    downloadedIds: Set<Long>,
-    downloadsInProgress: Set<Long>,
-    downloadProgress: Map<Long, Float>,
+    currentTrackId: String?,
+    liked: Set<String>,
+    downloadedIds: Set<String>,
+    downloadsInProgress: Set<String>,
+    downloadProgress: Map<String, Float>,
     showSpoofIndicator: Boolean,
     viewModel: PlayerViewModel,
 ) {
@@ -336,7 +336,7 @@ private fun HistorySessionHeader(
         if (session.coverUri != null) {
             CoverArt(
                 track = Track(
-                    id = 0,
+                    id = "",
                     title = session.title,
                     coverUri = session.coverUri,
                 ),

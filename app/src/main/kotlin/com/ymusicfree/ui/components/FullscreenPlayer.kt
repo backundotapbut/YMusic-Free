@@ -31,8 +31,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -42,8 +40,6 @@ import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbDownOffAlt
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -63,6 +59,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.R
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.lyrics.Lyrics
 import com.ymusicfree.ui.PlayerViewModel
@@ -116,13 +114,6 @@ fun FullscreenPlayer(
     var showLyricsFull by remember { mutableStateOf(false) }
     val palette = rememberCoverPaletteForTrack(track, context)
 
-    // Сообщаем серверу, что пользователь открыл текст песни (для рекомендаций).
-    val trackId = track?.id
-    LaunchedEffect(showLyricsFull, trackId) {
-        if (showLyricsFull && trackId != null) {
-            viewModel.sendLyricsOpened(trackId)
-        }
-    }
     // Если у нового трека текста нет, закрываем режим текста, чтобы не
     // оставлять пользователя на пустом экране.
     LaunchedEffect(showLyricsFull, lyrics, lyricsLoading) {
@@ -183,8 +174,8 @@ fun FullscreenPlayer(
                         }
                     }
                     IconButton(onClick = { track?.let { viewModel.download(it) } }) {
-                        val downloadProg = if (downloadsInProgress.contains(track?.id ?: 0L)) {
-                            downloadProgress[track?.id ?: 0L] ?: 0f
+                        val downloadProg = if (downloadsInProgress.contains(track?.id ?: "")) {
+                            downloadProgress[track?.id ?: ""] ?: 0f
                         } else {
                             null
                         }
@@ -195,7 +186,7 @@ fun FullscreenPlayer(
                                 strokeWidth = 2.dp,
                             )
                         } else {
-                            val isDownloaded = (track?.id ?: 0L) in downloadedIds
+                            val isDownloaded = (track?.id ?: "") in downloadedIds
                             Icon(
                                 imageVector = if (isDownloaded) Icons.Filled.DownloadDone else Icons.Filled.Download,
                                 contentDescription = if (isDownloaded) "Скачано" else "Скачать",
@@ -250,7 +241,7 @@ fun FullscreenPlayer(
                     )
                     QueueList(
                         queue = queue,
-                        currentId = track?.id ?: 0L,
+                        currentId = track?.id ?: "",
                         onSelect = { selected -> viewModel.playTrackFromQueue(selected) },
                         modifier = Modifier.weight(1f),
                     )
@@ -333,9 +324,11 @@ fun FullscreenPlayer(
                                     onClick = viewModel::toggleLike,
                                     modifier = Modifier.size(44.dp),
                                 ) {
-                                    val isLiked = liked.contains(track?.id ?: 0L)
+                                    val isLiked = liked.contains(track?.id ?: "")
                                     Icon(
-                                        imageVector = if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                        painter = painterResource(
+                                            if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline,
+                                        ),
                                         contentDescription = if (isLiked) "Убрать лайк" else "Лайк",
                                         tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.size(24.dp),
@@ -346,9 +339,15 @@ fun FullscreenPlayer(
                                     onClick = viewModel::toggleDislike,
                                     modifier = Modifier.size(44.dp),
                                 ) {
-                                    val isDisliked = disliked.contains(track?.id ?: 0L)
+                                    val isDisliked = disliked.contains(track?.id ?: "")
                                     Icon(
-                                        imageVector = if (isDisliked) Icons.Filled.ThumbDown else Icons.Filled.ThumbDownOffAlt,
+                                        painter = painterResource(
+                                            if (isDisliked) {
+                                                R.drawable.ic_heart_crossed_filled
+                                            } else {
+                                                R.drawable.ic_heart_crossed_outline
+                                            },
+                                        ),
                                         contentDescription = if (isDisliked) "Убрать дизлайк" else "Дизлайк",
                                         tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                         modifier = Modifier.size(24.dp),
@@ -531,7 +530,7 @@ fun LyricsBlock(
 @Composable
 fun QueueList(
     queue: List<Track>,
-    currentId: Long,
+    currentId: String,
     onSelect: (Track) -> Unit,
     modifier: Modifier = Modifier,
 ) {

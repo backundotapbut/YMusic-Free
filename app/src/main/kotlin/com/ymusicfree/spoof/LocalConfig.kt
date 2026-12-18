@@ -13,7 +13,7 @@ import java.io.File
 object LocalConfigFiles {
 
     /** Копирует выбранный пользователем файл в `filesDir/replacements` для трека. */
-    fun storeReplacementFor(context: android.content.Context, trackId: Long, source: File): File {
+    fun storeReplacementFor(context: android.content.Context, trackId: String, source: File): File {
         val target = File(
             SettingsStore.replacementsDir(context),
             "$trackId.${source.extension.ifBlank { "mp3" }}",

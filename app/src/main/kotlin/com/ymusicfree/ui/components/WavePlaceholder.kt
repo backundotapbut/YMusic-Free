@@ -77,8 +77,8 @@ fun AudioWave(
     // Смещение фазы, засеиваемое id трека: без реальных FFT-данных разные
     // треки получают разный паттерн пульсации (как в Яндекс.Музыке).
     val trackPhaseOffset = if (track != null) {
-        var seed = (track.id * 6364136223846793005L + 1442695040888963407L).toInt()
-        seed = (seed * 1103515245 + 12345).toInt()
+        var seed = track.id.hashCode()
+        seed = (seed * 1103515245 + 12345)
         val offset = (seed and 0x7FFFFFFF).toFloat() / 0x7FFFFFFF.toFloat() * (2f * PI.toFloat())
         offset
     } else 0f

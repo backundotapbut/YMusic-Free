@@ -14,11 +14,18 @@ import kotlinx.serialization.json.jsonPrimitive
 /**
  * Порт структур данных аддона FckCensor.
  *
- * Формат удалённого списка — `list_v2.json` из репозитория Hazzz895/FckCensorData.
+ * Формат удалённого списка — `list_v2.json` из репозиториев Hazzz895/FckCensorData
+ * и fcensor-data/FkCensorData.
  * Формат локального конфига — `fckcensor-local-config` v1 (совместим с десктопом).
  */
 
 // ── Удалённые (автоматические) подмены ────────────────────────────────────
+
+/** Разобранная аудио-замена: готовый URL и длительность из списка (если есть). */
+data class RemoteAudio(
+    val url: String,
+    val durationMs: Long? = null,
+)
 
 @Serializable
 data class RemoteTrackSpoof(
@@ -64,7 +71,7 @@ data class TracksStorage(
     val urlTemplate: String? = null,
     val tracks: Map<String, JsonElement> = emptyMap(),
     val trackIds: List<JsonElement> = emptyList(),
-    val supportedVersions: String? = null,
+    val supportedVersions: JsonElement? = null,
 )
 
 @Serializable
@@ -74,7 +81,7 @@ data class RemoteSourceData(
     val artists: Map<String, RemoteArtistSpoof> = emptyMap(),
     val artistsInsertions: Map<String, ArtistInsertions> = emptyMap(),
     val tracksStorages: List<TracksStorage> = emptyList(),
-    val supportedVersions: String? = null,
+    val supportedVersions: JsonElement? = null,
 )
 
 @Serializable

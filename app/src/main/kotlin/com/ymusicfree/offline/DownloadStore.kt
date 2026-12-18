@@ -7,6 +7,7 @@ import androidx.documentfile.provider.DocumentFile
 import com.ymusicfree.data.Http
 import com.ymusicfree.data.SettingsStore
 import com.ymusicfree.data.YandexApi
+import com.ymusicfree.data.model.FlexibleTrackIdSerializer
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.spoof.FckCensorEngine
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +24,8 @@ import java.io.IOException
 /** Запись о скачанном треке: метаданные + путь к файлу. */
 @Serializable
 data class DownloadedTrack(
-    val id: Long,
+    @Serializable(with = FlexibleTrackIdSerializer::class)
+    val id: String,
     val title: String,
     val artists: String,
     val durationMs: Long,
@@ -77,12 +79,12 @@ class DownloadStore(
     val tracks: StateFlow<List<DownloadedTrack>> = _tracks.asStateFlow()
 
     /** Треки, которые скачиваются прямо сейчас. */
-    private val _inProgress = MutableStateFlow<Set<Long>>(emptySet())
-    val inProgress: StateFlow<Set<Long>> = _inProgress.asStateFlow()
+    private val _inProgress = MutableStateFlow<Set<String>>(emptySet())
+    val inProgress: StateFlow<Set<String>> = _inProgress.asStateFlow()
 
     /** Прогресс загрузки 0..1 по id трека. */
-    private val _progress = MutableStateFlow<Map<Long, Float>>(emptyMap())
-    val progress: StateFlow<Map<Long, Float>> = _progress.asStateFlow()
+    private val _progress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val progress: StateFlow<Map<String, Float>> = _progress.asStateFlow()
 
     suspend fun load() = withContext(Dispatchers.IO) {
         if (!indexFile.exists()) return@withContext
@@ -99,15 +101,15 @@ class DownloadStore(
         }
     }
 
-    fun isDownloaded(trackId: Long): Boolean = _tracks.value.any { it.id == trackId }
+    fun isDownloaded(trackId: String): Boolean = _tracks.value.any { it.id == trackId }
 
-    fun downloadedTrack(trackId: Long): DownloadedTrack? = _tracks.value.firstOrNull { it.id == trackId }
+    fun downloadedTrack(trackId: String): DownloadedTrack? = _tracks.value.firstOrNull { it.id == trackId }
 
     /** file:// или content:// URL для плеера, если файл ещё существует. */
     suspend fun localUrl(track: DownloadedTrack): String? =
         if (exists(track)) playerUrl(track) else null
 
-    suspend fun localUrlById(trackId: Long): String? {
+    suspend fun localUrlById(trackId: String): String? {
         val record = downloadedTrack(trackId)
         Log.d(TAG, "localUrlById(trackId=$trackId) record=${record?.title ?: "null"}")
         return record?.let { localUrl(it) }
@@ -118,7 +120,7 @@ class DownloadStore(
      * Такой файл важнее удалённой подмены: он уже на устройстве и гарантированно
      * содержит нужную версию, даже когда сеть плохая или приложение в фоне.
      */
-    suspend fun localSpoofUrlById(trackId: Long): String? {
+    suspend fun localSpoofUrlById(trackId: String): String? {
         val record = downloadedTrack(trackId) ?: return null
         if (!record.isSpoofed) return null
         return localUrl(record)
@@ -222,7 +224,7 @@ class DownloadStore(
 
     private suspend fun downloadOriginal(track: Track, target: File): Boolean {
         val quality = runCatching { settings.current().downloadQuality }.getOrDefault("hq")
-        val direct = api.streamUrl(track.id, quality = quality)
+        val direct = api.streamUrl(track.id, quality = quality, isUgc = track.isUgc)
             ?: api.downloadInfo(track.id).maxByOrNull { it.bitrateInKbps }?.let {
                 api.directLink(it.downloadInfoUrl, it.codec)
             }
@@ -230,7 +232,7 @@ class DownloadStore(
         return downloadRemote(direct, target, track.id)
     }
 
-    private fun downloadRemote(url: String, target: File, trackId: Long): Boolean = try {
+    private fun downloadRemote(url: String, target: File, trackId: String): Boolean = try {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "YMusicFree/0.1.0 (Android)")
@@ -301,7 +303,7 @@ class DownloadStore(
         return SavedFile(target.name, null)
     }
 
-    suspend fun delete(trackId: Long) = withContext(Dispatchers.IO) {
+    suspend fun delete(trackId: String) = withContext(Dispatchers.IO) {
         val record = downloadedTrack(trackId) ?: return@withContext
         deleteFile(record)
         _tracks.value = _tracks.value.filterNot { it.id == trackId }

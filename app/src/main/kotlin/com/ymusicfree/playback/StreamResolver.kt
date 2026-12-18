@@ -17,9 +17,9 @@ private const val TAG = "StreamResolver"
  * Порядок источников (важен для обхода цензуры и офлайна):
  *  1. скачанный подменённый трек (локальная копия подмены);
  *  2. локальная подмена FckCensor / desktop-правило;
- *  3. удалённая подмена (только при наличии сети);
+ *  3. удалённая подмена (только при наличии сети; офлайн — локальный файл);
  *  4. скачанный оригинал;
- *  5. кэш stream URL;
+ *  5. кэш stream URL (только при наличии сети);
  *  6. официальный эндпоинт потока `get-file-info` с транспортом `raw`;
  *  7. резерв — прямая ссылка из `download-info`.
  *
@@ -60,7 +60,13 @@ class StreamResolver(
                 return replacement.url
             }
             // Удалённая подмена настроена, но без сети не загрузится. Не
-            // откатываемся к оригиналу — это включило бы цензурированную версию.
+            // откатываемся к сетевому оригиналу (это включило бы
+            // цензурированную версию), но локальный скачанный файл ещё можно
+            // попробовать — он уже на устройстве.
+            downloads.localUrlById(track.id)?.let { url ->
+                Log.d(TAG, "resolve(trackId=${track.id}) remote spoof offline, using LOCAL DOWNLOAD: $url")
+                return url
+            }
             Log.d(TAG, "resolve(trackId=${track.id}) remote spoof unavailable offline")
             return null
         }
@@ -71,6 +77,13 @@ class StreamResolver(
             return url
         }
 
+        // Дальше нужен интернет (в том числе для кэша stream URL: офлайн
+        // кэшированные ссылки часто уже протухли, а локальные файлы выше).
+        if (offlineNow) {
+            Log.d(TAG, "resolve(trackId=${track.id}) offline, returning null")
+            return null
+        }
+
         // 4. Кэш stream URL.
         val quality = runCatching { settings.current().streamQuality }.getOrDefault("hq")
         streamUrlCache.get(track.id, quality)?.let { url ->
@@ -78,14 +91,8 @@ class StreamResolver(
             return url
         }
 
-        // Дальше нужен интернет.
-        if (offlineNow) {
-            Log.d(TAG, "resolve(trackId=${track.id}) offline, returning null")
-            return null
-        }
-
         // 5. Официальный эндпоинт потока.
-        streamUrl(track.id, quality)?.let { url ->
+        streamUrl(track.id, quality, isUgc = track.isUgc)?.let { url ->
             Log.d(TAG, "resolve(trackId=${track.id}) using STREAM URL: $url")
             streamUrlCache.put(track.id, quality, url)
             return url
@@ -97,7 +104,7 @@ class StreamResolver(
         return fallback
     }
 
-    private suspend fun downloadInfoUrl(trackId: Long): String? {
+    private suspend fun downloadInfoUrl(trackId: String): String? {
         val infos = api.downloadInfo(trackId)
         if (infos.isEmpty()) return null
         val best = infos.maxByOrNull { it.bitrateInKbps } ?: return null
@@ -105,10 +112,11 @@ class StreamResolver(
     }
 
     suspend fun streamUrl(
-        trackId: Long,
+        trackId: String,
         quality: String = "hq",
         codec: String = "mp3",
+        isUgc: Boolean = trackId.toLongOrNull() == null,
     ): String? = withContext(Dispatchers.IO) {
-        api.getFileInfoUrls(trackId, quality, codec).firstOrNull()
+        api.getFileInfoUrls(trackId, quality, codec, isUgc).firstOrNull()
     }
 }

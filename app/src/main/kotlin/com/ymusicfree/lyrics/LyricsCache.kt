@@ -1,6 +1,7 @@
 package com.ymusicfree.lyrics
 
 import android.content.Context
+import com.ymusicfree.data.model.FlexibleTrackIdSerializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -14,7 +15,8 @@ data class CachedLyricLine(val timeMs: Long, val text: String)
 
 @Serializable
 data class CachedLyrics(
-    val trackId: Long,
+    @Serializable(with = FlexibleTrackIdSerializer::class)
+    val trackId: String,
     val source: String,
     val plain: String,
     val synced: Boolean,
@@ -26,9 +28,9 @@ class LyricsCache(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val dir: File = File(context.filesDir, "lyrics").apply { mkdirs() }
 
-    private fun fileFor(trackId: Long): File = File(dir, "$trackId.json")
+    private fun fileFor(trackId: String): File = File(dir, "$trackId.json")
 
-    suspend fun get(trackId: Long): Lyrics? = withContext(Dispatchers.IO) {
+    suspend fun get(trackId: String): Lyrics? = withContext(Dispatchers.IO) {
         val file = fileFor(trackId)
         if (!file.exists()) return@withContext null
         runCatching {

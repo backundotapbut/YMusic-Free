@@ -81,6 +81,8 @@ data class AppSettings(
     val reduceMotion: Boolean = false,
     val showMiniProgress: Boolean = true,
     val seekStepSeconds: Int = 10,
+    /** Задержка перед запуском поиска по плейлисту после ввода, мс. */
+    val playlistSearchDebounceMs: Int = 300,
     val keepScreenOn: Boolean = false,
     val downloadPath: String = "",
     val autoplayOnLaunch: Boolean = false,
@@ -139,6 +141,7 @@ class SettingsStore(private val context: Context) {
         val REDUCE_MOTION = booleanPreferencesKey("reduce_motion")
         val SHOW_MINI_PROGRESS = booleanPreferencesKey("show_mini_progress")
         val SEEK_STEP = intPreferencesKey("seek_step")
+        val PLAYLIST_SEARCH_DEBOUNCE = intPreferencesKey("playlist_search_debounce_ms")
         val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val DOWNLOAD_PATH = stringPreferencesKey("download_path")
         val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
@@ -200,6 +203,7 @@ class SettingsStore(private val context: Context) {
             reduceMotion = bool(Keys.REDUCE_MOTION, false),
             showMiniProgress = bool(Keys.SHOW_MINI_PROGRESS, true),
             seekStepSeconds = int(Keys.SEEK_STEP, 10),
+            playlistSearchDebounceMs = int(Keys.PLAYLIST_SEARCH_DEBOUNCE, 300).coerceIn(0, 1000),
             keepScreenOn = bool(Keys.KEEP_SCREEN_ON, false),
             downloadPath = str(Keys.DOWNLOAD_PATH, ""),
             autoplayOnLaunch = bool(Keys.AUTOPLAY_ON_LAUNCH, false),

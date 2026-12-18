@@ -16,7 +16,7 @@ object SignRequest {
 
     data class Sign(val timestamp: Long, val value: String)
 
-    fun forTrack(trackId: Long, timestamp: Long = System.currentTimeMillis() / 1000): Sign {
+    fun forTrack(trackId: String, timestamp: Long = System.currentTimeMillis() / 1000): Sign {
         val message = "$trackId$timestamp"
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(SIGN_KEY.toByteArray(Charsets.UTF_8), "HmacSHA256"))

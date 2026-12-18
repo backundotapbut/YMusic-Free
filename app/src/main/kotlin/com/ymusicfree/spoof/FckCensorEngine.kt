@@ -12,6 +12,8 @@ import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Track
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -25,6 +27,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import okhttp3.Request
 import java.io.File
 import java.io.InputStream
@@ -97,25 +100,35 @@ class FckCensorEngine(
         replacementCacheVersion++
     }
 
-    private var remote: RemoteList? = null
+    /** Объединённые данные удалённых списков (Hazzz895 + FkCensorData). */
+    @Volatile private var remoteAudio: Map<String, RemoteAudio> = emptyMap()
+    @Volatile private var remoteTracks: Map<String, RemoteTrackSpoof> = emptyMap()
+    @Volatile private var remoteAlbums: Map<String, RemoteAlbumSpoof> = emptyMap()
+    @Volatile private var remoteArtists: Map<String, RemoteArtistSpoof> = emptyMap()
+    @Volatile private var remoteInsertions: Map<String, ArtistInsertions> = emptyMap()
+    @Volatile private var remoteLoadedState: Boolean = false
 
     /**
      * Кэш ответа «есть ли у трека аудио-подмена».
      *
-     * Поиск по удалённым правилам — вложенные циклы по всем источникам и
-     * хранилищам. В списке плейлиста этот метод вызывается для каждой строки
-     * на каждую рекомпозицию, поэтому без кэша прокрутка заметно лагает.
+     * В списке плейлиста этот метод вызывается для каждой строки на каждую
+     * рекомпозицию, поэтому без кэша прокрутка заметно лагает.
      */
-    private val playerReplacementCache = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    private val playerReplacementCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
     @Volatile private var replacementCacheVersion = 0L
     private var cachedReplacementVersion = -1L
 
+    /** Кэш списка Hazzz895/FckCensorData (прежний файл, чтобы не терять кэш). */
     private val remoteCacheFile: File
         get() = File(SettingsStore.configDir(context), "fckcensor_remote_cache.json")
 
+    /** Отдельный кэш списка fcensor-data/FkCensorData. */
+    private val fkRemoteCacheFile: File
+        get() = File(SettingsStore.configDir(context), "fckcensor_fkcensor_remote_cache.json")
+
     /** true, если удалённый список загружен (или взят из кэша). */
     val remoteLoaded: Boolean
-        get() = remote != null
+        get() = remoteLoadedState
 
     // ── Локальный конфиг ────────────────────────────────────────────────
 
@@ -142,32 +155,339 @@ class FckCensorEngine(
 
     // ── Удалённый список ────────────────────────────────────────────────
 
+    /** Один разобранный список list_v2.json (после фильтра источников по версии). */
+    private class ParsedRemoteList(
+        val audio: Map<String, RemoteAudio>,
+        val tracks: Map<String, RemoteTrackSpoof>,
+        val albums: Map<String, RemoteAlbumSpoof>,
+        val artists: Map<String, RemoteArtistSpoof>,
+        val insertions: Map<String, ArtistInsertions>,
+    )
+
     /**
-     * Загружает список автоматических подмен. Без интернета используется кэш
-     * предыдущей загрузки — офлайн-подмены продолжают работать.
+     * Загружает оба списка автоматических подмен (Hazzz895/FckCensorData и
+     * fcensor-data/FkCensorData). Каждый список кэшируется отдельно: при сбое
+     * сети или разбора берётся его прошлый кэш, а не теряются все подмены.
      */
     suspend fun loadRemote() = withContext(Dispatchers.IO) {
-        if (remote != null) return@withContext
+        if (remoteLoadedState) return@withContext
+        val (hazzzRaw, fkRaw) = coroutineScope {
+            val hazzz = async { loadRemoteList(REMOTE_LIST_URL, remoteCacheFile, "Hazzz895") }
+            val fk = async { loadRemoteList(FK_REMOTE_LIST_URL, fkRemoteCacheFile, "FkCensorData") }
+            hazzz.await() to fk.await()
+        }
+        val parsed = ArrayList<ParsedRemoteList>(2)
+        hazzzRaw?.let { raw ->
+            runCatching { parseListV2(raw) }
+                .onSuccess { parsed.add(it) }
+                .onFailure { Log.w(TAG, "Hazzz895: ошибка разбора списка", it) }
+        }
+        fkRaw?.let { raw ->
+            runCatching { parseListV2(raw) }
+                .onSuccess { parsed.add(it) }
+                .onFailure { Log.w(TAG, "FkCensorData: ошибка разбора списка", it) }
+        }
+        if (parsed.isNotEmpty()) {
+            val merged = mergeParsedLists(parsed)
+            remoteAudio = merged.audio
+            remoteTracks = merged.tracks
+            remoteAlbums = merged.albums
+            remoteArtists = merged.artists
+            remoteInsertions = merged.insertions
+            remoteLoadedState = true
+            Log.d(
+                TAG,
+                "удалённые списки загружены: аудио=${merged.audio.size}, " +
+                    "метаданных треков=${merged.tracks.size}, альбомов=${merged.albums.size}, " +
+                    "исполнителей=${merged.artists.size}, вставок=${merged.insertions.size}",
+            )
+        } else {
+            Log.w(TAG, "не удалось загрузить ни один удалённый список")
+        }
+        invalidatePlayerReplacementCache()
+    }
+
+    /**
+     * Скачивает список и разбирает JSON. Если скачать или разобрать не вышло,
+     * возвращает прошлый кэш этого списка (если он есть).
+     */
+    private fun loadRemoteList(url: String, cacheFile: File, name: String): RemoteList? {
         val request = Request.Builder()
-            .url(REMOTE_LIST_URL)
+            .url(url)
             .header("User-Agent", "YMusicFree/0.1.0 (Android)")
             .build()
-        val text = runCatching {
+        val fetched = runCatching {
             Http.downloadClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) error("HTTP ${response.code}")
                 response.body?.string() ?: error("пустой ответ")
             }
         }.getOrNull()
 
-        if (text != null) {
-            runCatching {
-                remote = json.decodeFromString(RemoteList.serializer(), text)
-                remoteCacheFile.writeText(text)
-            }.onFailure { Log.w(TAG, "не удалось разобрать удалённый список", it) }
-        } else if (remote == null && remoteCacheFile.exists()) {
-            runCatching { remote = json.decodeFromString(RemoteList.serializer(), remoteCacheFile.readText()) }
+        if (fetched != null) {
+            val parsed = runCatching { json.decodeFromString(RemoteList.serializer(), fetched) }
+                .onFailure { Log.w(TAG, "$name: не удалось разобрать удалённый список", it) }
+                .getOrNull()
+            if (parsed != null) {
+                runCatching { cacheFile.writeText(fetched) }
+                    .onFailure { Log.w(TAG, "$name: не удалось сохранить кэш", it) }
+                return parsed
+            }
         }
-        invalidatePlayerReplacementCache()
+
+        if (cacheFile.exists()) {
+            val cached = runCatching {
+                json.decodeFromString(RemoteList.serializer(), cacheFile.readText())
+            }.onFailure { Log.w(TAG, "$name: не удалось разобрать кэш", it) }
+                .getOrNull()
+            if (cached != null) {
+                Log.d(TAG, "$name: используется кэш списка")
+                return cached
+            }
+        }
+        Log.w(TAG, "$name: список недоступен")
+        return null
+    }
+
+    /**
+     * Разбор list_v2.json по семантике `parseListV2` из inject.js аддона:
+     * фильтр источников по версии, хранилища более поздних источников первыми,
+     * явные `tracks` раньше `trackIds`, версия файла через `?v=`, httpsify и
+     * перенос durationMs из аудио-записей в метаданные трека.
+     */
+    private fun parseListV2(list: RemoteList): ParsedRemoteList {
+        val tracks = LinkedHashMap<String, RemoteTrackSpoof>()
+        val albums = LinkedHashMap<String, RemoteAlbumSpoof>()
+        val artists = LinkedHashMap<String, RemoteArtistSpoof>()
+        val insertions = LinkedHashMap<String, ArtistInsertions>()
+        var storages = emptyList<TracksStorage>()
+        for (source in list.sources) {
+            if (!sourceSupported(source)) continue
+            for ((k, v) in source.tracks) if (k !in tracks) tracks[k] = v
+            for ((k, v) in source.albums) if (k !in albums) albums[k] = v
+            for ((k, v) in source.artists) if (k !in artists) artists[k] = v
+            for ((k, v) in source.artistsInsertions) if (k !in insertions) insertions[k] = v
+            if (source.tracksStorages.isNotEmpty()) {
+                storages = source.tracksStorages + storages
+            }
+        }
+
+        val replacements = LinkedHashMap<String, RemoteAudio>()
+        for (storage in storages) {
+            val template = storage.urlTemplate
+
+            // Явная запись: число/строка (индекс в шаблоне) или {url, durationMs, v}.
+            for ((trackId, value) in storage.tracks) {
+                if (trackId in replacements) continue
+                val isObj = value is JsonObject
+                val rawValue: JsonElement? = if (isObj) value.jsonObject["url"] else value
+                val raw = fromTemplate(rawValue, template)
+                val urlValue: JsonElement? = if (
+                    isObj && raw is JsonPrimitive && raw !is JsonNull &&
+                    raw.isString && raw.content.isNotEmpty()
+                ) {
+                    JsonPrimitive(withV(raw.content, value.jsonObject["v"]))
+                } else {
+                    raw
+                }
+                val url = (urlValue as? JsonPrimitive)
+                    ?.takeIf { it !is JsonNull && it.isString }
+                    ?.content
+                if (!url.isNullOrEmpty()) {
+                    val durationMs = if (isObj) value.jsonObject["durationMs"].durationMsOrNull() else null
+                    replacements[trackId] = RemoteAudio(httpsify(url), durationMs)
+                    setDuration(tracks, trackId, durationMs)
+                }
+            }
+
+            if (template.isNullOrEmpty()) continue
+            for (item in storage.trackIds) {
+                val itemObj = item as? JsonObject
+                val trackId = if (itemObj != null) {
+                    val idElement = itemObj["id"] ?: continue
+                    jsString(idElement)
+                } else {
+                    val primitive = item as? JsonPrimitive
+                    if (primitive == null || primitive is JsonNull) continue
+                    val isNumber = !primitive.isString && primitive.content.toDoubleOrNull() != null
+                    if (!isNumber) continue
+                    jsString(primitive)
+                }
+                if (trackId in replacements) continue
+                val v = itemObj?.get("v")
+                val durationMs = itemObj?.get("durationMs").durationMsOrNull()
+                val url = httpsify(withV(template.replaceFirst("%%", trackId), v))
+                replacements[trackId] = RemoteAudio(url, durationMs)
+                setDuration(tracks, trackId, durationMs)
+            }
+        }
+        return ParsedRemoteList(replacements, tracks, albums, artists, insertions)
+    }
+
+    /** Первый список (Hazzz895) побеждает по совпавшим id; вставки исполнителей складываются. */
+    private fun mergeParsedLists(parsed: List<ParsedRemoteList>): ParsedRemoteList {
+        val audio = LinkedHashMap<String, RemoteAudio>()
+        val tracks = LinkedHashMap<String, RemoteTrackSpoof>()
+        val albums = LinkedHashMap<String, RemoteAlbumSpoof>()
+        val artists = LinkedHashMap<String, RemoteArtistSpoof>()
+        val insertions = LinkedHashMap<String, ArtistInsertions>()
+        for (p in parsed) {
+            for ((k, v) in p.audio) if (k !in audio) audio[k] = v
+            for ((k, v) in p.tracks) if (k !in tracks) tracks[k] = v
+            for ((k, v) in p.albums) if (k !in albums) albums[k] = v
+            for ((k, v) in p.artists) if (k !in artists) artists[k] = v
+            for ((artistId, ins) in p.insertions) {
+                val current = insertions[artistId] ?: ArtistInsertions()
+                insertions[artistId] = ArtistInsertions(
+                    tracks = current.tracks + ins.tracks,
+                    albums = current.albums + ins.albums,
+                )
+            }
+        }
+        return ParsedRemoteList(audio, tracks, albums, artists, insertions)
+    }
+
+    private fun setDuration(
+        tracks: MutableMap<String, RemoteTrackSpoof>,
+        trackId: String,
+        durationMs: Long?,
+    ) {
+        if (durationMs == null) return
+        val current = tracks[trackId] ?: RemoteTrackSpoof()
+        tracks[trackId] = current.copy(durationMs = durationMs)
+    }
+
+    /** `fromTemplate` из inject.js: число или строка без схемы подставляются в шаблон. */
+    private fun fromTemplate(raw: JsonElement?, template: String?): JsonElement? {
+        val primitive = raw as? JsonPrimitive
+        if (primitive == null || primitive is JsonNull) return raw
+        val isNumber = !primitive.isString && primitive.content.toDoubleOrNull() != null
+        val isStringWithoutScheme = primitive.isString && !primitive.content.contains("://")
+        if (!isNumber && !isStringWithoutScheme) return raw
+        if (template.isNullOrEmpty()) return null
+        val replacement = if (isNumber) jsString(primitive) else primitive.content
+        return JsonPrimitive(template.replaceFirst("%%", replacement))
+    }
+
+    /** `withV` из inject.js: добавляет `?v=`/`&v=` с encodeURIComponent-эквивалентом. */
+    private fun withV(url: String, v: JsonElement?): String {
+        if (v == null || v is JsonNull) return url
+        if (v is JsonPrimitive && v.isString && v.content.isEmpty()) return url
+        val separator = if (url.contains('?')) "&" else "?"
+        return "$url$separator" + "v=" + encodeUriComponent(jsString(v))
+    }
+
+    private fun encodeUriComponent(value: String): String =
+        java.net.URLEncoder.encode(value, "UTF-8")
+            .replace("+", "%20")
+            .replace("%7E", "~")
+            .replace("%21", "!")
+            .replace("%27", "'")
+            .replace("%28", "(")
+            .replace("%29", ")")
+
+    private fun httpsify(url: String): String =
+        if (url.contains("://")) url else "https://$url"
+
+    private fun sourceSupported(source: RemoteSourceData): Boolean {
+        val sv = source.supportedVersions
+        if (isJsFalsy(sv)) return true
+        val value = sv ?: return true
+        val constraints: List<JsonElement> = if (value is JsonArray) {
+            value
+        } else {
+            jsString(value).split('&').map { JsonPrimitive(it) }
+        }
+        return constraints.all { versionSatisfies(COMPAT_VERSION, jsString(it)) }
+    }
+
+    /** JS-проверка `!sv` для значений из JSON. */
+    private fun isJsFalsy(element: JsonElement?): Boolean = when (element) {
+        null, JsonNull -> true
+        is JsonPrimitive -> when {
+            element.isString -> element.content.isEmpty()
+            element.content == "false" -> true
+            element.content == "true" -> false
+            else -> element.content.toDoubleOrNull() == 0.0
+        }
+        else -> false
+    }
+
+    /** `String(value)` из JS для JSON-элементов (числа, строки, массивы, объекты). */
+    private fun jsString(element: JsonElement): String = when (element) {
+        is JsonNull -> "null"
+        is JsonPrimitive -> jsPrimitiveString(element)
+        is JsonArray -> element.joinToString(",") { if (it is JsonNull) "" else jsString(it) }
+        is JsonObject -> "[object Object]"
+    }
+
+    private fun jsPrimitiveString(element: JsonPrimitive): String {
+        if (element.isString) return element.content
+        return when (element.content) {
+            "true", "false" -> element.content
+            else -> {
+                val number = element.content.toDoubleOrNull() ?: return element.content
+                if (number.isFinite() && number == kotlin.math.floor(number) &&
+                    kotlin.math.abs(number) < 1e21
+                ) {
+                    number.toLong().toString()
+                } else {
+                    element.content
+                }
+            }
+        }
+    }
+
+    private fun compareVersions(a: String, b: String): Int {
+        val pa = a.split('.').map { it.toLongOrNull() ?: 0L }
+        val pb = b.split('.').map { it.toLongOrNull() ?: 0L }
+        for (i in 0 until maxOf(pa.size, pb.size)) {
+            val na = pa.getOrElse(i) { 0L }
+            val nb = pb.getOrElse(i) { 0L }
+            if (na != nb) return if (na < nb) -1 else 1
+        }
+        return 0
+    }
+
+    /** Семантика versionSatisfies из inject.js; невалидное ограничение = `>= 0.0.0`. */
+    private fun versionSatisfies(actual: String, constraint: String): Boolean {
+        val match = VERSION_CONSTRAINT.matchEntire(constraint.trim())
+        val op = match?.groupValues?.get(1)?.ifEmpty { null } ?: ">="
+        val version = match?.groupValues?.get(2) ?: "0.0.0"
+        val cmp = compareVersions(actual, version)
+        return when (op) {
+            ">" -> cmp > 0
+            ">=" -> cmp >= 0
+            "<" -> cmp < 0
+            "<=" -> cmp <= 0
+            "=" -> cmp == 0
+            "!=" -> cmp != 0
+            "^", "~" -> {
+                if (cmp < 0) return false
+                val parts = version.split('.').map { it.toLongOrNull() ?: 0L }
+                val major = parts.getOrElse(0) { 0L }
+                val minor = parts.getOrElse(1) { 0L }
+                val patch = parts.getOrElse(2) { 0L }
+                val upper = if (op == "^") {
+                    when {
+                        major > 0 || parts.size == 1 -> "${major + 1}.0.0"
+                        minor > 0 || parts.size == 2 -> "0.${minor + 1}.0"
+                        else -> "0.0.${patch + 1}"
+                    }
+                } else {
+                    if (parts.size == 1) "${major + 1}.0.0" else "${major}.${minor + 1}.0"
+                }
+                compareVersions(actual, upper) < 0
+            }
+            else -> false
+        }
+    }
+
+    /** Число (не строка) из JSON-значения durationMs; иначе null. */
+    private fun JsonElement?.durationMsOrNull(): Long? {
+        val primitive = this as? JsonPrimitive ?: return null
+        if (primitive is JsonNull || primitive.isString) return null
+        val number = primitive.content.toDoubleOrNull() ?: return null
+        return if (number.isFinite()) number.toLong() else null
     }
 
     // ── Подмена аудио ───────────────────────────────────────────────────
@@ -177,11 +497,11 @@ class FckCensorEngine(
         data class Url(val url: String, val remote: Boolean) : AudioReplacement
     }
 
-    private fun localRecord(trackId: Long): LocalTrackRecord? =
+    private fun localRecord(trackId: String): LocalTrackRecord? =
         _tables.value.tracks.firstOrNull { it.id == trackId.toString() }
 
     /** file:// URL локального файла-замены или null. */
-    fun localFileUrl(trackId: Long): String? {
+    fun localFileUrl(trackId: String): String? {
         if (!localEnabled || !bypassEnabled) return null
         val record = localRecord(trackId) ?: return null
         val name = record.fileName ?: return null
@@ -189,65 +509,15 @@ class FckCensorEngine(
         return if (file.exists()) file.toURI().toString() else null
     }
 
-    fun hasLocalReplacement(trackId: Long): Boolean = localRecord(trackId)?.hasAudio == true
+    fun hasLocalReplacement(trackId: String): Boolean = localRecord(trackId)?.hasAudio == true
 
-    fun hasException(trackId: Long): Boolean = localRecord(trackId)?.hasAudio?.not() ?: false
+    fun hasException(trackId: String): Boolean = localRecord(trackId)?.hasAudio?.not() ?: false
 
-    fun remotePriority(trackId: Long): Boolean = localRecord(trackId)?.remoteFirst ?: false
+    fun remotePriority(trackId: String): Boolean = localRecord(trackId)?.remoteFirst ?: false
 
-    private fun remoteUrl(trackId: Long): String? {
+    private fun remoteUrl(trackId: String): String? {
         if (!remoteEnabled || !bypassEnabled) return null
-        val list = remote ?: return null
-        val id = trackId.toString()
-        for (source in list.sources) {
-            for (storage in source.tracksStorages) {
-                val template = storage.urlTemplate
-
-                // Явная запись: {id: url | {url, durationMs} | number}.
-                val explicit = storage.tracks[id]
-                if (explicit != null) {
-                    val url = explicit.scalarOrField("url")
-                    val index = url?.toLongOrNull()
-                    val resolved = when {
-                        url != null && url.startsWith("http") -> url
-                        index != null && template != null -> template.replace("%%", index.toString())
-                        else -> null
-                    }
-                    if (resolved != null) return withScheme(resolved)
-                }
-
-                // Иначе трек известен по id: подставляем его в шаблон.
-                val known = storage.trackIds.any { it.scalarOrField("id", "trackId") == id }
-                if (known && template != null) return withScheme(template.replace("%%", id))
-            }
-        }
-        return null
-    }
-
-    /**
-     * В списке подмен шаблоны приходят без схемы (`raw.githubusercontent.com/…`),
-     * десктопный аддон добавляет https сам (`httpsify`).
-     */
-    private fun withScheme(url: String): String =
-        if (url.contains("://")) url else "https://$url"
-
-    /** Строка из скалярного элемента или поля объекта. */
-    private fun JsonElement.scalarOrField(vararg names: String): String? {
-        return when (this) {
-            is JsonObject -> {
-                for (name in names) {
-                    val value = this[name] ?: continue
-                    if (value is JsonPrimitive) {
-                        val text = value.content.takeIf { it.isNotBlank() }
-                        if (text != null) return text
-                    }
-                }
-                null
-            }
-
-            is JsonPrimitive -> content.takeIf { it.isNotBlank() }
-            else -> null
-        }
+        return remoteAudio[trackId.toString()]?.url
     }
 
     /**
@@ -257,7 +527,7 @@ class FckCensorEngine(
      * В офлайне локальный файл имеет приоритет независимо от настройки:
      * удалённая подмена всё равно не загрузится без сети.
      */
-    fun audioReplacement(trackId: Long, track: Track? = null, offline: Boolean = false): AudioReplacement {
+    fun audioReplacement(trackId: String, track: Track? = null, offline: Boolean = false): AudioReplacement {
         if (hasException(trackId)) return AudioReplacement.None
 
         val local = localFileUrl(trackId)
@@ -285,22 +555,16 @@ class FckCensorEngine(
 
     // ── Подмена метаданных ──────────────────────────────────────────────
 
-    private fun remoteTrackSpoof(trackId: Long): RemoteTrackSpoof? {
-        val list = remote ?: return null
-        return list.sources.firstNotNullOfOrNull { it.tracks[trackId.toString()] }
-    }
+    private fun remoteTrackSpoof(trackId: String): RemoteTrackSpoof? =
+        remoteTracks[trackId.toString()]
 
-    private fun remoteAlbumSpoof(albumId: Long): RemoteAlbumSpoof? {
-        val list = remote ?: return null
-        return list.sources.firstNotNullOfOrNull { it.albums[albumId.toString()] }
-    }
+    private fun remoteAlbumSpoof(albumId: Long): RemoteAlbumSpoof? =
+        remoteAlbums[albumId.toString()]
 
-    private fun remoteArtistSpoof(artistId: Long): RemoteArtistSpoof? {
-        val list = remote ?: return null
-        return list.sources.firstNotNullOfOrNull { it.artists[artistId.toString()] }
-    }
+    private fun remoteArtistSpoof(artistId: Long): RemoteArtistSpoof? =
+        remoteArtists[artistId.toString()]
 
-    private fun localTrackSpoof(trackId: Long): LocalTrackSpoof? =
+    private fun localTrackSpoof(trackId: String): LocalTrackSpoof? =
         _tables.value.track_spoofs[trackId.toString()]
 
     private fun localAlbumSpoof(albumId: Long): LocalAlbumSpoof? =
@@ -390,21 +654,21 @@ class FckCensorEngine(
         return if (result == track) null else result
     }
 
-    fun hasSpoof(trackId: Long): Boolean =
+    fun hasSpoof(trackId: String): Boolean =
         _tables.value.track_spoofs[trackId.toString()]?.hasReplacement == true ||
             remoteTrackSpoof(trackId) != null
 
     /** Есть ли у трека хоть какая-то локальная подмена (аудио, название, обложка). */
-    fun hasAnyLocalReplacement(trackId: Long): Boolean =
+    fun hasAnyLocalReplacement(trackId: String): Boolean =
         localRecord(trackId)?.hasAudio == true ||
             _tables.value.track_spoofs[trackId.toString()]?.hasReplacement == true
 
-    fun localSpoof(trackId: Long): LocalTrackSpoof? =
+    fun localSpoof(trackId: String): LocalTrackSpoof? =
         _tables.value.track_spoofs[trackId.toString()]
 
-    fun localAudioRecord(trackId: Long): LocalTrackRecord? = localRecord(trackId)
+    fun localAudioRecord(trackId: String): LocalTrackRecord? = localRecord(trackId)
 
-    fun hasPlayerReplacement(trackId: Long): Boolean {
+    fun hasPlayerReplacement(trackId: String): Boolean {
         if (cachedReplacementVersion != replacementCacheVersion) {
             playerReplacementCache.clear()
             cachedReplacementVersion = replacementCacheVersion
@@ -419,7 +683,7 @@ class FckCensorEngine(
      * или удалённая ссылка). Нужно, чтобы при ошибке воспроизведения не откатиться
      * на оригинальную (зацензуренную) версию, когда подмена недоступна.
      */
-    fun hasConfiguredAudioReplacement(trackId: Long, track: Track? = null): Boolean {
+    fun hasConfiguredAudioReplacement(trackId: String, track: Track? = null): Boolean {
         if (hasException(trackId)) return false
         if (track != null && desktopAudioReplacement(track) != null) return true
         if (localFileUrl(trackId) != null) return true
@@ -429,7 +693,7 @@ class FckCensorEngine(
     // ── Управление локальными записями ──────────────────────────────────
 
     /** Сохраняет файл как локальную замену аудио трека. */
-    suspend fun setLocalAudio(trackId: Long, source: File, remoteFirst: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun setLocalAudio(trackId: String, source: File, remoteFirst: Boolean) = withContext(Dispatchers.IO) {
         val recordId = trackId.toString()
         val target = File(SettingsStore.replacementsDir(context), "$recordId.${source.extension.ifBlank { "mp3" }}")
         if (source.absolutePath != target.absolutePath) {
@@ -449,7 +713,7 @@ class FckCensorEngine(
     }
 
     /** Сохраняет изображение как локальную замену обложки трека. Возвращает URI файла. */
-    suspend fun setLocalCover(trackId: Long, source: File, original: Track? = null): String? = withContext(Dispatchers.IO) {
+    suspend fun setLocalCover(trackId: String, source: File, original: Track? = null): String? = withContext(Dispatchers.IO) {
         val recordId = trackId.toString()
         val ext = source.extension.ifBlank { "jpg" }
         val target = File(SettingsStore.replacementsDir(context), "$recordId.cover.$ext")
@@ -476,7 +740,7 @@ class FckCensorEngine(
     }
 
     /** Заменяет название трека (для любого трека, не только удалённого). */
-    suspend fun setLocalTitle(trackId: Long, title: String, original: Track? = null) = withContext(Dispatchers.IO) {
+    suspend fun setLocalTitle(trackId: String, title: String, original: Track? = null) = withContext(Dispatchers.IO) {
         val trimmed = title.trim()
         if (trimmed.isEmpty()) {
             clearLocalTitle(trackId)
@@ -498,7 +762,7 @@ class FckCensorEngine(
     }
 
     /** Убирает замену названия, оставляя остальные подмены. */
-    suspend fun clearLocalTitle(trackId: Long) = withContext(Dispatchers.IO) {
+    suspend fun clearLocalTitle(trackId: String) = withContext(Dispatchers.IO) {
         val recordId = trackId.toString()
         val current = _tables.value.track_spoofs[recordId] ?: return@withContext
         val updated = current.copy(title = null)
@@ -506,7 +770,7 @@ class FckCensorEngine(
     }
 
     /** Убирает замену обложки и удаляет её файл. */
-    suspend fun clearLocalCover(trackId: Long) = withContext(Dispatchers.IO) {
+    suspend fun clearLocalCover(trackId: String) = withContext(Dispatchers.IO) {
         val recordId = trackId.toString()
         val current = _tables.value.track_spoofs[recordId] ?: return@withContext
         deleteReplacementFile(current.coverUri)
@@ -515,7 +779,7 @@ class FckCensorEngine(
     }
 
     /** Полностью убирает аудио/название/обложку трека, сохраняя исходные значения. */
-    suspend fun removeAllLocal(trackId: Long) = withContext(Dispatchers.IO) {
+    suspend fun removeAllLocal(trackId: String) = withContext(Dispatchers.IO) {
         val recordId = trackId.toString()
         localRecord(trackId)?.fileName?.let { name ->
             runCatching { File(SettingsStore.replacementsDir(context), name).delete() }
@@ -566,10 +830,10 @@ class FckCensorEngine(
     }
 
     /** Отключает все подмены для трека (эквивалент исключения в десктопе). */
-    suspend fun setException(trackId: Long) = setLocalRecord(LocalTrackRecord(id = trackId.toString(), fileName = null))
+    suspend fun setException(trackId: String) = setLocalRecord(LocalTrackRecord(id = trackId.toString(), fileName = null))
 
     /** Удаляет запись о подмене для трека. */
-    suspend fun removeRecord(trackId: Long) = withContext(Dispatchers.IO) {
+    suspend fun removeRecord(trackId: String) = withContext(Dispatchers.IO) {
         val existing = localRecord(trackId) ?: return@withContext
         val records = _tables.value.tracks.filterNot { it.id == trackId.toString() }.toMutableList()
         existing?.let { current ->
@@ -580,7 +844,7 @@ class FckCensorEngine(
         setTables(_tables.value.copy(tracks = records))
     }
 
-    suspend fun setPriority(trackId: Long, remoteFirst: Boolean) = withContext(Dispatchers.IO) {
+    suspend fun setPriority(trackId: String, remoteFirst: Boolean) = withContext(Dispatchers.IO) {
         val record = localRecord(trackId) ?: return@withContext
         setTables(
             _tables.value.copy(
@@ -593,7 +857,7 @@ class FckCensorEngine(
 
     private suspend fun setLocalRecord(record: LocalTrackRecord?) = withContext(Dispatchers.IO) {
         val id = record?.id ?: return@withContext
-        val existing = localRecord(id.toLongOrNull() ?: return@withContext)
+        val existing = localRecord(id) ?: return@withContext
         val records = _tables.value.tracks.filterNot { it.id == id }.toMutableList()
         existing?.let { current ->
             // Старый файл удаляем, если запись больше не ссылается на него.
@@ -1286,9 +1550,19 @@ class FckCensorEngine(
     companion object {
         private const val TAG = "FckCensor"
 
-        /** Список автоматических подмен: тот же источник, что у десктопного аддона. */
+        /** Версия аддона, формат данных которого понимаем (supportedVersions). */
+        private const val COMPAT_VERSION = "2.0.0"
+
+        private val VERSION_CONSTRAINT =
+            Regex("""^(>=|<=|!=|[><=^~])?\s*(\d+(?:\.\d+)*)$""")
+
+        /** Список автоматических подмен: база Hazzz895 (как было раньше). */
         const val REMOTE_LIST_URL =
             "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json"
+
+        /** Дополнительный список F_ckCensor (fcensor-data/FkCensorData). */
+        const val FK_REMOTE_LIST_URL =
+            "https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json"
     }
 }
 

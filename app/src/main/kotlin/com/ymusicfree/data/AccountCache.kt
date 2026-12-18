@@ -1,10 +1,12 @@
 package com.ymusicfree.data
 
 import android.content.Context
+import com.ymusicfree.data.model.FlexibleTrackIdListSerializer
 import com.ymusicfree.data.model.HistoryDay
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.Track
+import com.ymusicfree.data.model.FlexibleTrackIdSerializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
@@ -27,7 +29,8 @@ data class CachedAccount(
 data class QueueSnapshot(
     val tracks: List<Track> = emptyList(),
     /** Порядок id до перемешивания — чтобы выключение shuffle восстановило плейлист. */
-    val originalIds: List<Long> = emptyList(),
+    @Serializable(with = FlexibleTrackIdListSerializer::class)
+    val originalIds: List<String> = emptyList(),
     val source: QueueSource = QueueSource(),
     val index: Int = 0,
     val positionMs: Long = 0L,
@@ -83,11 +86,11 @@ class AccountCache(context: Context) {
     suspend fun saveAccount(uid: Long, name: String? = null) =
         write(accountFile, CachedAccount(uid, name), CachedAccount.serializer())
 
-    suspend fun likedIds(): List<Long> =
-        read(likedIdsFile, ListSerializer(Long.serializer())) ?: emptyList()
+    suspend fun likedIds(): List<String> =
+        read(likedIdsFile, ListSerializer(FlexibleTrackIdSerializer)) ?: emptyList()
 
-    suspend fun saveLikedIds(ids: List<Long>) =
-        write(likedIdsFile, ids, ListSerializer(Long.serializer()))
+    suspend fun saveLikedIds(ids: List<String>) =
+        write(likedIdsFile, ids, ListSerializer(FlexibleTrackIdSerializer))
 
     suspend fun likedTracks(): List<Track> =
         read(likedTracksFile, ListSerializer(Track.serializer())) ?: emptyList()
@@ -98,17 +101,17 @@ class AccountCache(context: Context) {
     /** Добавляет/обновляет треки, сохраняя порядок уже известных. */
     suspend fun mergeLikedTracks(tracks: List<Track>) {
         if (tracks.isEmpty()) return
-        val merged = LinkedHashMap<Long, Track>()
+        val merged = LinkedHashMap<String, Track>()
         likedTracks().forEach { merged[it.id] = it }
         tracks.forEach { merged[it.id] = it }
         saveLikedTracks(merged.values.toList())
     }
 
-    suspend fun dislikedIds(): List<Long> =
-        read(dislikedIdsFile, ListSerializer(Long.serializer())) ?: emptyList()
+    suspend fun dislikedIds(): List<String> =
+        read(dislikedIdsFile, ListSerializer(FlexibleTrackIdSerializer)) ?: emptyList()
 
-    suspend fun saveDislikedIds(ids: List<Long>) =
-        write(dislikedIdsFile, ids, ListSerializer(Long.serializer()))
+    suspend fun saveDislikedIds(ids: List<String>) =
+        write(dislikedIdsFile, ids, ListSerializer(FlexibleTrackIdSerializer))
 
     suspend fun dislikedTracks(): List<Track> =
         read(dislikedTracksFile, ListSerializer(Track.serializer())) ?: emptyList()
@@ -119,7 +122,7 @@ class AccountCache(context: Context) {
     /** Добавляет/обновляет дизлайкнутые треки, сохраняя порядок уже известных. */
     suspend fun mergeDislikedTracks(tracks: List<Track>) {
         if (tracks.isEmpty()) return
-        val merged = LinkedHashMap<Long, Track>()
+        val merged = LinkedHashMap<String, Track>()
         dislikedTracks().forEach { merged[it.id] = it }
         tracks.forEach { merged[it.id] = it }
         saveDislikedTracks(merged.values.toList())

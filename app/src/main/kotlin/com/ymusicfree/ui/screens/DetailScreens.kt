@@ -75,7 +75,7 @@ fun DetailScreen(
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    var replaceTrackId: Long? = null
+    var replaceTrackId: String? = null
 
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
         uri ?: return@rememberLauncherForActivityResult
@@ -145,7 +145,7 @@ fun DetailScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (detail.coverUri != null) {
                         CoverArt(
-                            track = Track(id = 0, title = detail.title, coverUri = detail.coverUri),
+                            track = Track(id = "", title = detail.title, coverUri = detail.coverUri),
                             boxSize = 120.dp,
                             corner = 20.dp,
                         )

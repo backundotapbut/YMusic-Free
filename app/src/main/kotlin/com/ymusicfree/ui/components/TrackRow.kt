@@ -293,7 +293,7 @@ fun ArtistRow(
     ) {
         CoverArt(
             track = Track(
-                id = name.hashCode().toLong(),
+                id = name.hashCode().toString(),
                 title = name,
                 coverUri = coverUri,
             ),
@@ -339,7 +339,7 @@ fun AlbumRow(
     ) {
         CoverArt(
             track = Track(
-                id = title.hashCode().toLong(),
+                id = title.hashCode().toString(),
                 title = title,
                 coverUri = coverUri,
             ),

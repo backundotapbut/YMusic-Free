@@ -57,8 +57,8 @@ fun MiniPlayer(
     onDownload: () -> Unit = {},
     onSeek: (Long) -> Unit = {},
     modifier: Modifier = Modifier,
-    downloadsInProgress: Set<Long> = emptySet(),
-    downloadProgress: Map<Long, Float> = emptyMap(),
+    downloadsInProgress: Set<String> = emptySet(),
+    downloadProgress: Map<String, Float> = emptyMap(),
     isDownloaded: Boolean = false,
 ) {
     Column(

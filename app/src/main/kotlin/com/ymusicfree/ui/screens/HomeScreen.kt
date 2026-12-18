@@ -86,7 +86,7 @@ fun HomeScreen(
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
-    var replaceTrackId: Long? = null
+    var replaceTrackId: String? = null
 
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
         uri ?: return@rememberLauncherForActivityResult
@@ -168,7 +168,9 @@ fun HomeScreen(
                     text = message,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(vertical = 6.dp),
+                    modifier = Modifier
+                        .padding(vertical = 6.dp)
+                        .clickable { viewModel.clearError() },
                 )
             }
         }
@@ -194,7 +196,7 @@ fun HomeScreen(
                     size = waveSize,
                     reduceMotion = settings.reduceMotion,
                     active = waveVisible,
-                    trackId = current?.id ?: 0L,
+                    trackId = current?.id ?: "",
                     modifier = Modifier
                         .width(waveHeroSize)
                         .height(waveHeroSize)

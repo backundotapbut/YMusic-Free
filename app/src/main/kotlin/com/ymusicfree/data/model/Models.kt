@@ -1,9 +1,41 @@
 package com.ymusicfree.data.model
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+
+/**
+ * id трека в API бывает числом (каталог) или UUID-строкой (UGC).
+ * Старые кэши содержат числа, поэтому читаем оба варианта, а пишем всегда строку.
+ */
+object FlexibleTrackIdSerializer : KSerializer<String> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("FlexibleTrackId", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): String {
+        val jsonDecoder = decoder as? JsonDecoder ?: return decoder.decodeString()
+        return jsonDecoder.decodeJsonElement().jsonPrimitive.contentOrNull ?: ""
+    }
+
+    override fun serialize(encoder: Encoder, value: String) {
+        encoder.encodeString(value)
+    }
+}
+
+/** Список id треков: старые кэши с числами читаются, новые пишутся строками. */
+object FlexibleTrackIdListSerializer : KSerializer<List<String>> by
+    ListSerializer(FlexibleTrackIdSerializer)
 
 /** Минимальная модель трека: ровно те поля, которые использует UI. */
 @Serializable
@@ -67,7 +99,8 @@ data class DerivedColors(
 
 @Serializable
 data class Track(
-    val id: Long = 0,
+    @Serializable(with = FlexibleTrackIdSerializer::class)
+    val id: String = "",
     val title: String = "",
     val available: Boolean = true,
     val durationMs: Long = 0,
@@ -88,6 +121,14 @@ data class Track(
 
     val durationSec: Int
         get() = (durationMs / 1000).toInt()
+
+    /**
+     * Своя загрузка (UGC). У таких треков UUID вместо числового id и нет
+     * страниц альбома/исполнителя в каталоге, поэтому ссылки на них в меню
+     * показывать нельзя.
+     */
+    val isUgc: Boolean
+        get() = trackSource.equals("UGC", ignoreCase = true) || id.toLongOrNull() == null
 
     val album: Album?
         get() = albums.firstOrNull()
@@ -169,7 +210,8 @@ data class Playlist(
 /** Ссылка на трек в истории: id и альбом, пока сервер не отдал полную модель. */
 @Serializable
 data class HistoryTrackRef(
-    val trackId: Long = 0,
+    @Serializable(with = FlexibleTrackIdSerializer::class)
+    val trackId: String = "",
     val albumId: Long? = null,
     val track: Track? = null,
 )
@@ -226,7 +268,8 @@ data class PlaylistsResponse(val result: List<Playlist> = emptyList())
 
 @Serializable
 data class SearchTracks(
-    val id: Long = 0,
+    @Serializable(with = FlexibleTrackIdSerializer::class)
+    val id: String = "",
     val title: String = "",
     val available: Boolean = true,
     val durationMs: Long = 0,

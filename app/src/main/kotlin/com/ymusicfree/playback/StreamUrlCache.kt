@@ -12,7 +12,7 @@ import java.io.File
 
 @Serializable
 data class CachedStreamUrl(
-    val trackId: Long,
+    val trackId: String,
     val url: String,
     val quality: String,
     val cachedAt: Long,
@@ -27,9 +27,9 @@ class StreamUrlCache(private val context: Context, private val maxAgeMillis: Lon
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val dir: File = File(context.filesDir, "stream_urls").apply { mkdirs() }
 
-    private fun fileFor(trackId: Long): File = File(dir, "$trackId.json")
+    private fun fileFor(trackId: String): File = File(dir, "$trackId.json")
 
-    suspend fun get(trackId: Long, quality: String): String? = withContext(Dispatchers.IO) {
+    suspend fun get(trackId: String, quality: String): String? = withContext(Dispatchers.IO) {
         val file = fileFor(trackId)
         if (!file.exists()) return@withContext null
         runCatching {
@@ -40,7 +40,7 @@ class StreamUrlCache(private val context: Context, private val maxAgeMillis: Lon
         }.getOrNull()
     }
 
-    suspend fun put(trackId: Long, quality: String, url: String) = withContext(Dispatchers.IO) {
+    suspend fun put(trackId: String, quality: String, url: String) = withContext(Dispatchers.IO) {
         val cached = CachedStreamUrl(
             trackId = trackId,
             url = url,
@@ -50,7 +50,7 @@ class StreamUrlCache(private val context: Context, private val maxAgeMillis: Lon
         fileFor(trackId).writeText(json.encodeToString(cached))
     }
 
-    suspend fun remove(trackId: Long) = withContext(Dispatchers.IO) {
+    suspend fun remove(trackId: String) = withContext(Dispatchers.IO) {
         fileFor(trackId).delete()
     }
 }

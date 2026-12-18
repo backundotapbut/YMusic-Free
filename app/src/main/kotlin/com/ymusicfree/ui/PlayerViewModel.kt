@@ -127,8 +127,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val isLoading: StateFlow<Boolean> = music.isLoading
     val isOffline: StateFlow<Boolean> = music.realOffline
     val manualOffline: StateFlow<Boolean> = music.manualOffline
-    val likedIds: StateFlow<Set<Long>> = music.likedIds
-    val dislikedIds: StateFlow<Set<Long>> = music.dislikedIds
+    val likedIds: StateFlow<Set<String>> = music.likedIds
+    val dislikedIds: StateFlow<Set<String>> = music.dislikedIds
     val lyrics: StateFlow<Lyrics?> = music.lyrics
     val lyricsLoading: StateFlow<Boolean> = music.lyricsLoading
     val error: StateFlow<String?> = music.error
@@ -199,19 +199,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val downloads: StateFlow<List<DownloadedTrack>> = _downloads.asStateFlow()
 
     /** id скачанных треков: UI подписывается на множество и обновляет иконки сам. */
-    val downloadedIds: StateFlow<Set<Long>> = _downloads
+    val downloadedIds: StateFlow<Set<String>> = _downloads
         .map { list -> list.mapTo(HashSet(list.size)) { it.id } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
     private val _downloadsSize = MutableStateFlow(0L)
     val downloadsSize: StateFlow<Long> = _downloadsSize.asStateFlow()
 
-    private val _downloadProgress = MutableStateFlow<Map<Long, Float>>(emptyMap())
-    val downloadProgress: StateFlow<Map<Long, Float>> = _downloadProgress.asStateFlow()
+    private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress.asStateFlow()
     private var lastProgressMirrorAt = 0L
 
-    private val _downloadsInProgress = MutableStateFlow<Set<Long>>(emptySet())
-    val downloadsInProgress: StateFlow<Set<Long>> = _downloadsInProgress.asStateFlow()
+    private val _downloadsInProgress = MutableStateFlow<Set<String>>(emptySet())
+    val downloadsInProgress: StateFlow<Set<String>> = _downloadsInProgress.asStateFlow()
 
     private val _fullscreen = MutableStateFlow(false)
     val fullscreen: StateFlow<Boolean> = _fullscreen.asStateFlow()
@@ -262,7 +262,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _detail,
         container.downloads.tracks,
     ) { values ->
-        val map = LinkedHashMap<Long, Track>()
+        val map = LinkedHashMap<String, Track>()
         fun add(list: List<Track>) {
             for (track in list) map.putIfAbsent(track.id, track)
         }
@@ -296,15 +296,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         ids += tables.track_spoofs.filterValues { it.hasReplacement }.keys
         ids += tables.tracks.map { it.id }
         ids.mapNotNull { idText ->
-            val id = idText.toLongOrNull() ?: return@mapNotNull null
             val spoof = tables.track_spoofs[idText]
             val record = tables.tracks.firstOrNull { it.id == idText }
             val hasAudio = record?.hasAudio == true
             val hasException = record != null && !record.hasAudio
             if (!hasAudio && !hasException && spoof?.hasReplacement != true) return@mapNotNull null
-            val base = catalog[id] ?: Track(
-                id = id,
-                title = spoof?.originalTitle ?: spoof?.title ?: "Трек $id",
+            val base = catalog[idText] ?: Track(
+                id = idText,
+                title = spoof?.originalTitle ?: spoof?.title ?: "Трек $idText",
                 artists = spoof?.originalArtists ?: spoof?.artists ?: emptyList(),
                 coverUri = spoof?.originalCoverUri ?: spoof?.coverUri,
                 available = true,
@@ -318,7 +317,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 remotePriority = record?.remoteFirst == true,
                 originalTitle = spoof?.originalTitle,
                 originalCoverUri = spoof?.originalCoverUri,
-                unknown = catalog[id] == null,
+                unknown = catalog[idText] == null,
             )
         }.sortedBy { it.track.title.lowercase() }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -330,9 +329,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** Фоновая задача подгрузки обложек для плейлистов без собственной обложки. */
     private var coverFetchJob: Job? = null
     /** Упорядоченный список id лайков/дизлайков и сколько из них уже показано. */
-    private var likedIdsOrdered: List<Long> = emptyList()
+    private var likedIdsOrdered: List<String> = emptyList()
     private var likedLoadedCount = 0
-    private var dislikedIdsOrdered: List<Long> = emptyList()
+    private var dislikedIdsOrdered: List<String> = emptyList()
     private var dislikedLoadedCount = 0
 
     init {
@@ -586,7 +585,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * первому id, а не берём `firstOrNull()` из кэша. Если самого нового
      * трека в кэше ещё нет — догружаем его с сервера.
      */
-    private suspend fun resolveLikedCover(uid: Long, likedIds: List<Long>): String? {
+    private suspend fun resolveLikedCover(uid: Long, likedIds: List<String>): String? {
         val newestId = likedIds.firstOrNull()
         val cached = container.cache.likedTracks()
         if (newestId != null) {
@@ -1467,29 +1466,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playTrackOriginal(track: Track) = viewModelScope.launch { music.playTrackOriginal(track) }
 
     /** Заменяет аудио трека на локальный файл (для удалённых с Яндекса треков). */
-    fun replaceTrackAudio(trackId: Long, source: File, remoteFirst: Boolean) = viewModelScope.launch {
+    fun replaceTrackAudio(trackId: String, source: File, remoteFirst: Boolean) = viewModelScope.launch {
         music.replaceTrackAudio(trackId, source, remoteFirst)
         refreshLocalTrack(trackId)
     }
 
     /** Заменяет обложку трека на локальный файл. */
-    fun replaceTrackCover(trackId: Long, source: File) = viewModelScope.launch {
+    fun replaceTrackCover(trackId: String, source: File) = viewModelScope.launch {
         music.replaceTrackCover(trackId, source, findTrack(trackId))
         refreshLocalTrack(trackId)
     }
 
     /** Заменяет название трека (для любого трека). */
-    fun replaceTrackTitle(trackId: Long, title: String) = viewModelScope.launch {
+    fun replaceTrackTitle(trackId: String, title: String) = viewModelScope.launch {
         music.replaceTrackTitle(trackId, title, findTrack(trackId))
         refreshLocalTrack(trackId)
     }
 
-    fun clearTrackTitle(trackId: Long) = viewModelScope.launch {
+    fun clearTrackTitle(trackId: String) = viewModelScope.launch {
         music.clearTrackTitle(trackId)
         refreshLocalTrack(trackId)
     }
 
-    fun clearTrackCover(trackId: Long) = viewModelScope.launch {
+    fun clearTrackCover(trackId: String) = viewModelScope.launch {
         music.clearTrackCover(trackId)
         refreshLocalTrack(trackId)
     }
@@ -1500,7 +1499,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * Применяем полный спуф заново: так одновременно обновляются название,
      * обложка, доступность и индикатор аудио-подмены.
      */
-    private fun refreshLocalTrack(trackId: Long) {
+    private fun refreshLocalTrack(trackId: String) {
         fun update(track: Track): Track =
             if (track.id != trackId) track else music.spoofed(track)
 
@@ -1521,7 +1520,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Ищет трек во всех загруженных списках (для сохранения исходных метаданных). */
-    private fun findTrack(trackId: Long): Track? =
+    private fun findTrack(trackId: String): Track? =
         _menuTrack.value?.takeIf { it.id == trackId }
             ?: _infoTrack.value?.takeIf { it.id == trackId }
             ?: music.currentTrack.value?.takeIf { it.id == trackId }
@@ -1534,7 +1533,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             ?: _detail.value.tracks.firstOrNull { it.id == trackId }
 
     /** Удаляет все подмены для трека. */
-    fun removeTrackReplacement(trackId: Long) = viewModelScope.launch {
+    fun removeTrackReplacement(trackId: String) = viewModelScope.launch {
         music.removeTrackReplacement(trackId)
         refreshLocalTrack(trackId)
         _banner.value = "подмена удалена"
@@ -1720,7 +1719,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _banner.value = if (file != null) "трек скачан" else "не удалось скачать трек"
     }
 
-    fun deleteDownload(trackId: Long) = viewModelScope.launch {
+    fun deleteDownload(trackId: String) = viewModelScope.launch {
         container.downloads.delete(trackId)
         _downloadsSize.value = container.downloads.totalSizeBytes()
     }
@@ -1896,36 +1895,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         it[androidx.datastore.preferences.core.intPreferencesKey("seek_step")] = seconds.coerceIn(5, 60)
     }
 
+    fun setPlaylistSearchDebounce(millis: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("playlist_search_debounce_ms")] =
+            millis.coerceIn(0, 1000)
+    }
+
     fun setKeepScreenOn(enabled: Boolean) = updateSettings {
         it[androidx.datastore.preferences.core.booleanPreferencesKey("keep_screen_on")] = enabled
     }
 
     // ── FckCensor: локальные подмены ───────────────────────────────────
 
-    fun hasPlayerReplacement(trackId: Long): Boolean =
+    fun hasPlayerReplacement(trackId: String): Boolean =
         container.censor.hasPlayerReplacement(trackId)
 
-    fun hasException(trackId: Long): Boolean = container.censor.hasException(trackId)
+    fun hasException(trackId: String): Boolean = container.censor.hasException(trackId)
 
-    fun localReplacementPriority(trackId: Long): Boolean =
+    fun localReplacementPriority(trackId: String): Boolean =
         container.censor.remotePriority(trackId)
 
-    fun setLocalAudio(trackId: Long, file: java.io.File, remoteFirst: Boolean) = viewModelScope.launch {
+    fun setLocalAudio(trackId: String, file: java.io.File, remoteFirst: Boolean) = viewModelScope.launch {
         container.censor.setLocalAudio(trackId, file, remoteFirst)
         _banner.value = "локальная подмена сохранена"
     }
 
-    fun setException(trackId: Long) = viewModelScope.launch {
+    fun setException(trackId: String) = viewModelScope.launch {
         container.censor.setException(trackId)
         _banner.value = "подмены для трека отключены"
     }
 
-    fun removeReplacement(trackId: Long) = viewModelScope.launch {
+    fun removeReplacement(trackId: String) = viewModelScope.launch {
         container.censor.removeRecord(trackId)
         _banner.value = "подмена удалена"
     }
 
-    fun togglePriority(trackId: Long) = viewModelScope.launch {
+    fun togglePriority(trackId: String) = viewModelScope.launch {
         container.censor.setPriority(trackId, !container.censor.remotePriority(trackId))
     }
 
@@ -2103,7 +2107,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // ── Волна ───────────────────────────────────────────────────────────
 
-    fun playWaveFromTrack(trackId: Long, trackTitle: String, coverUri: String?) =
+    fun playWaveFromTrack(trackId: String, trackTitle: String, coverUri: String?) =
         viewModelScope.launch { music.startWaveFromTrack(trackId, trackTitle, coverUri) }
 
     fun playWaveFromPlaylist(kind: Long) = viewModelScope.launch {
@@ -2113,8 +2117,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val cover = detail.coverUri ?: detail.tracks.firstNotNullOfOrNull { it.track?.cover }
         music.startWaveFromPlaylist(kind, ownerUid, detail.title, cover)
     }
-
-    fun sendLyricsOpened(trackId: Long) = music.sendLyricsOpened(trackId)
 
     // ── Настройки ───────────────────────────────────────────────────────
 

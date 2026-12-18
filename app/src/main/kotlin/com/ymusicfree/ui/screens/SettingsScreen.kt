@@ -309,6 +309,30 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         }
 
         SectionGap()
+        SectionTitle("Поиск")
+        SettingsCard {
+            SliderRow(
+                title = "Задержка поиска в плейлисте",
+                valueText = if (settings.playlistSearchDebounceMs == 0) {
+                    "Без задержки"
+                } else {
+                    "${settings.playlistSearchDebounceMs} мс"
+                },
+                value = settings.playlistSearchDebounceMs.toFloat(),
+                range = 0f..1000f,
+                steps = 19,
+                defaultValue = 300f,
+                onChange = { viewModel.setPlaylistSearchDebounce(it.toInt()) },
+                onReset = { viewModel.setPlaylistSearchDebounce(300) },
+            )
+            Text(
+                "Поиск запускается после того, как ввод текста остановится на указанное время",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
+            )
+        }
+
+        SectionGap()
         SectionTitle("Офлайн")
         SettingsCard {
             Text(

@@ -203,7 +203,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
     }
 
     // Пикеры для замены аудио/обложки из центра подмен. Требуют要知道 целевой трек.
-    var replaceTrackId by remember { mutableStateOf<Long?>(null) }
+    var replaceTrackId by remember { mutableStateOf<String?>(null) }
 
     val audioPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),

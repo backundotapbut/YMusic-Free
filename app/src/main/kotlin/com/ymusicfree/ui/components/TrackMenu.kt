@@ -214,25 +214,30 @@ fun TrackMenuOverlay(
                 onClick = onInfo,
             )
 
-            if (onOpenAlbum != null || track.artists.isNotEmpty() || (isSpoofed && onPlayOriginal != null) ||
+            // У UGC-треков нет каталоговых страниц альбома и исполнителя.
+            val showAlbumPage = onOpenAlbum != null && !track.isUgc
+            val showArtistPages = !track.isUgc && track.artists.any { it.name.isNotBlank() }
+            if (showAlbumPage || showArtistPages || (isSpoofed && onPlayOriginal != null) ||
                 onPlayWaveFromTrack != null || onOpenReplacements != null
             ) {
                 MenuDivider()
             }
-            if (onOpenAlbum != null) {
+            if (showAlbumPage) {
                 MenuAction(
                     icon = Icons.Filled.Album,
                     label = "Открыть альбом",
                     onClick = onOpenAlbum,
                 )
             }
-            track.artists.forEach { artist ->
-                if (artist.name.isNotBlank()) {
-                    MenuAction(
-                        icon = Icons.Filled.Person,
-                        label = "Исполнитель: ${artist.name}",
-                        onClick = { onOpenArtist(artist) },
-                    )
+            if (showArtistPages) {
+                track.artists.forEach { artist ->
+                    if (artist.name.isNotBlank()) {
+                        MenuAction(
+                            icon = Icons.Filled.Person,
+                            label = "Исполнитель: ${artist.name}",
+                            onClick = { onOpenArtist(artist) },
+                        )
+                    }
                 }
             }
             if (isSpoofed && onPlayOriginal != null) {
@@ -391,7 +396,7 @@ private fun PlaylistPickerRow(
     ) {
         CoverArt(
             track = Track(
-                id = playlist.kind,
+                id = playlist.kind.toString(),
                 title = playlist.title,
                 coverUri = playlist.coverUri,
             ),
@@ -500,7 +505,7 @@ fun TrackInfoOverlay(
                 InfoRow(
                     label = "Альбом",
                     value = album,
-                    onClick = onOpenAlbum,
+                    onClick = if (track.isUgc) null else onOpenAlbum,
                 )
             }
             InfoRow("Скачан", if (isDownloaded) "Да" else "Нет")
@@ -517,7 +522,7 @@ fun TrackInfoOverlay(
                     InfoRow(
                         label = "Исполнитель",
                         value = artist.name,
-                        onClick = { onOpenArtist(artist) },
+                        onClick = if (track.isUgc) null else ({ onOpenArtist(artist) }),
                     )
                 }
             }

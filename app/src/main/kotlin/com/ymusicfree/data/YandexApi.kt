@@ -15,6 +15,7 @@ import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.R128
 import com.ymusicfree.data.model.SearchBundle
 import com.ymusicfree.data.model.Track
+import com.ymusicfree.data.model.FlexibleTrackIdSerializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
@@ -75,7 +77,8 @@ data class RotorSessionResult(
 /** История/очередь трека в плейлисте. */
 @Serializable
 data class PlaylistTrackItem(
-    val id: Long = 0,
+    @Serializable(with = FlexibleTrackIdSerializer::class)
+    val id: String = "",
     val albumId: Long? = null,
     val track: Track? = null,
 )
@@ -170,7 +173,11 @@ class YandexApi(
             .header("x-yandex-music-client", DESKTOP_CLIENT)
 
     /** Возвращает содержимое поля `result` (Яндекс оборачивает ответы в него). */
-    private suspend fun get(path: String, params: Map<String, String> = emptyMap()): JSONObject? =
+    private suspend fun get(
+        path: String,
+        params: Map<String, String> = emptyMap(),
+        trace: String? = null,
+    ): JSONObject? =
         withContext(Dispatchers.IO) {
             val url = buildString {
                 append(baseUrl).append(path)
@@ -181,20 +188,33 @@ class YandexApi(
             }
             val body = try {
                 retry("GET $path") {
+                    if (trace != null) WaveTrace.log("NET REQ", "GET $url [$trace]")
                     Http.client.newCall(request(url).build()).execute().use { response ->
+                        val text = response.body?.string() ?: ""
+                        if (trace != null) {
+                            WaveTrace.log(
+                                "NET RESP",
+                                "GET $url -> HTTP ${response.code} [$trace]\n" + describeRotorBody(path, text),
+                            )
+                        }
                         if (!response.isSuccessful) {
                             val message = "HTTP ${response.code} on GET $path"
                             if (response.code in 400..499) throw HttpError(response.code, message)
                             throw IOException(message)
                         }
-                        response.body?.string() ?: ""
+                        text
                     }
                 }
             } catch (error: HttpError) {
                 // Ответ сервера получен — сеть есть, ошибка в самом запросе.
                 onConnectionAlive?.invoke()
+                if (trace != null) WaveTrace.log("NET ERR", "GET $url [$trace] -> ${error.message}")
                 return@withContext null
-            } ?: run { onConnectionLost?.invoke(); return@withContext null }
+            } ?: run {
+                if (trace != null) WaveTrace.log("NET ERR", "GET $url [$trace] -> connection failed")
+                onConnectionLost?.invoke()
+                return@withContext null
+            }
             // Любой успешный сетевой запрос означает, что соединение живо.
             onConnectionAlive?.invoke()
             val obj = JSONObject(body)
@@ -213,6 +233,7 @@ class YandexApi(
         form: Map<String, String> = emptyMap(),
         noBody: Boolean = false,
         extraHeaders: Map<String, String> = emptyMap(),
+        trace: String? = null,
     ): String? = withContext(Dispatchers.IO) {
         val url = buildString {
             append(baseUrl).append(path)
@@ -234,10 +255,22 @@ class YandexApi(
                 else -> post("".toRequestBody(null))
             }
         }
+        val tracedBody = when {
+            rawJson != null -> rawJson
+            form.isNotEmpty() -> form.entries.joinToString("&") { "${it.key}=${it.value}" }
+            else -> ""
+        }
         val result = try {
             retry("POST $path") {
+                if (trace != null) WaveTrace.log("NET REQ", "POST $url [$trace]\n$tracedBody")
                 Http.client.newCall(builder.build()).execute().use { response ->
                     val text = response.body?.string() ?: ""
+                    if (trace != null) {
+                        WaveTrace.log(
+                            "NET RESP",
+                            "POST $url -> HTTP ${response.code} [$trace]\n" + describeRotorBody(path, text),
+                        )
+                    }
                     if (!response.isSuccessful) {
                         val message = "HTTP ${response.code} on POST $path: ${text.take(200)}"
                         Log.w(TAG, "POST $path failed: $message")
@@ -250,10 +283,15 @@ class YandexApi(
         } catch (error: HttpError) {
             // Сервер ответил ошибкой запроса — соединение не потеряно.
             onConnectionAlive?.invoke()
+            if (trace != null) WaveTrace.log("NET ERR", "POST $url [$trace] -> ${error.message}")
             return@withContext null
         }
-        if (result == null) onConnectionLost?.invoke()
-        else onConnectionAlive?.invoke()
+        if (result == null) {
+            if (trace != null) WaveTrace.log("NET ERR", "POST $url [$trace] -> connection failed")
+            onConnectionLost?.invoke()
+        } else {
+            onConnectionAlive?.invoke()
+        }
         return@withContext result
     }
 
@@ -363,9 +401,9 @@ class YandexApi(
 
     // ── Моя волна ─────────────────────────────────────────────────────
 
-    suspend fun stationTracks(station: String, queue: Long? = null): StationTracksResult? {
+    suspend fun stationTracks(station: String, queue: String? = null): StationTracksResult? {
         val params = if (queue != null) mapOf("queue" to queue.toString()) else mapOf("settings2" to "true")
-        val result = get("/rotor/station/$station/tracks", params) ?: return null
+        val result = get("/rotor/station/$station/tracks", params, trace = "station/tracks") ?: return null
         return decode(result, StationTracksResult.serializer())
     }
 
@@ -377,7 +415,7 @@ class YandexApi(
         station: String,
         batchId: String,
         type: String,
-        trackId: Long,
+        trackId: String,
         totalPlayedSeconds: Int? = null,
         from: String? = null,
     ): Boolean {
@@ -387,7 +425,12 @@ class YandexApi(
             .put("trackId", trackId.toString())
         if (totalPlayedSeconds != null) payload.put("totalPlayedSeconds", totalPlayedSeconds)
         if (from != null) payload.put("from", from)
-        val response = post("/rotor/station/$station/feedback", mapOf("batch-id" to batchId), rawJson = payload.toString())
+        val response = post(
+            "/rotor/station/$station/feedback",
+            mapOf("batch-id" to batchId),
+            rawJson = payload.toString(),
+            trace = "station/feedback:$type",
+        )
         return response?.contains("ok") == true
     }
 
@@ -396,13 +439,18 @@ class YandexApi(
             .put("type", "radioStarted")
             .put("timestamp", System.currentTimeMillis() / 1000)
         if (from != null) payload.put("from", from)
-        val response = post("/rotor/station/$station/feedback", mapOf("batch-id" to batchId), rawJson = payload.toString())
+        val response = post(
+            "/rotor/station/$station/feedback",
+            mapOf("batch-id" to batchId),
+            rawJson = payload.toString(),
+            trace = "station/feedback:radioStarted",
+        )
         return response?.contains("ok") == true
     }
 
     /** Настройки станции (GET /info): там лежат допустимые значения фильтров. */
     suspend fun stationInfo(station: String): JSONObject? {
-        val result = get("/rotor/station/$station/info") ?: return null
+        val result = get("/rotor/station/$station/info", trace = "station/info") ?: return null
         val array = result.optJSONArray("value") ?: return null
         return array.optJSONObject(0)?.optJSONObject("station")
     }
@@ -418,7 +466,11 @@ class YandexApi(
             .put("diversity", diversity)
             .put("language", language)
             .put("type", "rotor")
-        val response = post("/rotor/station/$station/settings3", rawJson = payload.toString())
+        val response = post(
+            "/rotor/station/$station/settings3",
+            rawJson = payload.toString(),
+            trace = "station/settings3",
+        )
         return response?.contains("ok") == true
     }
 
@@ -438,7 +490,8 @@ class YandexApi(
             .put("includeTracksInResponse", true)
             .put("includeWaveModel", true)
             .put("interactive", true)
-        val body = post("/rotor/session/new", rawJson = payload.toString()) ?: return null
+        val body = post("/rotor/session/new", rawJson = payload.toString(), trace = "session/new")
+            ?: return null
         return parseRotorSession(body)
     }
 
@@ -451,16 +504,21 @@ class YandexApi(
     suspend fun waveSessionTracks(sessionId: String, queue: List<String>): RotorSessionResult? {
         if (sessionId.isBlank()) return null
         val payload = JSONObject().put("queue", JSONArray(queue))
-        val body = post("/rotor/session/$sessionId/tracks", rawJson = payload.toString()) ?: return null
+        val body = post(
+            "/rotor/session/$sessionId/tracks",
+            rawJson = payload.toString(),
+            trace = "session/tracks",
+        ) ?: return null
         return parseRotorSession(body)
     }
 
     /**
      * Событие сессии: radioStarted, trackStarted, trackFinished, skip,
-     * like, dislike, lyricsOpened.
+     * like, dislike, unlike, undislike и др.
      *
      * У radioStarted нет trackId/batchId, у trackFinished есть
      * trackLengthSeconds, у skip/dislike — totalPlayedSeconds.
+     * `lyricsOpened` сервер не принимает (HTTP 400), поэтому не отправляем.
      */
     suspend fun waveSessionFeedback(
         sessionId: String,
@@ -481,7 +539,11 @@ class YandexApi(
         val payload = JSONObject().put("event", event)
         if (!batchId.isNullOrBlank()) payload.put("batchId", batchId)
         payload.put("from", from)
-        val response = post("/rotor/session/$sessionId/feedback/", rawJson = payload.toString())
+        val response = post(
+            "/rotor/session/$sessionId/feedback/",
+            rawJson = payload.toString(),
+            trace = "session/feedback:$type",
+        )
         return response != null
     }
 
@@ -523,6 +585,58 @@ class YandexApi(
     }
 
     private fun isoNow(): String = java.time.Instant.now().toString()
+
+    /**
+     * Краткое описание ответа ротор-API для журнала WaveTrace:
+     * ключевые поля, состав sequence (id/альбом/название) и усечённый raw.
+     */
+    private fun describeRotorBody(path: String, body: String): String {
+        if (body.isBlank()) return "(empty body)"
+        val root = runCatching { JSONObject(body) }.getOrNull()
+            ?: return "not JSON: ${WaveTrace.truncate(body, 2000)}"
+        val obj = root.optJSONObject("result") ?: root
+        val sb = StringBuilder()
+        sb.append("topKeys=").append(root.keys().asSequence().toList())
+        if (root !== obj) sb.append(" resultKeys=").append(obj.keys().asSequence().toList())
+        sb.append('\n')
+        for (key in listOf(
+            "radioSessionId", "batchId", "terminated", "unknownSession",
+            "acceptedSeeds", "descriptionSeed", "seed", "from", "interactive",
+        )) {
+            if (obj.has(key)) sb.append(key).append('=').append(obj.opt(key)?.toString()).append('\n')
+        }
+        val seq = obj.optJSONArray("sequence")
+        if (seq != null) {
+            sb.append("sequence count=").append(seq.length()).append('\n')
+            for (i in 0 until minOf(seq.length(), 100)) {
+                val item = seq.optJSONObject(i) ?: continue
+                val track = item.optJSONObject("track") ?: continue
+                val artists = track.optJSONArray("artists")?.let { arr ->
+                    (0 until arr.length()).mapNotNull { idx ->
+                        arr.optJSONObject(idx)?.optString("name")?.takeIf { it.isNotBlank() }
+                    }
+                } ?: emptyList()
+                val albumId = track.optJSONArray("albums")?.optJSONObject(0)?.opt("id")
+                sb.append("  ").append(i + 1)
+                    .append(". seqId=").append(item.opt("id"))
+                    .append(" trackId=").append(track.opt("id"))
+                    .append(" albumId=").append(albumId)
+                    .append(" durationMs=").append(track.opt("durationMs"))
+                    .append(" available=").append(track.opt("available"))
+                    .append(" title=").append(track.optString("title"))
+                    .append(" artists=").append(artists)
+                    .append('\n')
+            }
+        }
+        for (key in listOf("waveModel", "wave", "settings", "restrictions")) {
+            val value = obj.opt(key)
+            if (value != null && value != JSONObject.NULL) {
+                sb.append(key).append('=').append(WaveTrace.truncate(value.toString(), 2500)).append('\n')
+            }
+        }
+        sb.append("raw=").append(WaveTrace.truncate(body, 6000))
+        return sb.toString()
+    }
 
     // ── Плейлисты ─────────────────────────────────────────────────────
 
@@ -587,7 +701,7 @@ class YandexApi(
         if (!day.needsResolution) return day
 
         val requests = JSONArray()
-        val requestedTracks = HashSet<Long>()
+        val requestedTracks = HashSet<String>()
         val requestedContexts = HashSet<String>()
 
         for (session in day.sessions) {
@@ -626,7 +740,7 @@ class YandexApi(
         }
         if (requests.length() == 0) return day
 
-        val tracks = HashMap<Long, Track>()
+        val tracks = HashMap<String, Track>()
         val contexts = HashMap<String, HistoryContextInfo>()
         var start = 0
         while (start < requests.length()) {
@@ -648,8 +762,8 @@ class YandexApi(
                     "track" -> {
                         val track = (decode(fullModel, Track.serializer()) ?: lenientTrack(fullModel))
                             ?: return@forEach
-                        val id = track.id.takeIf { it != 0L }
-                            ?: itemId?.optLongOrNull("trackId")
+                        val id = track.id.takeIf { it.isNotBlank() }
+                            ?: itemId?.optTrackId("trackId")
                             ?: return@forEach
                         tracks[id] = if (track.id == id) track else track.copy(id = id)
                     }
@@ -714,7 +828,7 @@ class YandexApi(
         val refs = obj.optJSONArray("tracks").objectList().mapNotNull { item ->
             val trackData = item.optJSONObject("data") ?: return@mapNotNull null
             val trackItem = trackData.optJSONObject("itemId") ?: return@mapNotNull null
-            val trackId = trackItem.optLongOrNull("trackId") ?: return@mapNotNull null
+            val trackId = trackItem.optTrackId("trackId") ?: return@mapNotNull null
             val albumId = trackItem.optLongOrNull("albumId")
             val track = trackData.optJSONObject("fullModel")?.let { full ->
                 decode(full, Track.serializer()) ?: lenientTrack(full)
@@ -801,7 +915,7 @@ class YandexApi(
         return details
     }
 
-    suspend fun playlistInsertTrack(uid: Long, kind: Long, trackId: Long, albumId: Long, at: Int): Boolean {
+    suspend fun playlistInsertTrack(uid: Long, kind: Long, trackId: String, albumId: Long, at: Int): Boolean {
         val diff = JSONArray()
             .put(JSONObject().put("op", "insert").put("at", at).put("insert", JSONObject().put("id", trackId).put("album_id", albumId)))
         val payload = JSONObject()
@@ -810,7 +924,7 @@ class YandexApi(
         return post("/users/$uid/playlists/$kind/change", rawJson = payload.toString()) != null
     }
 
-    suspend fun playlistDeleteTrack(uid: Long, kind: Long, trackId: Long, albumId: Long, at: Int): Boolean {
+    suspend fun playlistDeleteTrack(uid: Long, kind: Long, trackId: String, albumId: Long, at: Int): Boolean {
         val diff = JSONArray()
             .put(
                 JSONObject().put("op", "delete").put("at", at)
@@ -854,13 +968,75 @@ class YandexApi(
 
     // ── Треки ─────────────────────────────────────────────────────────
 
-    suspend fun tracks(ids: List<Long>): List<Track> {
+    suspend fun tracks(ids: List<String>): List<Track> {
         if (ids.isEmpty()) return emptyList()
-        // Яндекс API ожидает track-ids как query-параметр, а не в пути URL.
-        val result = get("/tracks", mapOf("track-ids" to ids.joinToString(","), "with-positions" to "false")) ?: return emptyList()
-        val array = JSONArray(result.optString("value"))
+        val numericOnly = ids.all { it.toLongOrNull() != null }
+        val array = if (numericOnly) {
+            // Яндекс API ожидает track-ids как query-параметр, а не в пути URL.
+            val result = get(
+                "/tracks",
+                mapOf("track-ids" to ids.joinToString(","), "with-positions" to "false"),
+            ) ?: return emptyList()
+            val raw = result.optString("value")
+            runCatching { JSONArray(raw) }.getOrNull()
+        } else {
+            postTracks(ids)?.let { parseTracksResponse(it) }
+        } ?: return emptyList()
         return (0 until array.length()).mapNotNull { index ->
-            decode(array.getJSONObject(index), Track.serializer())
+            val obj = array.optJSONObject(index) ?: return@mapNotNull null
+            decode(obj, Track.serializer()) ?: lenientTrack(obj)
+        }
+    }
+
+    /**
+     * POST /tracks с повторяющимся multipart-параметром trackIds.
+     *
+     * Нужен для UGC-треков с UUID: обычный GET /tracks?track-ids= их не отдаёт.
+     * Ответ — массив треков в корне, без обёртки `result`.
+     */
+    private suspend fun postTracks(ids: List<String>): String? = withContext(Dispatchers.IO) {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .apply {
+                ids.forEach { addFormDataPart("trackIds", it) }
+                addFormDataPart("removeDuplicates", "false")
+                addFormDataPart("withProgress", "true")
+            }
+            .build()
+        val request = request("$baseUrl/tracks")
+            .header("x-yandex-music-without-invocation-info", "1")
+            .post(body)
+            .build()
+        val result = try {
+            retry("POST /tracks") {
+                Http.client.newCall(request).execute().use { response ->
+                    val text = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        val message = "HTTP ${response.code} on POST /tracks: ${text.take(200)}"
+                        if (response.code in 400..499) throw HttpError(response.code, message)
+                        throw IOException(message)
+                    }
+                    text
+                }
+            }
+        } catch (error: HttpError) {
+            onConnectionAlive?.invoke()
+            return@withContext null
+        }
+        if (result == null) onConnectionLost?.invoke() else onConnectionAlive?.invoke()
+        result
+    }
+
+    /** POST /tracks отвечает массивом в корне, но допускаем и обёртку result/value. */
+    private fun parseTracksResponse(body: String): JSONArray? {
+        val text = body.trimStart()
+        if (text.startsWith("[")) return runCatching { JSONArray(text) }.getOrNull()
+        val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        val value = root.opt("result") ?: root.opt("value") ?: return null
+        return when (value) {
+            is JSONArray -> value
+            is String -> runCatching { JSONArray(value) }.getOrNull()
+            else -> null
         }
     }
 
@@ -1087,6 +1263,7 @@ class YandexApi(
             val now = java.time.Instant.now().toString()
             val body = JSONObject().put("plays", JSONArray().put(payload)).toString()
             val url = "$baseUrl/plays?clientNow=${now.urlEncode()}"
+            WaveTrace.log("PLAY REQ", body)
             val request = request(url).apply {
                 header("Origin", "music-application://desktop")
                 header("User-Agent", DESKTOP_USER_AGENT)
@@ -1098,6 +1275,7 @@ class YandexApi(
             try {
                 Http.client.newCall(request).execute().use { response ->
                     val text = response.body?.string() ?: ""
+                    WaveTrace.log("PLAY RESP", "HTTP ${response.code} ${WaveTrace.truncate(text, 1500)}")
                     when {
                         response.isSuccessful -> {
                             onConnectionAlive?.invoke()
@@ -1123,17 +1301,26 @@ class YandexApi(
                     }
                 }
             } catch (error: IOException) {
+                WaveTrace.log("PLAY ERR", "IOException: ${error.message}")
                 onConnectionLost?.invoke()
                 Log.w(TAG, "plays send failed: ${error.message}")
                 PlaySendResult.RETRY
             }
         }
 
-    suspend fun likeTrack(trackId: Long, uid: Long): Boolean =
-        post("/users/$uid/likes/tracks/add", form = mapOf("track-id" to trackId.toString())) != null
+    suspend fun likeTrack(trackId: String, uid: Long): Boolean =
+        post(
+            "/users/$uid/likes/tracks/add",
+            form = mapOf("track-id" to trackId),
+            trace = "likes/add:$trackId",
+        ) != null
 
-    suspend fun unlikeTrack(trackId: Long, uid: Long): Boolean =
-        post("/users/$uid/likes/tracks/remove", form = mapOf("track-ids" to trackId.toString())) != null
+    suspend fun unlikeTrack(trackId: String, uid: Long): Boolean =
+        post(
+            "/users/$uid/likes/tracks/remove",
+            form = mapOf("track-ids" to trackId),
+            trace = "likes/remove:$trackId",
+        ) != null
 
     /**
      * Дизлайк трека.
@@ -1142,28 +1329,32 @@ class YandexApi(
      * `track-ids`. Старый одиночный `add?track-id=...` оставлен запасным путём
      * на случай, если сервер снова поменяет маршрут.
      */
-    suspend fun dislikeTrack(trackId: Long, uid: Long): Boolean {
+    suspend fun dislikeTrack(trackId: String, uid: Long): Boolean {
         val multiple = post(
             "/users/$uid/dislikes/tracks/add-multiple",
-            form = mapOf("track-ids" to trackId.toString()),
+            form = mapOf("track-ids" to trackId),
+            trace = "dislikes/add:$trackId",
         )
         if (multiple != null) return true
         return post(
             "/users/$uid/dislikes/tracks/add",
-            form = mapOf("track-id" to trackId.toString()),
+            form = mapOf("track-id" to trackId),
+            trace = "dislikes/add-fallback:$trackId",
         ) != null
     }
 
     /** Снимает дизлайк трека. */
-    suspend fun undislikeTrack(trackId: Long, uid: Long): Boolean {
+    suspend fun undislikeTrack(trackId: String, uid: Long): Boolean {
         val multiple = post(
             "/users/$uid/dislikes/tracks/remove",
-            form = mapOf("track-ids" to trackId.toString()),
+            form = mapOf("track-ids" to trackId),
+            trace = "dislikes/remove:$trackId",
         )
         if (multiple != null) return true
         return post(
             "/users/$uid/dislikes/tracks/remove",
-            params = mapOf("track-id" to trackId.toString()),
+            params = mapOf("track-id" to trackId),
+            trace = "dislikes/remove-fallback:$trackId",
         ) != null
     }
 
@@ -1173,7 +1364,7 @@ class YandexApi(
      * Ответ, как и у лайков: `{"library":{"tracks":[{"id":"123","albumId":"456"}]}}`.
      * Параметр `if_modified_since_revision=0` просит сервер отдать весь список.
      */
-    suspend fun dislikedTrackIds(uid: Long): List<Long> = withContext(Dispatchers.IO) {
+    suspend fun dislikedTrackIds(uid: Long): List<String> = withContext(Dispatchers.IO) {
         val result = get(
             "/users/$uid/dislikes/tracks",
             mapOf("if_modified_since_revision" to "0"),
@@ -1182,17 +1373,17 @@ class YandexApi(
             ?: return@withContext emptyList()
         (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
-            item.optString("id").toLongOrNull() ?: item.optLong("id").takeIf { it != 0L }
+            item.optTrackId("id")
         }
     }
 
     /** Все id дизлайкнутых треков (сервер отдаёт список целиком). */
-    suspend fun allDislikedTrackIds(uid: Long): List<Long> = dislikedTrackIds(uid)
+    suspend fun allDislikedTrackIds(uid: Long): List<String> = dislikedTrackIds(uid)
 
     /** Полные треки «Мои дизлайки» по конкретным ID. */
-    suspend fun dislikedTracksByIds(uid: Long, ids: List<Long>): List<Track> {
+    suspend fun dislikedTracksByIds(uid: Long, ids: List<String>): List<Track> {
         if (ids.isEmpty()) return emptyList()
-        val byId = mutableMapOf<Long, Track>()
+        val byId = mutableMapOf<String, Track>()
         ids.chunked(50).forEach { chunk ->
             runCatching { tracks(chunk) }.getOrDefault(emptyList()).forEach { byId[it.id] = it }
         }
@@ -1206,12 +1397,12 @@ class YandexApi(
      * Раньше код читал `result.value` и всегда получал пустой список — из-за
      * этого иконка лайка не загоралась.
      */
-    suspend fun likedTrackIds(uid: Long, offset: Int = 0, limit: Int = 50): List<Long> = withContext(Dispatchers.IO) {
+    suspend fun likedTrackIds(uid: Long, offset: Int = 0, limit: Int = 50): List<String> = withContext(Dispatchers.IO) {
         val result = get("/users/$uid/likes/tracks", mapOf("offset" to offset.toString(), "limit" to limit.toString())) ?: return@withContext emptyList()
         val array = result.optJSONObject("library")?.optJSONArray("tracks") ?: return@withContext emptyList()
         (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
-            item.optString("id").toLongOrNull() ?: item.optLong("id").takeIf { it != 0L }
+            item.optTrackId("id")
         }
     }
 
@@ -1222,8 +1413,8 @@ class YandexApi(
      * страницами и останавливаемся, когда страница пустая или перестала
      * добавлять новые id. Это защищает от бесконечного повтора первой страницы.
      */
-    suspend fun allLikedTrackIds(uid: Long, pageSize: Int = 100): List<Long> {
-        val all = LinkedHashSet<Long>()
+    suspend fun allLikedTrackIds(uid: Long, pageSize: Int = 100): List<String> {
+        val all = LinkedHashSet<String>()
         var offset = 0
         repeat(200) {
             val page = likedTrackIds(uid, offset, pageSize)
@@ -1240,7 +1431,7 @@ class YandexApi(
     suspend fun likedTracks(uid: Long, limit: Int = 300): List<Track> {
         val ids = allLikedTrackIds(uid).take(limit)
         if (ids.isEmpty()) return emptyList()
-        val byId = mutableMapOf<Long, Track>()
+        val byId = mutableMapOf<String, Track>()
         // Чанки по 50 — иначе URL /tracks?id=... становится слишком длинным и API возвращает ошибку.
         ids.chunked(50).forEach { chunk ->
             runCatching { tracks(chunk) }.getOrDefault(emptyList()).forEach { byId[it.id] = it }
@@ -1249,16 +1440,16 @@ class YandexApi(
     }
 
     /** Полные треки «Мне нравится» по конкретным ID (для постраничной загрузки). */
-    suspend fun likedTracksByIds(uid: Long, ids: List<Long>): List<Track> {
+    suspend fun likedTracksByIds(uid: Long, ids: List<String>): List<Track> {
         if (ids.isEmpty()) return emptyList()
-        val byId = mutableMapOf<Long, Track>()
+        val byId = mutableMapOf<String, Track>()
         ids.chunked(50).forEach { chunk ->
             runCatching { tracks(chunk) }.getOrDefault(emptyList()).forEach { byId[it.id] = it }
         }
         return ids.mapNotNull { byId[it] }
     }
 
-    suspend fun downloadInfo(trackId: Long): List<DownloadInfo> {
+    suspend fun downloadInfo(trackId: String): List<DownloadInfo> {
         val result = get("/tracks/$trackId/download-info") ?: return emptyList()
         val array = JSONArray(result.optString("value"))
         return (0 until array.length()).mapNotNull { index ->
@@ -1273,10 +1464,16 @@ class YandexApi(
      * Именно из-за этого раньше поток не запускался и не было звука.
      */
     suspend fun getFileInfoUrls(
-        trackId: Long,
+        trackId: String,
         quality: String = "hq",
         codec: String = "mp3",
+        isUgc: Boolean = trackId.toLongOrNull() == null,
     ): List<String> = withContext(Dispatchers.IO) {
+        // UGC-треки с числовым id тоже должны идти через новый эндпоинт:
+        // старый get-file-info их не отдаёт.
+        if (isUgc) {
+            return@withContext ugcFileInfoUrls(trackId, quality)
+        }
         val timestamp = System.currentTimeMillis() / 1000
         val message = "$timestamp$trackId$quality$codec$TRANSPORT"
         val sign = hmacBase64(message, STREAM_SIGN_KEY)
@@ -1291,22 +1488,121 @@ class YandexApi(
             ).execute().use { response ->
                 if (!response.isSuccessful) return@withContext emptyList()
                 val body = response.body?.string() ?: return@withContext emptyList()
-                val root = JSONObject(body)
-                val info = root.optJSONObject("result")?.optJSONObject("downloadInfo")
-                    ?: root.optJSONObject("downloadInfo")
-                    ?: return@withContext emptyList()
-                val urls = info.optJSONArray("urls") ?: return@withContext emptyList()
-                (0 until urls.length())
-                    .map { urls.optString(it) }
-                    .filter { it.startsWith("http") }
+                streamUrlsFromJson(JSONObject(body))
             }
         } catch (error: IOException) {
             emptyList()
         }
     }
 
-    suspend fun streamUrl(trackId: Long, quality: String = "hq", codec: String = "mp3"): String? =
-        getFileInfoUrls(trackId, quality, codec).firstOrNull()
+    /**
+     * Поток UGC-трека (UUID) через новый эндпоинт `resources/v2/file-info`.
+     *
+     * Подпись считается от ts + trackId + quality + всех codecs + transports
+     * без разделителей. Ответ плоский: `{trackId, quality, codec, ..., urls}`.
+     * Транспорт только `raw`: `encraw` отдаёт зашифрованные ссылки с ключом.
+     */
+    private suspend fun ugcFileInfoUrls(trackId: String, quality: String): List<String> {
+        // Не у каждого UGC-трека есть запрошенное качество (например, у
+        // пользовательской загрузки может не быть lossless/hq). Пробуем
+        // ступени качества по убыванию, чтобы не пропускать трек из-за 404.
+        for (candidate in ugcQualityFallbacks(quality)) {
+            val urls = requestUgcFileInfo(trackId, candidate)
+            // null — сеть не ответила даже после ретраев: другие качества
+            // пробовать бессмысленно и долго.
+            if (urls == null) return emptyList()
+            if (urls.isNotEmpty()) {
+                Log.d(TAG, "UGC file-info track=$trackId quality=$candidate urls=${urls.size}")
+                return urls
+            }
+            Log.d(TAG, "UGC file-info track=$trackId quality=$candidate empty")
+        }
+        return emptyList()
+    }
+
+    /**
+     * Один запрос к `resources/v2/file-info` с ретраями.
+     *
+     * Возвращает список URL, пустой список при ответе 4xx/пустом ответе
+     * (можно пробовать другое качество) и null при сетевой ошибке.
+     */
+    private suspend fun requestUgcFileInfo(trackId: String, quality: String): List<String>? {
+        val timestamp = System.currentTimeMillis() / 1000
+        val codecs = UGC_CODECS
+        val transports = listOf(TRANSPORT)
+        val message = buildString {
+            append(timestamp).append(trackId).append(quality)
+            codecs.forEach { append(it) }
+            transports.forEach { append(it) }
+        }
+        val sign = hmacBase64(message, STREAM_SIGN_KEY)
+        val url = "https://api.music.yandex.net/resources/v2/file-info?" +
+            "ts=$timestamp&trackId=${trackId.urlEncode()}&quality=${quality.urlEncode()}" +
+            "&codecs=${codecs.joinToString(",").urlEncode()}" +
+            "&transports=${transports.joinToString(",").urlEncode()}" +
+            "&sign=${sign.urlEncode()}"
+        return try {
+            retry("UGC file-info $quality", attempts = 3) {
+                Http.client.newCall(
+                    request(url)
+                        .header("x-yandex-music-without-invocation-info", "1")
+                        .build(),
+                ).execute().use { response ->
+                    val body = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        val message = "HTTP ${response.code} on UGC file-info q=$quality"
+                        Log.w(TAG, "$message: ${body.take(200)}")
+                        if (response.code in 400..499) throw HttpError(response.code, message)
+                        throw IOException(message)
+                    }
+                    if (body.isBlank()) return@retry emptyList()
+                    streamUrlsFromJson(JSONObject(body))
+                }
+            }
+        } catch (error: HttpError) {
+            emptyList()
+        } catch (error: IOException) {
+            Log.w(TAG, "UGC file-info network error q=$quality: ${error.message}")
+            null
+        }
+    }
+
+    private fun ugcQualityFallbacks(quality: String): List<String> = when (quality.lowercase()) {
+        "lossless" -> listOf("lossless", "hq", "high", "normal")
+        "hq" -> listOf("hq", "high", "normal")
+        "high" -> listOf("high", "hq", "normal")
+        "normal" -> listOf("normal", "high", "hq", "lossless")
+        else -> listOf("hq", "high", "normal")
+    }
+
+    private fun streamUrlsFromJson(root: JSONObject): List<String> {
+        val containers = mutableListOf<JSONObject>()
+        root.optJSONObject("result")?.let { result ->
+            result.optJSONObject("downloadInfo")?.let { containers += it }
+            containers += result
+        }
+        root.optJSONObject("downloadInfo")?.let { containers += it }
+        containers += root
+        for (container in containers) {
+            container.optJSONArray("urls")?.let { urls ->
+                val list = (0 until urls.length())
+                    .map { urls.optString(it) }
+                    .filter { it.startsWith("http") }
+                if (list.isNotEmpty()) return list
+            }
+            container.optString("url").takeIf { it.startsWith("http") }?.let {
+                return listOf(it)
+            }
+        }
+        return emptyList()
+    }
+
+    suspend fun streamUrl(
+        trackId: String,
+        quality: String = "hq",
+        codec: String = "mp3",
+        isUgc: Boolean = trackId.toLongOrNull() == null,
+    ): String? = getFileInfoUrls(trackId, quality, codec, isUgc).firstOrNull()
 
     /**
      * Резервный путь: XML из download-info.
@@ -1433,7 +1729,7 @@ class YandexApi(
 
     // ── Тексты песен ──────────────────────────────────────────────────
 
-    suspend fun lyricsInfo(trackId: Long): LyricsInfo? {
+    suspend fun lyricsInfo(trackId: String): LyricsInfo? {
         val sign = SignRequest.forTrack(trackId, System.currentTimeMillis() / 1000)
         val result = get(
             "/tracks/$trackId/lyrics",
@@ -1469,6 +1765,18 @@ class YandexApi(
         }
     }
 
+    /** id трека числом или UUID-строкой; пустые и нулевые значения отбрасываем. */
+    private fun JSONObject.optTrackId(key: String): String? {
+        if (!has(key) || isNull(key)) return null
+        val raw = when (val value = opt(key)) {
+            is Number -> value.toLong().toString()
+            is String -> value.trim()
+            else -> null
+        } ?: return null
+        if (raw.isBlank() || raw == "0" || raw == "null") return null
+        return raw
+    }
+
     private fun JSONArray?.stringList(): List<String> {
         if (this == null) return emptyList()
         return (0 until length()).mapNotNull { index ->
@@ -1497,7 +1805,7 @@ class YandexApi(
             val trackObj = item.optJSONObject("track")
             val track = trackObj?.let { decode(it, Track.serializer()) ?: lenientTrack(it) }
                 ?: return@mapNotNull null
-            val id = item.optLong("id").takeIf { it != 0L } ?: track.id
+            val id = item.optTrackId("id") ?: track.id
             val albumId = item.optLong("albumId").takeIf { it != 0L } ?: track.albumId
             PlaylistTrackItem(id = id, albumId = albumId, track = track)
         }
@@ -1541,7 +1849,7 @@ class YandexApi(
 
     /** Минимально достаточный трек: id, название, артисты, альбомы и обложки. */
     private fun lenientTrack(obj: JSONObject): Track? {
-        val id = obj.optLong("id").takeIf { it != 0L } ?: return null
+        val id = obj.optTrackId("id") ?: return null
         val artists = obj.optJSONArray("artists").objectList().mapNotNull { artist ->
             decode(artist, Artist.serializer()) ?: run {
                 val artistId = artist.optLong("id")
@@ -1589,6 +1897,11 @@ class YandexApi(
                 "(KHTML, like Gecko) YandexMusic/5.130.1 Chrome/140.0.7339.133 " +
                 "Electron/38.2.2 Safari/537.36"
         private const val TRANSPORT = "raw"
+
+        /** Полный список кодеков, который шлёт десктоп для UGC-потока. */
+        private val UGC_CODECS = listOf(
+            "flac", "aac", "he-aac", "mp3", "flac-mp4", "aac-mp4", "he-aac-mp4",
+        )
 
         /** Ключ подписи эндпоинта потока (win32-клиент). */
         const val STREAM_SIGN_KEY = "kzqU4XhfCaY6B6JTHODeq5"

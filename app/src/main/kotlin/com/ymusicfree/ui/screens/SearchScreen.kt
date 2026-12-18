@@ -184,11 +184,11 @@ fun SearchScreen(viewModel: PlayerViewModel) {
 private fun TrackResults(
     viewModel: PlayerViewModel,
     tracks: List<com.ymusicfree.data.model.Track>,
-    currentId: Long?,
-    liked: Set<Long>,
-    downloadedIds: Set<Long>,
-    downloadsInProgress: Set<Long>,
-    downloadProgress: Map<Long, Float>,
+    currentId: String?,
+    liked: Set<String>,
+    downloadedIds: Set<String>,
+    downloadsInProgress: Set<String>,
+    downloadProgress: Map<String, Float>,
 ) {
     if (tracks.isEmpty()) {
         Text("Треки не найдены.", color = TextSecondary)

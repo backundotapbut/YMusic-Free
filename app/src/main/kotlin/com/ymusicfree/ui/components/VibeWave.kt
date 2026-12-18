@@ -68,7 +68,7 @@ fun VibeWave(
     /** Множитель размера волны и её пятен (0.5..2). */
     size: Float = 1f,
     /** id трека — используется для засеивания псевдо-ритма, когда Visualizer недоступен. */
-    trackId: Long = 0L,
+    trackId: String = "",
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -199,7 +199,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     @Volatile private var externalEnergy = 0.5f
     @Volatile private var energyStrength = 1f
     @Volatile private var sizeMultiplier = 1f
-    @Volatile private var trackId = 0L
+    @Volatile private var trackId = ""
 
     private val colorCurrent = FloatArray(18)
     private val audioRaw = FloatArray(3)
@@ -237,7 +237,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         energy: Float = 0.5f,
         energyStrength: Float = 1f,
         size: Float = 1f,
-        trackId: Long = 0L,
+        trackId: String = "",
     ) {
         this.playing = playing
         this.bands = if (bands.isEmpty()) FloatArray(0) else bands.copyOf()
@@ -502,9 +502,9 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     }
 
     /** Простой LCG, засеиваемый id трека: возвращает 0..1 детерминированно для каждого трека. */
-    private fun trackRng(trackId: Long): Float {
-        var seed = (trackId * 6364136223846793005L + 1442695040888963407L).toInt()
-        seed = (seed * 1103515245 + 12345).toInt()
+    private fun trackRng(trackId: String): Float {
+        var seed = trackId.hashCode()
+        seed = (seed * 1103515245 + 12345)
         return (seed and 0x7FFFFFFF).toFloat() / 0x7FFFFFFF.toFloat()
     }
 

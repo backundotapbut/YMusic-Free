@@ -8,6 +8,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.ymusicfree.App
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 
 /**
  * Foreground-сервис воспроизведения.
@@ -21,6 +28,9 @@ class PlaybackService : MediaSessionService() {
 
     private var session: MediaSession? = null
 
+    /** Область для подписки на лайки/дизлайки: живёт вместе с сервисом. */
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     /**
      * Media3 обновляет уведомление только по событиям playback state,
      * playWhenReady, метаданных и timeline. При замене элемента с теми же
@@ -30,6 +40,9 @@ class PlaybackService : MediaSessionService() {
      */
     private val notificationListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Смена трека меняет и состояние лайка/дизлайка в системном
+            // медиаплеере Android 13+.
+            (application as? App)?.container?.playerHolder?.refreshCustomLayout()
             refreshNotification()
         }
 
@@ -40,9 +53,34 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
-        val current = (application as App).container.playerHolder.session
+        val container = (application as App).container
+        setMediaNotificationProvider(
+            LikeDislikeNotificationProvider(
+                context = this,
+                likedIds = { container.music.likedIds.value },
+                dislikedIds = { container.music.dislikedIds.value },
+            ),
+        )
+        val current = container.playerHolder.session
         session = current
         current.player.addListener(notificationListener)
+        // После перезапуска сервиса системный медиаплеер должен получить
+        // актуальные кнопки лайка/дизлайка для текущего трека.
+        container.playerHolder.refreshCustomLayout()
+        // Кнопки лайка/дизлайка меняют иконку: пересобираем уведомление
+        // при каждом изменении состояния, включая нажатия в самом уведомлении
+        // и лайки из UI. Первый (стартовый) снимок пропускаем, чтобы не
+        // показывать уведомление до начала воспроизведения.
+        serviceScope.launch {
+            combine(container.music.likedIds, container.music.dislikedIds) { liked, disliked ->
+                liked to disliked
+            }
+                .drop(1)
+                .collect {
+                    container.playerHolder.refreshCustomLayout()
+                    refreshNotification()
+                }
+        }
     }
 
     private fun refreshNotification() {
@@ -69,6 +107,7 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         // Сессия общая с приложением: не освобождаем её здесь,
         // иначе после перезапуска сервиса UI останется без плеера.
+        serviceScope.cancel()
         runCatching { (application as? App)?.container?.music?.finalizeCurrentPlayForShutdown() }
         session?.player?.removeListener(notificationListener)
         session = null

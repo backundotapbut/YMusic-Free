@@ -14,7 +14,7 @@ data class LyricLine(val timeMs: Long, val text: String)
 
 /** Текст песни с возможностью синхронизации. */
 data class Lyrics(
-    val trackId: Long,
+    val trackId: String,
     val source: String,
     val plain: String,
     val synced: Boolean,
@@ -32,7 +32,7 @@ data class Lyrics(
 
     companion object {
         /** Разбор LRC: [mm:ss.xx] текст. */
-        fun parseLrc(text: String, trackId: Long = 0, source: String = "lrc"): Lyrics {
+        fun parseLrc(text: String, trackId: String = "", source: String = "lrc"): Lyrics {
             val sourceText = text.trim()
             if (sourceText.isEmpty() || sourceText.equals("null", ignoreCase = true)) {
                 return Lyrics(trackId, source, "", synced = false)

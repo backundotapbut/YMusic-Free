@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.io.File
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
@@ -106,7 +107,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     var createDialogOpen by remember { mutableStateOf(false) }
     var newPlaylistName by remember { mutableStateOf("") }
     var deleteConfirmPlaylist by remember { mutableStateOf<Playlist?>(null) }
-    var replaceTrackId: Long? = null
+    var replaceTrackId: String? = null
     val context = LocalContext.current
 
     val audioPicker = rememberLauncherForActivityResult(
@@ -181,6 +182,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             isSpoofed = { id -> viewModel.hasPlayerReplacement(id) },
             onPlayOriginal = { viewModel.playTrackOriginal(it) },
             showSpoofIndicator = settings.censorshipShowIndicator,
+            searchDebounceMs = settings.playlistSearchDebounceMs,
             onDownloadAll = { viewModel.downloadPlaylistAll(tracks) },
             onDeleteDownloads = { viewModel.deletePlaylistDownloads(tracks) },
             onDeleteTrackDownload = { viewModel.deleteDownload(it.id) },
@@ -477,7 +479,7 @@ private fun PlaylistCover(playlist: Playlist, size: androidx.compose.ui.unit.Dp)
     val cover = playlist.coverUri
     if (cover != null) {
         CoverArt(
-            track = Track(id = playlist.kind, title = playlist.title, coverUri = cover),
+            track = Track(id = playlist.kind.toString(), title = playlist.title, coverUri = cover),
             boxSize = size,
             corner = 14.dp,
         )
@@ -522,10 +524,10 @@ private fun PlaylistDetail(
     loading: Boolean,
     hasMore: Boolean,
     loadingMore: Boolean,
-    currentTrackId: Long?,
-    liked: Set<Long>,
-    downloadsInProgress: Set<Long>,
-    downloadProgress: Map<Long, Float>,
+    currentTrackId: String?,
+    liked: Set<String>,
+    downloadsInProgress: Set<String>,
+    downloadProgress: Map<String, Float>,
     onBack: () -> Unit,
     onPlay: () -> Unit,
     onShuffle: () -> Unit,
@@ -533,11 +535,12 @@ private fun PlaylistDetail(
     onArtist: (Artist) -> Unit,
     onAlbum: (Track) -> Unit,
     onLike: (Track) -> Unit,
-    isDownloaded: (Long) -> Boolean,
+    isDownloaded: (String) -> Boolean,
     onLoadMore: () -> Unit,
-    isSpoofed: (Long) -> Boolean,
+    isSpoofed: (String) -> Boolean,
     onPlayOriginal: (Track) -> Unit,
     showSpoofIndicator: Boolean,
+    searchDebounceMs: Int,
     onDownloadAll: () -> Unit,
     onDeleteDownloads: () -> Unit,
     onDeleteTrackDownload: ((Track) -> Unit)? = null,
@@ -552,7 +555,18 @@ private fun PlaylistDetail(
     val allDownloaded = !hasMore && tracks.isNotEmpty() && tracks.all { isDownloaded(it.id) }
     val listState = rememberLazyListState()
 
+    // В поле ввода текст меняется сразу, а фильтр и догрузка треков —
+    // только после паузы. Иначе каждый символ перезапускал поиск по API.
+    var searchInput by remember { mutableStateOf("") }
     var localSearchQuery by remember { mutableStateOf("") }
+    LaunchedEffect(searchInput, searchDebounceMs) {
+        if (searchInput.isBlank()) {
+            localSearchQuery = ""
+        } else {
+            delay(searchDebounceMs.coerceAtLeast(0).toLong())
+            localSearchQuery = searchInput
+        }
+    }
     val filteredTracks = if (localSearchQuery.isBlank()) {
         emptyList()
     } else {
@@ -654,7 +668,7 @@ private fun PlaylistDetail(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (cover != null) {
                     CoverArt(
-                        track = Track(id = playlist.kind, title = playlist.title, coverUri = cover),
+                        track = Track(id = playlist.kind.toString(), title = playlist.title, coverUri = cover),
                         boxSize = 110.dp,
                         corner = 18.dp,
                     )
@@ -722,8 +736,8 @@ private fun PlaylistDetail(
                 )
                 Spacer(Modifier.width(8.dp))
                 OutlinedTextField(
-                    value = localSearchQuery,
-                    onValueChange = { localSearchQuery = it },
+                    value = searchInput,
+                    onValueChange = { searchInput = it },
                     singleLine = true,
                     placeholder = { Text("Поиск в плейлисте…") },
                     leadingIcon = {},
@@ -736,8 +750,13 @@ private fun PlaylistDetail(
                     ),
                     textStyle = MaterialTheme.typography.bodyMedium,
                 )
-                if (localSearchQuery.isNotEmpty()) {
-                    IconButton(onClick = { localSearchQuery = "" }) {
+                if (searchInput.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            searchInput = ""
+                            localSearchQuery = ""
+                        },
+                    ) {
                         Icon(
                             imageVector = Icons.Filled.Close,
                             contentDescription = "Очистить",
