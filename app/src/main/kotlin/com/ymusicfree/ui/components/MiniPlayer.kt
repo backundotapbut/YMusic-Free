@@ -28,7 +28,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ymusicfree.data.model.Track
@@ -60,13 +59,26 @@ fun MiniPlayer(
     downloadsInProgress: Set<String> = emptySet(),
     downloadProgress: Map<String, Float> = emptyMap(),
     isDownloaded: Boolean = false,
+    backdrop: GlassBackdropState? = null,
 ) {
-    Column(
+    val panelShape = glassShape()
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp)
-            .glassSurface(shape = RoundedCornerShape(20.dp), strength = 1.4f),
+            .padding(horizontal = 8.dp),
     ) {
+        // Настоящее размытие содержимого под стеклом (Liquid glass).
+        GlassBackdrop(
+            state = backdrop,
+            shape = panelShape,
+            modifier = Modifier.matchParentSize(),
+            blurRadius = 22.dp,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .glassSurface(shape = panelShape, strength = 1.4f),
+        ) {
         if (showProgress) {
             ProgressSlider(
                 positionMs = positionMs,
@@ -106,7 +118,7 @@ fun MiniPlayer(
                 Text(
                     text = track.artistNames.ifBlank { sourceTitle ?: track.title },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -119,7 +131,11 @@ fun MiniPlayer(
                 Icon(
                     Icons.Filled.SkipPrevious,
                     contentDescription = "Предыдущий трек",
-                    tint = if (canPrevious) Color.White else Color.White.copy(alpha = 0.3f),
+                    tint = if (canPrevious) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
+                    },
                     modifier = Modifier.size(22.dp),
                 )
             }
@@ -130,7 +146,7 @@ fun MiniPlayer(
                     tint = if (isLiked) {
                         MaterialTheme.colorScheme.primary
                     } else {
-                        Color.White
+                        MaterialTheme.colorScheme.onSurface
                     },
                     modifier = Modifier.size(20.dp),
                 )
@@ -154,7 +170,7 @@ fun MiniPlayer(
                     Icon(
                         imageVector = if (isDownloaded) Icons.Filled.DownloadDone else Icons.Filled.Download,
                         contentDescription = if (isDownloaded) "Скачано" else "Скачать",
-                        tint = Color.White,
+                        tint = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -168,7 +184,7 @@ fun MiniPlayer(
                 Icon(
                     imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                     contentDescription = if (isPlaying) "Пауза" else "Играть",
-                    tint = Color.Black,
+                    tint = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.size(22.dp),
                 )
             }
@@ -179,6 +195,7 @@ fun MiniPlayer(
                     modifier = Modifier.size(22.dp),
                 )
             }
+        }
         }
     }
 }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -22,7 +23,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.ymusicfree.ui.theme.YandexYellow
 
 /**
  * Компактный слайдер прогресса.
@@ -31,7 +31,10 @@ import com.ymusicfree.ui.theme.YandexYellow
  *  - перемотка должна работать и на паузе (локальное состояние драга не
  *    перебивается обновлением позиции плеера);
  *  - нужен тонкий «музыкальный» вид: 3-пиксельная дорожка, маленький кружок,
- *    жёлтая заливка.
+ *    заливка акцентным цветом темы.
+ *
+ * Цвета дорожки и ползунка берутся из темы, чтобы слайдер был виден и в
+ * тёмной, и в светлой теме.
  */
 @Composable
 fun ProgressSlider(
@@ -40,7 +43,7 @@ fun ProgressSlider(
     onSeek: (Long) -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    accent: Color = YandexYellow,
+    accent: Color? = null,
     showThumb: Boolean = true,
     height: Dp = 28.dp,
     trackThickness: Dp = 4.dp,
@@ -53,6 +56,10 @@ fun ProgressSlider(
     } else {
         (positionMs.toFloat() / safeDuration).coerceIn(0f, 1f)
     }
+    val resolvedAccent = accent ?: MaterialTheme.colorScheme.primary
+    val trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f)
+    val thumbHaloColor = Color.Black.copy(alpha = 0.35f)
+    val thumbColor = MaterialTheme.colorScheme.onSurface
 
     Box(
         modifier = modifier
@@ -88,7 +95,7 @@ fun ProgressSlider(
             val radius = CornerRadius(thickness / 2f)
 
             drawRoundRect(
-                color = Color.White.copy(alpha = 0.14f),
+                color = trackColor,
                 topLeft = Offset(0f, centerY - thickness / 2f),
                 size = Size(size.width, thickness),
                 cornerRadius = radius,
@@ -98,7 +105,7 @@ fun ProgressSlider(
             if (filled > 0f) {
                 drawRoundRect(
                     brush = Brush.horizontalGradient(
-                        listOf(accent.copy(alpha = 0.75f), accent),
+                        listOf(resolvedAccent.copy(alpha = 0.75f), resolvedAccent),
                     ),
                     topLeft = Offset(0f, centerY - thickness / 2f),
                     size = Size(filled, thickness),
@@ -109,12 +116,12 @@ fun ProgressSlider(
             if (showThumb) {
                 val thumbRadius = (thickness * 1.7f).coerceAtLeast(5.dp.toPx())
                 drawCircle(
-                    color = Color.Black.copy(alpha = 0.4f),
+                    color = thumbHaloColor,
                     radius = thumbRadius + 1.5f,
                     center = Offset(filled, centerY),
                 )
                 drawCircle(
-                    color = Color.White,
+                    color = thumbColor,
                     radius = thumbRadius,
                     center = Offset(filled, centerY),
                 )

@@ -113,8 +113,9 @@ data class DownloadInfo(
 
 @Serializable
 data class LyricsInfo(
-    @SerialName("lyric_id") val lyricId: Long = 0,
-    val download_url: String = "",
+    @SerialName("lyricId") val lyricId: Long = 0,
+    @SerialName("downloadUrl") val downloadUrl: String = "",
+    @SerialName("externalLyricId") val externalLyricId: String? = null,
     val writers: List<String> = emptyList(),
 )
 
@@ -496,14 +497,55 @@ class YandexApi(
     }
 
     /**
+     * Событие волны для пакетной отправки вместе с запросом следующей партии треков
+     * (так делает десктопный клиент: feedbacks идут в одном запросе с queue).
+     */
+    data class WaveFeedbackEvent(
+        val batchId: String = "",
+        val event: WaveFeedbackEvent.Event,
+        val from: String = "desktop-sidebar-radio-default",
+    ) {
+        data class Event(
+            val type: String,
+            val timestamp: String,
+            val trackId: String? = null,
+            val totalPlayedSeconds: Double? = null,
+            val trackLengthSeconds: Double? = null,
+        )
+    }
+
+    /**
      * Следующая партия существующей сессии.
      *
      * queue — последние проигранные треки в формате `id:albumId`, от старых
      * к новым. Сервер продолжает волну после последнего элемента очереди.
+     * feedbacks — накопленные отзывы (trackFinished/skip и др.), которые
+     * отправляются в том же запросе, что и очередь, чтобы сервер учитывал их
+     * при генерации следующей партии.
      */
-    suspend fun waveSessionTracks(sessionId: String, queue: List<String>): RotorSessionResult? {
+    suspend fun waveSessionTracks(
+        sessionId: String,
+        queue: List<String>,
+        feedbacks: List<WaveFeedbackEvent>? = null,
+    ): RotorSessionResult? {
         if (sessionId.isBlank()) return null
         val payload = JSONObject().put("queue", JSONArray(queue))
+        if (feedbacks?.isNotEmpty() == true) {
+            val fbArray = JSONArray()
+            for (fb in feedbacks) {
+                val event = JSONObject()
+                    .put("type", fb.event.type)
+                    .put("timestamp", fb.event.timestamp)
+                fb.event.trackId?.let { event.put("trackId", it) }
+                fb.event.totalPlayedSeconds?.let { event.put("totalPlayedSeconds", it) }
+                fb.event.trackLengthSeconds?.let { event.put("trackLengthSeconds", it) }
+                val entry = JSONObject().put("event", event)
+                if (fb.batchId.isNotBlank()) entry.put("batchId", fb.batchId)
+                entry.put("from", fb.from)
+                fbArray.put(entry)
+            }
+            payload.put("feedbacks", fbArray)
+        }
         val body = post(
             "/rotor/session/$sessionId/tracks",
             rawJson = payload.toString(),
@@ -1495,6 +1537,18 @@ class YandexApi(
         }
     }
 
+    /** Скачивает байты по произвольному URL (например, обложка трека для галереи). */
+    suspend fun downloadBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            Http.client.newCall(request(url).build()).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                response.body?.bytes()
+            }
+        } catch (e: IOException) {
+            null
+        }
+    }
+
     /**
      * Поток UGC-трека (UUID) через новый эндпоинт `resources/v2/file-info`.
      *
@@ -1735,7 +1789,28 @@ class YandexApi(
             "/tracks/$trackId/lyrics",
             mapOf("format" to "LRC", "timeStamp" to sign.timestamp.toString(), "sign" to sign.value),
         ) ?: return null
-        return decode(result, LyricsInfo.serializer())
+        // Яндекс отдаёт camelCase (downloadUrl, lyricId); на всякий случай
+        // поддерживаем и snake_case, чтобы текст не терялся из-за формата.
+        val downloadUrl = result.optString("downloadUrl").ifBlank { result.optString("download_url") }
+        if (downloadUrl.isBlank()) return null
+        val writersArray = result.optJSONArray("writers")
+        val writers = if (writersArray != null) {
+            buildList {
+                for (i in 0 until writersArray.length()) {
+                    writersArray.optString(i).takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return LyricsInfo(
+            lyricId = result.optLong("lyricId", result.optLong("lyric_id", 0L)),
+            downloadUrl = downloadUrl,
+            externalLyricId = result.optString("externalLyricId")
+                .ifBlank { result.optString("external_lyric_id") }
+                .ifBlank { null },
+            writers = writers,
+        )
     }
 
     suspend fun lyricsText(url: String): String? = withContext(Dispatchers.IO) {
@@ -1926,5 +2001,6 @@ class YandexApi(
             val normalized = if (uri.startsWith("http")) uri else "https://$uri"
             return normalized.replace("%%", "${size}x$size")
         }
+
     }
 }

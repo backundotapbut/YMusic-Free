@@ -7,6 +7,7 @@ import android.view.View
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -14,6 +15,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
@@ -69,14 +71,18 @@ fun VibeWave(
     size: Float = 1f,
     /** id трека — используется для засеивания псевдо-ритма, когда Visualizer недоступен. */
     trackId: String = "",
+    /** Фон под волной; по умолчанию — фон текущей темы (чёрный в тёмной, светлый в светлой). */
+    backgroundColor: Color? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val renderer = remember { VibeRenderer() }
+    val resolvedBackground = backgroundColor ?: MaterialTheme.colorScheme.background
 
     // Передаём состояние в GL-поток. Массивы копируются внутри renderer,
     // чтобы кадр не увидел наполовину обновлённые данные.
     SideEffect {
+        renderer.setBackgroundColor(resolvedBackground)
         renderer.update(
             playing = playing,
             colors = if (playing) colors else PausedWaveColors,
@@ -106,8 +112,13 @@ fun VibeWave(
             // пропущенные кадры на части драйверов показывают чёрный буфер —
             // именно это выглядело как частое мерцание.
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-            setBackgroundColor(android.graphics.Color.BLACK)
+            setBackgroundColor(resolvedBackground.toArgb())
         }
+    }
+
+    // Фон GL-вьюхи и шейдера меняется вместе с темой.
+    SideEffect {
+        glView.setBackgroundColor(resolvedBackground.toArgb())
     }
 
     LaunchedEffect(glView, active) {
@@ -200,6 +211,9 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     @Volatile private var energyStrength = 1f
     @Volatile private var sizeMultiplier = 1f
     @Volatile private var trackId = ""
+    @Volatile private var bgR = 0f
+    @Volatile private var bgG = 0f
+    @Volatile private var bgB = 0f
 
     private val colorCurrent = FloatArray(18)
     private val audioRaw = FloatArray(3)
@@ -251,6 +265,12 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         this.trackId = trackId
     }
 
+    fun setBackgroundColor(color: Color) {
+        bgR = color.red
+        bgG = color.green
+        bgB = color.blue
+    }
+
     fun setHostScale(scale: Float) {
         hostScale = scale.coerceIn(0.35f, 1f)
     }
@@ -260,7 +280,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_CULL_FACE)
         GLES20.glDisable(GLES20.GL_BLEND)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClearColor(bgR, bgG, bgB, 1f)
 
         noiseUniforms.clear()
         sparkUniforms.clear()
@@ -344,10 +364,10 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         uniform1f(sparkProgram, sparkUniforms, "vTime", time)
         drawQuad(sparkProgram, quadBuffer)
 
-        // 3. Composite: цветные блобы поверх чёрного.
+        // 3. Composite: цветные блобы поверх фона текущей темы.
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClearColor(bgR, bgG, bgB, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(compositeProgram)
 
@@ -362,9 +382,9 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         uniform1f(compositeProgram, compositeUniforms, "vScale", vScale)
         GLES20.glUniform3f(
             uniform(compositeProgram, compositeUniforms, "vColorBackground"),
-            0f,
-            0f,
-            0f,
+            bgR,
+            bgG,
+            bgB,
         )
         GLES20.glUniform3fv(
             uniform(compositeProgram, compositeUniforms, "vColor"),

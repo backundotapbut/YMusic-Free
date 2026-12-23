@@ -75,6 +75,7 @@ import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlayerViewModel
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import kotlinx.coroutines.flow.collectLatest
@@ -204,7 +205,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = bottomInsetPadding(24.dp),
     ) {
         item {
             Spacer(Modifier.height(16.dp))
@@ -394,7 +395,7 @@ private fun PlaylistRow(
             .padding(vertical = 5.dp)
             .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onOpen)
-            .glassSurface(shape = RoundedCornerShape(18.dp))
+            .glassSurface()
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -490,7 +491,7 @@ private fun PlaylistCover(playlist: Playlist, size: androidx.compose.ui.unit.Dp)
                 .clip(RoundedCornerShape(14.dp))
                 .background(
                     Brush.linearGradient(
-                        listOf(Color(0xFF2A2440), Color(0xFF15131C)),
+                        listOf(Color(0xFF2A2A2A), Color(0xFF121212)),
                     ),
                 ),
             contentAlignment = Alignment.Center,
@@ -498,7 +499,7 @@ private fun PlaylistCover(playlist: Playlist, size: androidx.compose.ui.unit.Dp)
             Text(
                 text = playlist.title.take(1).uppercase(),
                 style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                color = Color.White.copy(alpha = 0.85f),
             )
         }
     }
@@ -643,7 +644,7 @@ private fun PlaylistDetail(
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 16.dp),
         state = listState,
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = bottomInsetPadding(24.dp),
     ) {
         item {
             Spacer(Modifier.height(8.dp))
@@ -916,7 +917,7 @@ private fun DetailActionButton(
                 if (primary) {
                     Modifier.background(MaterialTheme.colorScheme.primary)
                 } else {
-                    Modifier.glassSurface(shape = RoundedCornerShape(22.dp))
+                    Modifier.glassSurface()
                 },
             )
             .clickable { onClick() }

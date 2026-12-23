@@ -12,6 +12,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
@@ -40,6 +41,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /**
@@ -182,8 +185,13 @@ class MusicRepository(
     private var previousTrackId: String? = null
     private var previousTrack: Track? = null
     private var previousSource: QueueSource? = null
-    private var previousStartedAtMs: Long = 0L
-    private var previousAccumulatedSec: Int = 0
+    /**
+     * Сериализует отправку feedback-событий сессии: события создаются в разных
+     * корутинах, и без этой блокировки на плохой сети они доходят до сервера
+     * вперемешку (skip старого трека после trackStarted нового), что размывает
+     * сигнал рекомендаций.
+     */
+    private val sessionFeedbackMutex = Mutex()
     /** Текущая пара отчётов START/END для сервера Яндекса. */
     private var activePlay: ActivePlay? = null
     private var queueEndHandling = false
@@ -304,8 +312,8 @@ class MusicRepository(
                 resumeOrStartPlayback()
             }
             val remaining = player.mediaItemCount - player.currentMediaItemIndex - 1
-            WaveTrace.log("WAVE REUSE", "remaining=$remaining extend=${remaining <= 2}")
-            if (remaining <= 2) extendWave()
+            WaveTrace.log("WAVE REUSE", "remaining=$remaining extend=${remaining <= 0}")
+            if (remaining <= 0) extendWave()
             return
         }
 
@@ -440,8 +448,6 @@ class MusicRepository(
      */
     private fun forgetPreviousTrack() {
         previousTrackId = null
-        previousStartedAtMs = System.currentTimeMillis()
-        previousAccumulatedSec = 0
         skipFeedbackSentFor = null
     }
 
@@ -475,7 +481,10 @@ class MusicRepository(
         _isLoading.value = true
         try {
             val detail = api.playlist(uid, kind)
-            val tracks = preloadedTracks ?: detail?.tracks?.mapNotNull { it.track } ?: emptyList()
+            val rawTracks = preloadedTracks ?: detail?.tracks?.mapNotNull { it.track } ?: emptyList()
+            // Защита от дублей: даже если вышележащий слой (кэш/пагинация/поиск)
+            // уже содержит повторы, в очереди один и тот же трек должен быть один раз.
+            val tracks = rawTracks.distinctBy { it.id }
             if (tracks.isEmpty()) return onError("плейлист пуст")
             deactivateWave()
             _tracks.value = tracks
@@ -517,7 +526,7 @@ class MusicRepository(
                 val fetched = runCatching { api.likedTracksByIds(id, wantedIds) }
                     .getOrDefault(emptyList())
                 val byId = fetched.associateBy { it.id }
-                val merged = wantedIds.mapNotNull { byId[it] ?: cached[it] }
+                val merged = wantedIds.mapNotNull { byId[it] ?: cached[it] }.distinctBy { it.id }
                 if (merged.isNotEmpty()) cache.mergeLikedTracks(merged)
                 merged
             }
@@ -557,7 +566,7 @@ class MusicRepository(
                 val fetched = runCatching { api.dislikedTracksByIds(id, wantedIds) }
                     .getOrDefault(emptyList())
                 val byId = fetched.associateBy { it.id }
-                val merged = wantedIds.mapNotNull { byId[it] ?: cached[it] }
+                val merged = wantedIds.mapNotNull { byId[it] ?: cached[it] }.distinctBy { it.id }
                 if (merged.isNotEmpty()) cache.mergeDislikedTracks(merged)
                 merged
             }
@@ -1150,12 +1159,18 @@ class MusicRepository(
         if (tracks.isEmpty()) {
             return onError("нет треков для воспроизведения")
         }
+        // Единая точка защиты очереди от дублей: перемешивание, переходы
+        // next/previous и список очереди работают по `_tracks`, поэтому
+        // повтор id здесь гарантированно превращался бы в «размножение»
+        // треков после shuffle. Ручное «добавить в очередь» идёт мимо
+        // setPlaylist и по-прежнему может добавить трек повторно.
+        val uniqueTracks = tracks.distinctBy { it.id }
 
         val shuffle = applyShuffle && _shuffleEnabled.value
         val queue = when {
-            !shuffle -> tracks
-            keepStart && startIndex >= 0 -> shuffledKeepingIndex(tracks, startIndex)
-            else -> tracks.shuffled()
+            !shuffle -> uniqueTracks
+            keepStart && startIndex >= 0 -> shuffledKeepingIndex(uniqueTracks, startIndex)
+            else -> uniqueTracks.shuffled()
         }
 
         // Решаем URL только для стартового трека немедленно.
@@ -1174,7 +1189,7 @@ class MusicRepository(
         capturePlayPosition()
         finalizeActivePlay(changeReason = "other_track")
 
-        if (applyShuffle) _originalTracks = tracks
+        if (applyShuffle) _originalTracks = uniqueTracks
         _tracks.value = queue
 
         val items = mutableListOf<MediaItem>()
@@ -1313,7 +1328,30 @@ class MusicRepository(
         }
     }
 
-    private fun placeholderUrl(trackId: String): String = "placeholder://track/$trackId"
+    private fun placeholderUrl(trackId: String): String = "$PLACEHOLDER_URL_PREFIX$trackId"
+
+    /** Схема URI для трассировки без утечки пути/параметров ссылки. */
+    private fun uriSchemeOf(uri: String?): String {
+        if (uri == null) return "none"
+        return uri.substringBefore(":", missingDelimiterValue = "none")
+    }
+
+    /**
+     * URI, который ExoPlayer реально пытался открыть при ошибке, из DataSpec.
+     * Нужен, чтобы отличить устаревшую ошибку старого placeholder'а от ошибки
+     * уже подставленного реального URL.
+     */
+    private fun failedDataSourceUri(error: PlaybackException): String? {
+        var cause: Throwable? = error.cause
+        val visited = HashSet<Throwable>()
+        while (cause != null && visited.add(cause)) {
+            if (cause is HttpDataSource.HttpDataSourceException) {
+                return cause.dataSpec.uri.toString()
+            }
+            cause = cause.cause
+        }
+        return null
+    }
 
     /** Уникальный id для каждого MediaItem: по нему MediaSession обновляет уведомление. */
     private var mediaItemSeq = 0L
@@ -1693,11 +1731,11 @@ class MusicRepository(
                 if (fetched != null) {
                     _likedIds.value = fetched.toSet()
                     cache.saveLikedIds(fetched)
-                    return fetched
+                    return fetched.distinct()
                 }
             }
         }
-        return cache.likedIds().ifEmpty { _likedIds.value.toList() }
+        return cache.likedIds().ifEmpty { _likedIds.value.toList() }.distinct()
     }
 
     /** Упорядоченный список id дизлайкнутых треков. */
@@ -1709,11 +1747,11 @@ class MusicRepository(
                 if (fetched != null) {
                     _dislikedIds.value = fetched.toSet()
                     cache.saveDislikedIds(fetched)
-                    return fetched
+                    return fetched.distinct()
                 }
             }
         }
-        return cache.dislikedIds().ifEmpty { _dislikedIds.value.toList() }
+        return cache.dislikedIds().ifEmpty { _dislikedIds.value.toList() }.distinct()
     }
 
     /**
@@ -1957,6 +1995,18 @@ class MusicRepository(
             )
             return
         }
+        // Ротор-сессия знает только каталожные trackId. События UGC-треков
+        // сервер отклоняет с HTTP 400 («trackId is not an integer»): это шум,
+        // а не сигнал, поэтому не отправляем их вовсе — ни сейчас, ни из
+        // офлайн-очереди.
+        val rotorId = _tracks.value.firstOrNull { it.id == trackId }?.rotorTrackId() ?: trackId
+        if (!ROTOR_ID_REGEX.matches(rotorId)) {
+            WaveTrace.log(
+                "FEEDBACK DROP",
+                "type=$type track=$trackId reason=non-rotor-track rotorId=$rotorId",
+            )
+            return
+        }
         if (isEffectivelyOffline()) {
             enqueueWaveFeedback(type, trackId, seconds, snapshot)
             return
@@ -1965,21 +2015,22 @@ class MusicRepository(
             val sessionId = snapshot.sessionId ?: return
             val track = _tracks.value.firstOrNull { it.id == trackId }
             val length = track?.durationMs?.takeIf { it > 0 }?.div(1000.0)
-            val rotorId = track?.rotorTrackId() ?: trackId.toString()
             WaveTrace.log(
                 "FEEDBACK SESSION",
                 "type=$type track=$trackId rotorId=$rotorId session=$sessionId batch=${snapshot.batchId} " +
                     "played=$seconds length=${if (type == "trackFinished") length else null} from=${snapshot.from}",
             )
-            val ok = api.waveSessionFeedback(
-                sessionId = sessionId,
-                type = type,
-                batchId = snapshot.batchId,
-                trackId = rotorId,
-                totalPlayedSeconds = seconds,
-                trackLengthSeconds = if (type == "trackFinished") length else null,
-                from = snapshot.from,
-            )
+            val ok = sessionFeedbackMutex.withLock {
+                api.waveSessionFeedback(
+                    sessionId = sessionId,
+                    type = type,
+                    batchId = snapshot.batchId,
+                    trackId = rotorId,
+                    totalPlayedSeconds = seconds,
+                    trackLengthSeconds = if (type == "trackFinished") length else null,
+                    from = snapshot.from,
+                )
+            }
             WaveTrace.log("FEEDBACK RESULT", "type=$type track=$rotorId session ok=$ok")
             return
         }
@@ -2484,11 +2535,13 @@ class MusicRepository(
         flushPlayReports()
         refreshOnlineData(notify = true)
         refreshQueueSubstitutions()
-        flushWaveFeedback()
-        if (!waveActive) return
+        if (!waveActive) {
+            flushWaveFeedback()
+            return
+        }
         val generation = waveGeneration
         val remaining = player.mediaItemCount - player.currentMediaItemIndex - 1
-        if (wavePendingExtend || remaining <= 2) {
+        if (wavePendingExtend || remaining <= 0) {
             WaveTrace.log(
                 "NETWORK RESTORED",
                 "wave pending=$wavePendingExtend remaining=$remaining stoppedOffline=$waveStoppedOffline " +
@@ -2505,6 +2558,8 @@ class MusicRepository(
                 waveStoppedOffline = false
             }
         }
+        // Досылаем те feedback, которые не попали в батч extendWave.
+        flushWaveFeedback()
     }
 
     /** Обновляет токен, аккаунт и лайки. Вызывается только при наличии сети. */
@@ -2682,16 +2737,27 @@ class MusicRepository(
             try {
                 // Сначала проверяем кэш.
                 val cached = runCatching { lyricsCache.get(track.id) }.getOrNull()
-                if (cached != null) {
+                val cacheUsable = cached != null &&
+                    cached.plain.isNotBlank() &&
+                    !cached.plain.equals("null", ignoreCase = true)
+                // Пока читали кэш/ходили в сеть, пользователь мог переключить
+                // трек — тогда результат для старого трека показывать нельзя.
+                fun stillCurrent(): Boolean = _currentTrack.value?.id == track.id
+                if (cacheUsable && cached != null) {
+                    if (!stillCurrent()) return@launch
                     _lyrics.value = if (!current.syncLyrics) {
                         cached.copy(synced = false, lines = emptyList())
                     } else {
                         cached
                     }
                     _lyricsLoading.value = false
-                    return@launch
+                    // Синхронизированный кэш окончательный. А вот обычный текст
+                    // (например, старый LRCLIB без меток) пробуем улучшить до
+                    // синхронизированного из другого источника, если есть сеть.
+                    if (cached.synced || _isOffline.value || !current.syncLyrics) return@launch
                 }
                 if (_isOffline.value) return@launch
+                if (!cacheUsable) _lyricsLoading.value = true
                 val result = runCatching { lyricsRepo.lyrics(track, current.lyricsSource) }.getOrNull()
                 val found = (result as? LyricsRepository.Result.Found)?.lyrics
                 // Иногда сервер отдаёт строку "null" — это не текст песни.
@@ -2700,12 +2766,19 @@ class MusicRepository(
                     plain.isNotEmpty() && !plain.equals("null", ignoreCase = true)
                 }
                 if (cleaned != null) {
-                    // Сохраняем в кэш.
-                    scope.launch { runCatching { lyricsCache.put(cleaned) } }
-                    _lyrics.value = if (!current.syncLyrics) {
-                        cleaned.copy(synced = false, lines = emptyList())
-                    } else {
-                        cleaned
+                    val shouldReplace = !cacheUsable || cleaned.synced || cached?.synced != true
+                    if (shouldReplace) {
+                        // Сохраняем в кэш.
+                        scope.launch { runCatching { lyricsCache.put(cleaned) } }
+                    }
+                    // Не перетираем уже показанный синхронизированный текст
+                    // обычным, если синхронизации нет.
+                    if ((cleaned.synced || !cacheUsable) && stillCurrent()) {
+                        _lyrics.value = if (!current.syncLyrics) {
+                            cleaned.copy(synced = false, lines = emptyList())
+                        } else {
+                            cleaned
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -2764,28 +2837,34 @@ class MusicRepository(
         if (snapshot.tracks.isEmpty()) return
 
         deactivateWave()
-        _tracks.value = snapshot.tracks
+        // Старый снимок мог сохранить очередь с дублями (до исправления) —
+        // чистим при восстановлении, чтобы они не всплыли в UI очереди.
+        val restoredTracks = snapshot.tracks.distinctBy { it.id }
+        if (restoredTracks.isEmpty()) return
+        _tracks.value = restoredTracks
         _queueSource.value = snapshot.source
         _shuffleEnabled.value = snapshot.shuffle
         _repeatMode.value = snapshot.repeatMode
         _originalTracks = if (snapshot.originalIds.isNotEmpty()) {
-            val byId = snapshot.tracks.associateBy { it.id }
-            val ordered = snapshot.originalIds.mapNotNull { byId[it] }.toMutableList()
+            val byId = restoredTracks.associateBy { it.id }
+            val ordered = snapshot.originalIds.mapNotNull { byId[it] }
+                .distinctBy { it.id }
+                .toMutableList()
             val known = ordered.mapTo(HashSet()) { it.id }
-            ordered += snapshot.tracks.filter { it.id !in known }
+            ordered += restoredTracks.filter { it.id !in known }
             ordered
         } else {
-            snapshot.tracks
+            restoredTracks
         }
 
-        val index = snapshot.index.coerceIn(0, snapshot.tracks.lastIndex)
-        val start = snapshot.tracks[index]
+        val index = snapshot.index.coerceIn(0, restoredTracks.lastIndex)
+        val start = restoredTracks[index]
         val url = resolveForPlayback(start)
-        val items = snapshot.tracks.mapIndexed { i, track ->
+        val items = restoredTracks.mapIndexed { i, track ->
             if (i == index && url != null) mediaItem(url, spoofed(track))
             else mediaItem(placeholderUrl(track.id), spoofed(track))
         }
-        _addedIds.value = snapshot.tracks.map { it.id }
+        _addedIds.value = restoredTracks.map { it.id }
         player.setMediaItems(items, index, snapshot.positionMs.coerceAtLeast(0))
         // Порядок уже восстановлен из снимка; Media3 shuffle всегда выключен.
         player.shuffleModeEnabled = false
@@ -2893,17 +2972,23 @@ class MusicRepository(
     /**
      * Закрывает текущую пару START/END. END отправляется ровно один раз;
      * START всегда уходит раньше END (ждём job старта).
+     *
+     * Возвращает реально прослушанные секунды трека — те же данные, что уходят
+     * в отчёт о воспроизведении. Feedback волны обязан использовать именно их:
+     * настенные часы с паузами годятся только для отчёта, а не для сигнала
+     * рекомендаций (пауза не должна считаться прослушиванием).
+     * null — если пара не была начата или уже закрыта.
      */
     private fun finalizeActivePlay(
         changeReason: String,
         completed: Boolean = false,
         isRepeated: Boolean = false,
-    ) {
-        val play = activePlay ?: return
-        if (play.ended) return
+    ): Double? {
+        val play = activePlay ?: return null
+        if (play.ended) return null
         play.ended = true
         activePlay = null
-        if (!play.started) return
+        if (!play.started) return null
 
         val now = System.currentTimeMillis()
         var playedMs = play.accumulatedMs
@@ -2960,6 +3045,7 @@ class MusicRepository(
             }
             flushPlayReports()
         }
+        return totalSec
     }
 
     /** Трек играет из скачанного файла/кэша, а не из сети. */
@@ -3067,21 +3153,24 @@ class MusicRepository(
                     "sameEntity=$sameEntity suppress=$suppressFeedback waveActive=$waveActive " +
                     "prevTrack=$previousTrackId items=${player.mediaItemCount}",
             )
+            // Замена placeholder на реальный URL (или другая правка плейлиста
+            // вокруг текущего элемента) — не новый старт трека. Иначе повторно
+            // уходил trackStarted и сбрасывалось время текущего трека.
+            if (sameEntity) return
             // Закрываем пару START/END предыдущего трека: авто-переход — finish,
             // ручной — skip/back_skip. Для повтора трека isRepeated=true.
-            // sameEntity — это замена placeholder на реальный URL, а не новый трек.
-            if (!sameEntity) {
-                finalizeActivePlay(
-                    changeReason = transitionChangeReason(reason, previousIndex, newIndex),
-                    completed = auto,
-                    isRepeated = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT,
-                )
-            }
+            val finalizedPlayedSec = finalizeActivePlay(
+                changeReason = transitionChangeReason(reason, previousIndex, newIndex),
+                completed = auto,
+                isRepeated = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT,
+            )
             // Предыдущий трек считается прослушанным (или пропущенным) только в волне.
             val previous = previousTrackId
             if (previous != null && previous != trackId && !suppressFeedback && waveActive) {
-                val seconds = previousAccumulatedSec +
-                    ((System.currentTimeMillis() - previousStartedAtMs) / 1000.0).coerceAtLeast(0.0)
+                // Честное время прослушивания: паузы не считаются прослушиванием.
+                // Настенные часы раньше давали trackFinished с «прослушанными»
+                // часами (трек 2 мин — 32 884 с) и портили модель рекомендаций.
+                val seconds = finalizedPlayedSec ?: 0.0
                 // Автопереход означает, что трек дослушан. Ручной переход/выбор
                 // другого трека — это skip; trackFinished в таком случае портит волну.
                 val feedbackType = if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
@@ -3112,14 +3201,10 @@ class MusicRepository(
             previousTrack = _tracks.value.firstOrNull { it.id == trackId }
             previousSource = _queueSource.value
             previousTrackId = trackId
-            previousStartedAtMs = System.currentTimeMillis()
-            previousAccumulatedSec = 0
-            if (!sameEntity) {
-                beginPlay(trackId)
-                // Бесшовный автопереход не вызывает onIsPlayingChanged,
-                // поэтому START нового трека запускаем здесь же.
-                ensureActivePlayStarted()
-            }
+            beginPlay(trackId)
+            // Бесшовный автопереход не вызывает onIsPlayingChanged,
+            // поэтому START нового трека запускаем здесь же.
+            ensureActivePlayStarted()
 
             // Скачанный трек не требует сети: даём защитное окно, чтобы
             // фоновые проверки не перевели приложение в офлайн сразу после
@@ -3129,7 +3214,9 @@ class MusicRepository(
             val track = _tracks.value.firstOrNull { it.id == trackId }
             if (waveActive && track != null) {
                 val rotorId = track.rotorTrackId()
-                if (waveHistory.lastOrNull() != rotorId) {
+                // UGC-треков в истории волны быть не должно: их id (UUID)
+                // сервер не принимает в feedback и в очереди продления.
+                if (ROTOR_ID_REGEX.matches(rotorId) && waveHistory.lastOrNull() != rotorId) {
                     waveHistory.addLast(rotorId)
                     while (waveHistory.size > 2) waveHistory.removeFirst()
                 }
@@ -3175,7 +3262,7 @@ class MusicRepository(
                         "radioStartedSent=$radioStartedSent",
                 )
             }
-            if (waveActive && remaining <= 2) scope.launch { extendWave() }
+            if (waveActive && remaining <= 0) scope.launch { extendWave() }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -3187,9 +3274,12 @@ class MusicRepository(
                 val replacementConfigured =
                     track != null && censor.hasConfiguredAudioReplacement(trackId, track)
                 val currentUri = player.currentMediaItem?.localConfiguration?.uri?.toString()
+                val failedUri = failedDataSourceUri(error)
+                val placeholderFailed = failedUri?.startsWith("placeholder://") == true
                 WaveTrace.log(
                     "PLAYER ERROR",
-                    "track=$trackId code=${error.errorCodeName} uriScheme=${currentUri?.substringBefore("://")} " +
+                    "track=$trackId code=${error.errorCodeName} uriScheme=${uriSchemeOf(currentUri)} " +
+                        "failedUriScheme=${uriSchemeOf(failedUri)} placeholderFailed=$placeholderFailed " +
                         "waveActive=$waveActive mode=${if (usingSession) "session" else "legacy"} " +
                         "session=$radioSessionId",
                 )
@@ -3201,6 +3291,20 @@ class MusicRepository(
                 if (currentUri?.startsWith("placeholder://") == true) {
                     Log.d(TAG, "placeholder playback error, awaiting URL for $trackId")
                     if (playCurrentPlaceholder()) return@launch
+                } else if (placeholderFailed) {
+                    // Ошибка относится к старому placeholder'у, который резолвер
+                    // уже заменил реальным URL, пока onPlayerError ждал доставки
+                    // на главный поток. Это не ошибка нового источника: тот же
+                    // трек не пропускаем, устаревшую ошибку другого трека игнорируем.
+                    val failedTrackId = failedUri?.removePrefix("placeholder://track/")
+                    val currentTag = player.currentMediaItem?.localConfiguration?.tag as? String
+                    if (failedTrackId != null && failedTrackId == currentTag) {
+                        // На случай, если ExoPlayer уже успел зафиксировать
+                        // состояние ошибки, заново готовим текущий элемент.
+                        player.prepare()
+                        player.play()
+                    }
+                    return@launch
                 }
 
                 // Сначала только источники подмены: скачанная подмена, локальный
@@ -3220,18 +3324,40 @@ class MusicRepository(
                 // Не повторяем URL, на котором уже упали: иначе бесконечный цикл.
                 val spoofFallback = spoofCandidates.firstOrNull { it != currentUri }
 
+                // Локальный файл уже не работает: если текущий источник — именно
+                // скачанный файл, предлагать его снова бессмысленно (битый файл
+                // падает каждый раз: PARSING_CONTAINER_MALFORMED из-за дырки в
+                // загрузке). Идём в сеть и удаляем запись, чтобы трек
+                // перекачался заново.
+                val downloadRecord = downloads.downloadedTrack(trackId)
+                val localUrl = downloads.localUrlById(trackId)
+                val localFileFailed = downloadRecord != null && !downloadRecord.isSpoofed &&
+                    localUrl != null && localUrl == currentUri
+
                 // Оригинал — только если подмена вообще не настроена.
-                val originalFallback = if (spoofFallback == null && !replacementConfigured) {
-                    (downloads.localUrlById(trackId)
-                        ?: if (networkAllowed) {
-                            runCatching {
-                                resolver.streamUrl(trackId, isUgc = track?.isUgc == true)
-                            }.getOrNull()
-                        } else {
-                            null
-                        })?.takeIf { it != currentUri }
+                val networkUrl = if (networkAllowed) {
+                    runCatching {
+                        resolver.streamUrl(trackId, isUgc = track?.isUgc == true)
+                    }.getOrNull()
                 } else {
                     null
+                }
+                val originalFallback = if (spoofFallback == null && !replacementConfigured) {
+                    if (localFileFailed) {
+                        networkUrl?.takeIf { it != currentUri }
+                    } else {
+                        (localUrl ?: networkUrl)?.takeIf { it != currentUri }
+                    }
+                } else {
+                    null
+                }
+                if (localFileFailed) {
+                    WaveTrace.log(
+                        "DOWNLOAD CORRUPT",
+                        "track=$trackId file=${uriSchemeOf(currentUri)} fallbackFound=${originalFallback != null} " +
+                            "removing record networkAllowed=$networkAllowed",
+                    )
+                    scope.launch { runCatching { downloads.delete(trackId) } }
                 }
 
                 val fallback = spoofFallback ?: originalFallback
@@ -3248,16 +3374,18 @@ class MusicRepository(
                 // Не спасти: переходим к следующему треку.
                 // Повторные onPlayerError по тому же треку не должны слать
                 // дубликат skip: фиксируем отправку до перехода.
+                // Закрываем пару отчётов до skip-события: его totalPlayedSeconds
+                // должен быть честным (без времени паузы/буферизации), иначе
+                // сервер получает мусорный сигнал и портит рекомендации.
+                capturePlayPosition()
+                val playedSeconds = finalizeActivePlay(changeReason = "skip") ?: elapsedSeconds()
                 if (waveActive && skipFeedbackSentFor != trackId) {
-                    val playedSeconds = elapsedSeconds()
                     val snapshot = feedbackSnapshot(trackId)
                     skipFeedbackSentFor = trackId
                     scope.launch {
                         runCatching { sendFeedback("skip", trackId, playedSeconds, snapshot) }
                     }
                 }
-                capturePlayPosition()
-                finalizeActivePlay(changeReason = "skip")
                 if (player.hasNextMediaItem()) {
                     player.seekToNextMediaItem()
                     prepareAndPlay()
@@ -3329,6 +3457,10 @@ class MusicRepository(
         }
     }
 
+    /** Скачивает байты обложки по URL (для сохранения в галерею). */
+    suspend fun downloadCoverBytes(url: String): ByteArray? =
+        api.downloadBytes(url)
+
     companion object {
         private const val TAG = "MusicRepository"
         private const val SESSION_FROM = "desktop-sidebar-radio-default"
@@ -3336,6 +3468,13 @@ class MusicRepository(
         private const val LIKED_PLAYLIST_KIND = 3L
         const val USER_WAVE = "user:onyourwave"
         private const val MAX_PENDING_WAVE_FEEDBACK = 120
+        private const val PLACEHOLDER_URL_PREFIX = "placeholder://track/"
+        /**
+         * Ротор-сессия принимает только каталожные trackId: число или
+         * `id:albumId`. UGC-треки (UUID) сервер отклоняет с HTTP 400, поэтому
+         * такие id не отправляются в feedback и не попадают в очередь продления.
+         */
+        private val ROTOR_ID_REGEX = Regex("^\\d+(:\\d+)?$")
     }
 }
 

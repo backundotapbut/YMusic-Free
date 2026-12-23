@@ -50,6 +50,7 @@ import com.ymusicfree.ui.DetailRoute
 import com.ymusicfree.ui.PlayerViewModel
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import java.io.File
@@ -127,7 +128,7 @@ fun DetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(bottom = 28.dp),
+            contentPadding = bottomInsetPadding(28.dp),
         ) {
             item {
                 Spacer(Modifier.height(8.dp))
@@ -154,7 +155,7 @@ fun DetailScreen(
                             modifier = Modifier
                                 .size(120.dp)
                                 .clip(RoundedCornerShape(20.dp))
-                                .glassSurface(shape = RoundedCornerShape(20.dp)),
+                                .glassSurface(),
                         )
                     }
                     Spacer(Modifier.width(14.dp))
@@ -294,7 +295,7 @@ private fun DetailButton(
                 if (primary) {
                     Modifier.background(MaterialTheme.colorScheme.primary)
                 } else {
-                    Modifier.glassSurface(shape = RoundedCornerShape(22.dp))
+                    Modifier.glassSurface()
                 },
             )
             .clickable { onClick() }

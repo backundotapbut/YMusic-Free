@@ -53,6 +53,7 @@ import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.ui.PlayerViewModel
 import com.ymusicfree.ui.components.TrackRow
 import com.ymusicfree.ui.components.VibeWave
+import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.components.rememberCoverPaletteForTrack
 import com.ymusicfree.ui.theme.TextSecondary
@@ -129,7 +130,7 @@ fun HomeScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = bottomInsetPadding(24.dp),
     ) {
         item {
             Spacer(Modifier.height(16.dp))
@@ -340,7 +341,7 @@ private fun WaveControls(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(18.dp))
-                    .glassSurface(shape = RoundedCornerShape(18.dp), strength = 1.3f)
+                    .glassSurface(strength = 1.3f)
                     .clickable {
                         editing = null
                         menuOpen = true

@@ -1,7 +1,12 @@
 package com.ymusicfree.ui
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +19,7 @@ import com.ymusicfree.data.OfflineBehaviour
 import com.ymusicfree.data.QueueEndBehaviour
 import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.SettingsStore
+import com.ymusicfree.data.YandexApi
 import com.ymusicfree.data.TokenStore
 import com.ymusicfree.data.WaveStyle
 import com.ymusicfree.data.model.Album
@@ -45,6 +51,15 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import android.util.Log
 import java.io.File
+
+/** Действие оценки трека, требующее подтверждения (если включено в настройках). */
+enum class RatingConfirmationAction { UNLIKE, DISLIKE }
+
+/** Отложенное действие лайка/дизлайка, ожидающее подтверждения пользователя. */
+data class RatingConfirmation(
+    val track: Track,
+    val action: RatingConfirmationAction,
+)
 
 /** Состояние входа: код или готовый токен. */
 data class AuthState(
@@ -219,6 +234,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _banner = MutableStateFlow<String?>(null)
     val banner: StateFlow<String?> = _banner.asStateFlow()
 
+    /** Подтверждение снятия лайка / установки дизлайка (диалог в UI). */
+    private val _ratingConfirmation = MutableStateFlow<RatingConfirmation?>(null)
+    val ratingConfirmation: StateFlow<RatingConfirmation?> = _ratingConfirmation.asStateFlow()
+
     private val _detail = MutableStateFlow(DetailState())
     val detail: StateFlow<DetailState> = _detail.asStateFlow()
 
@@ -333,6 +352,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var likedLoadedCount = 0
     private var dislikedIdsOrdered: List<String> = emptyList()
     private var dislikedLoadedCount = 0
+    /** Защита от параллельного запуска полной догрузки лайков/дизлайков. */
+    private var allTracksLoading = false
 
     init {
         viewModelScope.launch {
@@ -495,6 +516,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleLike(track: Track) {
+        val isLiked = music.likedIds.value.contains(track.id)
+        if (isLiked && settingsState.value.confirmLikeDislike) {
+            _ratingConfirmation.value = RatingConfirmation(track, RatingConfirmationAction.UNLIKE)
+            return
+        }
+        applyLike(track)
+    }
+
+    private fun applyLike(track: Track) {
         // Обложка «Мне нравится» — последний добавленный трек, поэтому
         // обновляем её сразу, не дожидаясь перезагрузки списка плейлистов.
         val willLike = !music.likedIds.value.contains(track.id)
@@ -503,10 +533,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleDislike() {
-        music.currentTrack.value?.let { music.toggleDislike(it) }
+        music.currentTrack.value?.let { toggleDislike(it) }
     }
 
-    fun toggleDislike(track: Track) = music.toggleDislike(track)
+    fun toggleDislike(track: Track) {
+        val isDisliked = music.dislikedIds.value.contains(track.id)
+        if (!isDisliked && settingsState.value.confirmLikeDislike) {
+            _ratingConfirmation.value = RatingConfirmation(track, RatingConfirmationAction.DISLIKE)
+            return
+        }
+        applyDislike(track)
+    }
+
+    private fun applyDislike(track: Track) = music.toggleDislike(track)
+
+    fun confirmRatingAction() {
+        val pending = _ratingConfirmation.value ?: return
+        _ratingConfirmation.value = null
+        when (pending.action) {
+            RatingConfirmationAction.UNLIKE -> applyLike(pending.track)
+            RatingConfirmationAction.DISLIKE -> applyDislike(pending.track)
+        }
+    }
+
+    fun dismissRatingConfirmation() {
+        _ratingConfirmation.value = null
+    }
 
     fun seekTo(positionMs: Long) = music.seekTo(positionMs)
 
@@ -1102,7 +1154,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 Log.d(TAG, "loadAllTracksForSearch: already loaded ${playlistAllTracks.size} tracks, skipping")
                 return@launch
             }
-            if (kind == Playlist.LIKED_KIND) loadAllLikedTracks() else loadAllDislikedTracks()
+            // Защита от параллельного запуска: поиск вызывает догрузку на
+            // каждое изменение запроса, и два одновременных прохода могли
+            // добавить одни и те же чанки дважды.
+            if (allTracksLoading) return@launch
+            allTracksLoading = true
+            try {
+                if (kind == Playlist.LIKED_KIND) loadAllLikedTracks() else loadAllDislikedTracks()
+            } finally {
+                allTracksLoading = false
+            }
         } else {
             // Для обычных плейлистов догружаем все треки из API, если они ещё не загружены.
             if (_playlistHasMore.value && !_playlistLoadingMore.value) {
@@ -1136,12 +1197,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (allFetchedRaw.isNotEmpty()) {
             container.cache.mergeLikedTracks(allFetchedRaw)
             val allFetched = spoofedAll(allFetchedRaw)
-            playlistAllTracks = playlistAllTracks + allFetched
+            // API может вернуть один и тот же трек в разных чанках или в
+            // неожиданном порядке — склеиваем без дублей, иначе в списке
+            // «Мне нравится» и в очереди появлялись копии.
+            playlistAllTracks = mergeTracks(playlistAllTracks, allFetched)
             _playlistAllTracksFlow.value = playlistAllTracks
-            _playlistTracks.value = _playlistTracks.value + allFetched
+            _playlistTracks.value = mergeTracks(_playlistTracks.value, allFetched)
+            _likedTracks.value = mergeTracks(_likedTracks.value, allFetched)
+            likedLoadedCount = likedIdsOrdered.size
+            _playlistHasMore.value = false
+        } else {
+            // Сеть/API не ответили — разрешаем повторную попытку при следующем поиске.
+            allTracksLoaded = false
         }
-        likedLoadedCount = likedIdsOrdered.size
-        _playlistHasMore.value = false
         Log.d(TAG, "loadAllLikedTracks: done, total=${playlistAllTracks.size}")
     }
 
@@ -1170,13 +1238,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (allFetchedRaw.isNotEmpty()) {
             container.cache.mergeDislikedTracks(allFetchedRaw)
             val allFetched = spoofedAll(allFetchedRaw)
-            playlistAllTracks = playlistAllTracks + allFetched
+            playlistAllTracks = mergeTracks(playlistAllTracks, allFetched)
             _playlistAllTracksFlow.value = playlistAllTracks
-            _playlistTracks.value = _playlistTracks.value + allFetched
-            _dislikedTracks.value = _dislikedTracks.value + allFetched
+            _playlistTracks.value = mergeTracks(_playlistTracks.value, allFetched)
+            _dislikedTracks.value = mergeTracks(_dislikedTracks.value, allFetched)
+            dislikedLoadedCount = dislikedIdsOrdered.size
+            _playlistHasMore.value = false
+        } else {
+            allTracksLoaded = false
         }
-        dislikedLoadedCount = dislikedIdsOrdered.size
-        _playlistHasMore.value = false
         Log.d(TAG, "loadAllDislikedTracks: done, total=${playlistAllTracks.size}")
     }
 
@@ -1197,7 +1267,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             fetched.ifEmpty { firstIds.mapNotNull { cached[it] } }
         }
         likedLoadedCount = firstIds.size
-        val displayTracks = spoofedAll(tracks)
+        val displayTracks = spoofedAll(tracks).distinctBy { it.id }
         playlistAllTracks = displayTracks
         _likedTracks.value = displayTracks
         _playlistTracks.value = displayTracks
@@ -1230,7 +1300,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             fetched.ifEmpty { firstIds.mapNotNull { cached[it] } }
         }
         dislikedLoadedCount = firstIds.size
-        val displayTracks = spoofedAll(tracks)
+        val displayTracks = spoofedAll(tracks).distinctBy { it.id }
         playlistAllTracks = displayTracks
         _dislikedTracks.value = displayTracks
         _playlistTracks.value = displayTracks
@@ -1252,7 +1322,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _banner.value = "нужен вход в аккаунт"
             return
         }
-        val cached = spoofedAll(container.cache.playlistTracks(kind))
+        val cached = spoofedAll(container.cache.playlistTracks(kind)).distinctBy { it.id }
         Log.d(TAG, "loadNormalPlaylistFirstPage(kind=$kind) cached=${cached.size}")
         if (cached.isNotEmpty()) {
             playlistAllTracks = cached
@@ -1380,7 +1450,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 likedLoadedCount += nextIds.size
                 _playlistHasMore.value = likedLoadedCount < likedIdsOrdered.size
             } else {
-                val next = playlistAllTracks.drop(_playlistTracks.value.size).take(50)
+                // Берём следующие треки по id, а не по количеству видимых:
+                // если часть треков не отобразилась, сдвиг по размеру мог
+                // пропускать или повторно добавлять элементы.
+                val visibleIds = _playlistTracks.value.mapTo(HashSet()) { it.id }
+                val next = playlistAllTracks.filter { it.id !in visibleIds }.take(50)
                 appendPlaylistTracks(next, isLiked = false)
                 _playlistHasMore.value = _playlistTracks.value.size < playlistAllTracks.size
             }
@@ -1389,20 +1463,51 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    /**
+     * Добавляет треки в видимый список и (если их там ещё нет) в полный
+     * список плейлиста. Оба списка всегда без дублей по id: для обычных
+     * плейлистов `playlistAllTracks` уже содержит все треки из ответа API,
+     * и повторное добавление при пагинации раньше плодило фантомные копии,
+     * которые затем попадали в очередь/поиск.
+     */
     private fun appendPlaylistTracks(
         tracks: List<Track>,
         isLiked: Boolean = false,
         isDisliked: Boolean = false,
     ) {
         if (tracks.isEmpty()) return
-        val existing = _playlistTracks.value.mapTo(HashSet()) { it.id }
-        val fresh = spoofedAll(tracks).filter { it.id !in existing }
-        if (fresh.isEmpty()) return
-        _playlistTracks.value = _playlistTracks.value + fresh
-        playlistAllTracks = playlistAllTracks + fresh
-        _playlistAllTracksFlow.value = playlistAllTracks
-        if (isLiked) _likedTracks.value = _likedTracks.value + fresh
-        if (isDisliked) _dislikedTracks.value = _dislikedTracks.value + fresh
+        val prepared = spoofedAll(tracks)
+
+        val visibleSeen = _playlistTracks.value.mapTo(HashSet()) { it.id }
+        val visibleFresh = prepared.filter { visibleSeen.add(it.id) }
+        if (visibleFresh.isNotEmpty()) {
+            _playlistTracks.value = _playlistTracks.value + visibleFresh
+        }
+
+        val allSeen = playlistAllTracks.mapTo(HashSet()) { it.id }
+        val allFresh = prepared.filter { allSeen.add(it.id) }
+        if (allFresh.isNotEmpty()) {
+            playlistAllTracks = playlistAllTracks + allFresh
+            _playlistAllTracksFlow.value = playlistAllTracks
+        }
+
+        if (isLiked) {
+            _likedTracks.value = mergeTracks(_likedTracks.value, prepared)
+        }
+        if (isDisliked) {
+            _dislikedTracks.value = mergeTracks(_dislikedTracks.value, prepared)
+        }
+    }
+
+    /** Склеивает списки треков, убирая повторы по id (порядок сохраняется). */
+    private fun mergeTracks(base: List<Track>, extra: List<Track>): List<Track> {
+        if (extra.isEmpty()) return base
+        val seen = base.mapTo(HashSet()) { it.id }
+        val result = base.toMutableList()
+        for (track in extra) {
+            if (seen.add(track.id)) result.add(track)
+        }
+        return result
     }
 
     fun closePlaylist() {
@@ -1417,6 +1522,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         dislikedIdsOrdered = emptyList()
         dislikedLoadedCount = 0
         allTracksLoaded = false
+        allTracksLoading = false
     }
 
     fun closeTrackMenu() {
@@ -1867,6 +1973,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         it[androidx.datastore.preferences.core.stringPreferencesKey("lyrics_source")] = source
     }
 
+    fun setShowLyricsSource(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("show_lyrics_source")] = enabled
+    }
+
     fun setAutoLoadLyrics(enabled: Boolean) = updateSettings {
         it[androidx.datastore.preferences.core.booleanPreferencesKey("auto_load_lyrics")] = enabled
     }
@@ -2127,8 +2237,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setShowTrackTextInPlayer(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("show_track_text_in_player")] = enabled
+    }
+
     fun setThemeLight(enabled: Boolean) = updateSettings {
         it[androidx.datastore.preferences.core.booleanPreferencesKey("theme_light")] = enabled
+    }
+
+    fun setConfirmLikeDislike(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("confirm_like_dislike")] = enabled
     }
 
     // ── Пикер плейлистов ────────────────────────────────────────────────
@@ -2146,5 +2264,34 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             PlaylistPickerItem(playlist = playlist, containsTrack = contains)
         }
         _playlistPicker.value = PlaylistPickerState(track = track, items = items, loading = false)
+    }
+
+    /** Сохраняет обложку текущего трека в galerу устройства. */
+    fun saveCoverToGallery(track: Track) = viewModelScope.launch {
+        val coverUri = track.cover ?: return@launch
+        val url = YandexApi.coverUrl(coverUri, 1000) ?: return@launch
+        val bytes = runCatching {
+            container.music.downloadCoverBytes(url)
+        }.getOrNull() ?: return@launch
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@launch
+        val context = getApplication<Application>()
+        val saved = runCatching {
+            val values = android.content.ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "YMusicFree_${track.id}.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/YMusicFree")
+            }
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+            val uri = context.contentResolver.insert(collection, values) ?: return@runCatching false
+            context.contentResolver.openOutputStream(uri, "w")?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            }
+            true
+        }.getOrDefault(false)
+        _banner.value = if (saved) "Обложка сохранена в galerу" else "Не удалось сохранить обложку"
     }
 }

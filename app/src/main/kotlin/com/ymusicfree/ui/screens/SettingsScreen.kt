@@ -38,6 +38,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -54,8 +55,10 @@ import com.ymusicfree.data.QueueEndBehaviour
 import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.WaveStyle
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.components.LocalBottomBarInset
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
+import kotlin.math.roundToInt
 
 @UnstableApi
 @Composable
@@ -91,12 +94,14 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
         viewModel.setDownloadPath(uri.toString())
     }
 
+    val bottomBarInset = LocalBottomBarInset.current
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 16.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + bottomBarInset),
     ) {
         Text("Настройки", style = MaterialTheme.typography.displaySmall)
         Spacer(Modifier.height(12.dp))
@@ -155,13 +160,13 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = viewModel::setThemeLight,
             )
             SliderRow(
-                title = "Прозрачность стёкла",
+                title = "Прозрачность стекла",
                 valueText = "${settings.glassAlpha}%",
                 value = settings.glassAlpha.toFloat(),
                 range = 2f..35f,
                 steps = 32,
                 defaultValue = 10f,
-                onChange = { viewModel.setGlassAlpha(it.toInt()) },
+                onChange = { viewModel.setGlassAlpha(it.roundToInt()) },
                 onReset = { viewModel.setGlassAlpha(10) },
             )
             SliderRow(
@@ -171,7 +176,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 range = 4f..32f,
                 steps = 27,
                 defaultValue = 18f,
-                onChange = { viewModel.setCornerRadius(it.toInt()) },
+                onChange = { viewModel.setCornerRadius(it.roundToInt()) },
                 onReset = { viewModel.setCornerRadius(18) },
             )
             SwitchRow(
@@ -301,10 +306,27 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onReset = { viewModel.setSeekStep(10) },
             )
             SwitchRow(
+                title = "Шкала перемотки в мини-плеере",
+                subtitle = "Показывать тонкую шкалу прогресса в компактном мини-плеере поверх навигации",
+                checked = settings.showMiniProgress,
+                onChange = viewModel::setShowMiniProgress,
+            )
+            SwitchRow(
                 title = "Автоплей в конце очереди",
                 subtitle = "Автоматически включать радиостанцию или офлайн, когда очередь закончится",
                 checked = settings.autoplayOnLaunch,
                 onChange = viewModel::setAutoplayOnLaunch,
+            )
+        }
+
+        SectionGap()
+        SectionTitle("Лайки и дизлайки")
+        SettingsCard {
+            SwitchRow(
+                title = "Подтверждать действия",
+                subtitle = "Спрашивать перед снятием лайка или установкой дизлайка",
+                checked = settings.confirmLikeDislike,
+                onChange = viewModel::setConfirmLikeDislike,
             )
         }
 
@@ -458,6 +480,18 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 selected = settings.lyricsSource,
                 onSelect = viewModel::setLyricsSource,
             )
+            SwitchRow(
+                title = "Текст в проигрывателе",
+                subtitle = "Показывать несколько строчек текста под названием трека в полноэкранном плеере (вне режима лирики)",
+                checked = settings.showTrackTextInPlayer,
+                onChange = viewModel::setShowTrackTextInPlayer,
+            )
+            SwitchRow(
+                title = "Источник текста",
+                subtitle = "Показывать в конце текста сервис, из которого он взят",
+                checked = settings.showLyricsSource,
+                onChange = viewModel::setShowLyricsSource,
+            )
         }
 
         SectionGap()
@@ -558,7 +592,7 @@ private fun SettingsCard(content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .glassSurface(shape = RoundedCornerShape(20.dp))
+            .glassSurface()
             .padding(14.dp),
         content = content,
     )
@@ -600,6 +634,14 @@ private fun SliderRow(
     onChange: (Float) -> Unit,
     onReset: (() -> Unit)? = null,
 ) {
+    // Слайдер живёт локально во время перетаскивания: значение в настройках
+    // сохраняется асинхронно, и без локального состояния ползунок дёргался бы
+    // и запаздывал при каждом шаге.
+    var dragging by remember { mutableStateOf(false) }
+    var localValue by remember { mutableStateOf(value) }
+    LaunchedEffect(value, dragging) {
+        if (!dragging) localValue = value
+    }
     Column(modifier = Modifier.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -618,8 +660,16 @@ private fun SliderRow(
             }
         }
         Slider(
-            value = value.coerceIn(range.start, range.endInclusive),
-            onValueChange = onChange,
+            value = localValue.coerceIn(range.start, range.endInclusive),
+            onValueChange = {
+                dragging = true
+                localValue = it
+                onChange(it)
+            },
+            onValueChangeFinished = {
+                dragging = false
+                onChange(localValue)
+            },
             valueRange = range,
             steps = steps,
         )

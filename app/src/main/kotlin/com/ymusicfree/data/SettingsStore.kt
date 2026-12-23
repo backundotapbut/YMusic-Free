@@ -1,6 +1,7 @@
 package com.ymusicfree.data
 
 import android.content.Context
+import android.content.res.Configuration
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -74,6 +75,7 @@ data class AppSettings(
     val station: String = "user:onyourwave",
     val syncLyrics: Boolean = true,
     val lyricsSource: String = "auto",
+    val showLyricsSource: Boolean = true,
     val autoLoadLyrics: Boolean = true,
     val themeGlass: Boolean = true,
     val glassAlpha: Int = 10,
@@ -92,6 +94,10 @@ data class AppSettings(
     val manualOffline: Boolean = false,
     /** Светлая тема интерфейса. */
     val themeLight: Boolean = false,
+    /** Показывать несколько строчек текста трека в полноэкранном плеере (вне режима лирики). */
+    val showTrackTextInPlayer: Boolean = false,
+    /** Спрашивать подтверждение перед снятием лайка или постановкой дизлайка. */
+    val confirmLikeDislike: Boolean = false,
 ) {
     /** Код качества для get-file-info. */
     val streamQuality: String
@@ -134,6 +140,7 @@ class SettingsStore(private val context: Context) {
         val WAVE_LANGUAGE = stringPreferencesKey("wave_language")
         val SYNC_LYRICS = booleanPreferencesKey("sync_lyrics")
         val LYRICS_SOURCE = stringPreferencesKey("lyrics_source")
+        val SHOW_LYRICS_SOURCE = booleanPreferencesKey("show_lyrics_source")
         val AUTO_LOAD_LYRICS = booleanPreferencesKey("auto_load_lyrics")
         val THEME_GLASS = booleanPreferencesKey("theme_glass")
         val GLASS_ALPHA = intPreferencesKey("glass_alpha")
@@ -148,6 +155,8 @@ class SettingsStore(private val context: Context) {
         val AUTOPLAY_ON_LAUNCH = booleanPreferencesKey("autoplay_on_launch")
         val MANUAL_OFFLINE = booleanPreferencesKey("manual_offline")
         val THEME_LIGHT = booleanPreferencesKey("theme_light")
+        val SHOW_TRACK_TEXT_IN_PLAYER = booleanPreferencesKey("show_track_text_in_player")
+        val CONFIRM_LIKE_DISLIKE = booleanPreferencesKey("confirm_like_dislike")
     }
 
     val flow: Flow<AppSettings> = context.dataStore.data.map { prefs -> read(prefs) }
@@ -196,6 +205,7 @@ class SettingsStore(private val context: Context) {
             waveLanguage = str(Keys.WAVE_LANGUAGE, "any"),
             syncLyrics = bool(Keys.SYNC_LYRICS, true),
             lyricsSource = str(Keys.LYRICS_SOURCE, "auto"),
+            showLyricsSource = bool(Keys.SHOW_LYRICS_SOURCE, true),
             autoLoadLyrics = bool(Keys.AUTO_LOAD_LYRICS, true),
             themeGlass = bool(Keys.THEME_GLASS, true),
             glassAlpha = int(Keys.GLASS_ALPHA, 10),
@@ -209,7 +219,15 @@ class SettingsStore(private val context: Context) {
             autoplayOnLaunch = bool(Keys.AUTOPLAY_ON_LAUNCH, false),
             maxConcurrentDownloads = int(Keys.MAX_CONCURRENT_DOWNLOADS, 3).coerceAtLeast(1),
             manualOffline = bool(Keys.MANUAL_OFFLINE, false),
-            themeLight = bool(Keys.THEME_LIGHT, false),
+            // Первый запуск: если пользователь ещё не выбирал тему, берём её
+            // из системных настроек (тёмная/светлая).
+            themeLight = bool(
+                Keys.THEME_LIGHT,
+                !((context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES),
+            ),
+            showTrackTextInPlayer = bool(Keys.SHOW_TRACK_TEXT_IN_PLAYER, false),
+            confirmLikeDislike = bool(Keys.CONFIRM_LIKE_DISLIKE, false),
         )
     }
 

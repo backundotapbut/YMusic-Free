@@ -52,6 +52,7 @@ import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.ui.components.AlbumRow
 import com.ymusicfree.ui.components.ArtistRow
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.theme.TextSecondary
 
 /**
@@ -220,7 +221,7 @@ private fun TrackResults(
         }
     }
     Spacer(Modifier.height(4.dp))
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+    LazyColumn(contentPadding = bottomInsetPadding(24.dp)) {
         itemsIndexed(tracks, key = { index, track -> "$index:${track.id}" }) { index, track ->
             TrackRow(
                 track = track,
@@ -276,7 +277,7 @@ private fun ArtistResults(
         Text("Исполнители не найдены.", color = TextSecondary)
         return
     }
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+    LazyColumn(contentPadding = bottomInsetPadding(24.dp)) {
         items(artists) { artist ->
             ArtistRow(
                 name = artist.name,
@@ -304,7 +305,7 @@ private fun AlbumResults(
         Text("Альбомы не найдены.", color = TextSecondary)
         return
     }
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+    LazyColumn(contentPadding = bottomInsetPadding(24.dp)) {
         items(albums) { album ->
             AlbumRow(
                 title = album.title,

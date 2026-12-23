@@ -1,15 +1,21 @@
 package com.ymusicfree.ui.theme
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.os.Build
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -24,17 +30,32 @@ val YandexYellow = Color(0xFFFFDB4D)
 val YandexYellowDark = Color(0xFFF2C33D)
 val Accent = Color(0xFFFFC900)
 val VioletAccent = Color(0xFF9E8CFF)
+val VioletAccentDark = Color(0xFF6A52D6)
 
-/** Фоны: от абсолютного чёрного до едва заметных слоёв. */
+/**
+ * Фоны тёмной темы: от абсолютного чёрного до едва заметных слоёв.
+ * Все оттенки строго нейтральные (R=G=B), без синевы — иначе на чёрном
+ * фоне панели и диалоги выглядели тёмно-синими.
+ */
 val Surface1 = Color(0xFF000000)
-val Surface2 = Color(0xFF070709)
-val Surface3 = Color(0xFF101014)
-val Surface4 = Color(0xFF17171D)
+val Surface2 = Color(0xFF0A0A0A)
+val Surface3 = Color(0xFF121212)
+val Surface4 = Color(0xFF1C1C1C)
+
+private val DarkTextPrimary = Color(0xFFFFFFFF)
+private val DarkTextSecondary = Color(0xB3FFFFFF)
+
+/** Текст, привязанный к текущей теме: белый в тёмной, тёмный в светлой. */
+val TextPrimary: Color
+    @Composable get() = MaterialTheme.colorScheme.onBackground
+
+val TextSecondary: Color
+    @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
+
+val TextTertiary: Color
+    @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
 
 val GlassSurface = Color(0x1AFFFFFF)
-val TextPrimary = Color(0xFFFFFFFF)
-val TextSecondary = Color(0xB3FFFFFF)
-val TextTertiary = Color(0x80FFFFFF)
 val ErrorRed = Color(0xFFFF5C5C)
 
 /** Стиль «liquid glass», настраиваемый в приложении. */
@@ -46,6 +67,9 @@ data class GlassStyle(
 
 val LocalGlassStyle = staticCompositionLocalOf { GlassStyle() }
 
+/** Тёмные ли сейчас иконки системных баров (false — тёмные на светлом фоне). */
+private val LocalSystemBarsDark = staticCompositionLocalOf { true }
+
 private val DarkScheme = darkColorScheme(
     primary = YandexYellow,
     onPrimary = Color(0xFF141414),
@@ -55,51 +79,154 @@ private val DarkScheme = darkColorScheme(
     onSecondary = Color(0xFF141414),
     secondaryContainer = Surface4,
     onSecondaryContainer = VioletAccent,
+    tertiary = VioletAccent,
+    onTertiary = Color(0xFF141414),
     background = Surface1,
-    onBackground = TextPrimary,
+    onBackground = DarkTextPrimary,
     surface = Surface2,
-    onSurface = TextPrimary,
+    onSurface = DarkTextPrimary,
     surfaceVariant = Surface3,
-    onSurfaceVariant = TextSecondary,
-    outline = Color(0xFF2A2A32),
-    outlineVariant = Color(0xFF1A1A20),
+    onSurfaceVariant = DarkTextSecondary,
+    surfaceTint = YandexYellow,
+    inverseSurface = Color(0xFFEDEDED),
+    inverseOnSurface = Color(0xFF1B1B1B),
+    inversePrimary = Color(0xFF8A5B00),
     error = ErrorRed,
     onError = Color.Black,
+    errorContainer = Color(0xFF5C1A1A),
+    onErrorContainer = Color(0xFFFFDAD6),
+    outline = Color(0xFF2E2E2E),
+    outlineVariant = Color(0xFF1F1F1F),
+    scrim = Color.Black,
+    surfaceBright = Surface4,
+    surfaceDim = Surface1,
+    surfaceContainerLowest = Surface1,
+    surfaceContainerLow = Surface2,
+    surfaceContainer = Surface2,
+    surfaceContainerHigh = Surface3,
+    surfaceContainerHighest = Surface4,
 )
 
 private val LightScheme = lightColorScheme(
-    primary = YandexYellowDark,
-    onPrimary = Color.White,
+    // В светлой теме акцент остаётся жёлтым, как в Яндекс.Музыке:
+    // тёмный текст/иконки поверх жёлтого читаются, а сам жёлтый не темнеет.
+    primary = YandexYellow,
+    onPrimary = Color(0xFF1B1B1B),
+    primaryContainer = Color(0xFFFFF0B8),
+    onPrimaryContainer = Color(0xFF2E1F00),
+    secondary = VioletAccentDark,
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFE6E0FF),
+    onSecondaryContainer = Color(0xFF231A5C),
+    tertiary = VioletAccentDark,
+    onTertiary = Color.White,
     background = Color(0xFFF5F5F7),
+    onBackground = Color(0xFF1B1B1F),
     surface = Color.White,
-    onSurface = Color(0xFF1A1A1A),
+    onSurface = Color(0xFF1B1B1F),
+    surfaceVariant = Color(0xFFEDEDF2),
+    onSurfaceVariant = Color(0xFF55555F),
+    surfaceTint = YandexYellow,
+    inverseSurface = Color(0xFF2F3033),
+    inverseOnSurface = Color(0xFFF1F0F4),
+    inversePrimary = YandexYellow,
+    error = Color(0xFFB3261E),
+    onError = Color.White,
+    errorContainer = Color(0xFFF9DEDC),
+    onErrorContainer = Color(0xFF410E0B),
+    outline = Color(0xFFC5C5CE),
+    outlineVariant = Color(0xFFDCDCE3),
+    scrim = Color.Black,
+    surfaceBright = Color.White,
+    surfaceDim = Color(0xFFDEDEE4),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFFAFAFC),
+    surfaceContainer = Color(0xFFF2F2F5),
+    surfaceContainerHigh = Color(0xFFECECF0),
+    surfaceContainerHighest = Color(0xFFE6E6EA),
 )
 
 @Composable
 fun YMusicFreeTheme(
     darkTheme: Boolean = true,
+    /** Цвет иконок системных баров; по умолчанию совпадает с темой. */
+    darkSystemBars: Boolean = darkTheme,
     content: @Composable () -> Unit,
 ) {
     val colorScheme = if (darkTheme) DarkScheme else LightScheme
     val view = LocalContext.current
 
-    SideEffect {
-        (view as? Activity)?.window?.let { window ->
-            window.statusBarColor = android.graphics.Color.BLACK
-            window.navigationBarColor = android.graphics.Color.BLACK
-            WindowCompat.getInsetsController(window, window.decorView)
-                .isAppearanceLightStatusBars = !darkTheme
-            WindowCompat.getInsetsController(window, window.decorView)
-                .isAppearanceLightNavigationBars = !darkTheme
-        }
+    // Прозрачные системные бары + рисование под ними: контент уходит под
+    // статус-бар и навигацию, поэтому над/под интерфейсом нет цветных «рамок».
+    DisposableEffect(view, darkSystemBars) {
+        applySystemBars(view, darkSystemBars)
+        onDispose { }
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = AppTypography,
-        shapes = AppShapes,
-        content = content,
-    )
+    CompositionLocalProvider(
+        LocalSystemBarsDark provides darkSystemBars,
+        // Базовый цвет текста и иконок для всего UI. Без Surface/Scaffold
+        // Material-компоненты берут LocalContentColor, а его значение по
+        // умолчанию — чёрный, из-за чего текст оставался чёрным в тёмной теме.
+        LocalContentColor provides colorScheme.onBackground,
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = AppTypography,
+            shapes = AppShapes,
+            content = content,
+        )
+    }
+}
+
+/**
+ * Принудительно тёмная палитра для контента поверх тёмного фона
+ * (полноэкранный плеер и экран текста лежат на размытой обложке).
+ * Также переключает иконки системных баров на светлые и восстанавливает
+ * их при закрытии.
+ */
+@Composable
+fun ForceDarkTheme(content: @Composable () -> Unit) {
+    val view = LocalContext.current
+    val outerDarkSystemBars = LocalSystemBarsDark.current
+    DisposableEffect(view, outerDarkSystemBars) {
+        applySystemBars(view, darkBars = true)
+        onDispose { applySystemBars(view, outerDarkSystemBars) }
+    }
+    CompositionLocalProvider(
+        LocalSystemBarsDark provides true,
+        LocalContentColor provides DarkScheme.onBackground,
+    ) {
+        MaterialTheme(
+            colorScheme = DarkScheme,
+            typography = AppTypography,
+            shapes = AppShapes,
+            content = content,
+        )
+    }
+}
+
+private fun Context.findActivity(): Activity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return current as? Activity
+}
+
+private fun applySystemBars(context: Context, darkBars: Boolean) {
+    val window = context.findActivity()?.window ?: return
+    window.statusBarColor = android.graphics.Color.TRANSPARENT
+    window.navigationBarColor = android.graphics.Color.TRANSPARENT
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    if (Build.VERSION.SDK_INT >= 29) {
+        window.isStatusBarContrastEnforced = false
+        window.isNavigationBarContrastEnforced = false
+    }
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = !darkBars
+    controller.isAppearanceLightNavigationBars = !darkBars
 }
 
 val AppTypography = Typography(

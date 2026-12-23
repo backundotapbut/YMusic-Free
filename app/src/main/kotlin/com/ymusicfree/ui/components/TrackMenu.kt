@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,8 +33,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MusicNote
@@ -41,8 +40,6 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbDownOffAlt
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -56,9 +53,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.ymusicfree.R
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlaylistPickerItem
@@ -96,9 +95,18 @@ fun TrackMenuOverlay(
     onPlayOriginal: (() -> Unit)?,
     onPlayWaveFromTrack: (() -> Unit)?,
     onOpenReplacements: (() -> Unit)? = null,
+    onSaveCover: (() -> Unit)? = null,
     bottomPadding: Dp = 0.dp,
 ) {
     if (track == null) return
+    // Те же иконки сердца, что в полноэкранном плеере и уведомлении:
+    // заполненное сердце — лайк, перечёркнутое — дизлайк.
+    val likeIcon = ImageVector.vectorResource(
+        if (isLiked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline,
+    )
+    val dislikeIcon = ImageVector.vectorResource(
+        if (isDisliked) R.drawable.ic_heart_crossed_filled else R.drawable.ic_heart_crossed_outline,
+    )
     OverlayScrim(onDismiss = onDismiss) {
         Column(
             modifier = Modifier
@@ -107,7 +115,8 @@ fun TrackMenuOverlay(
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .padding(bottom = bottomPadding)
                 .navigationBarsPadding()
-                .glassSurface(shape = RoundedCornerShape(28.dp), strength = 2.2f)
+                .statusBarsPadding()
+                .glassSurface(strength = 2.2f)
                 .consumeClicks()
                 .heightIn(max = 620.dp)
                 .verticalScroll(rememberScrollState())
@@ -161,13 +170,13 @@ fun TrackMenuOverlay(
             MenuDivider()
 
             MenuAction(
-                icon = if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                icon = likeIcon,
                 label = if (isLiked) "Убрать лайк" else "Мне нравится",
                 tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                 onClick = onToggleLike,
             )
             MenuAction(
-                icon = if (isDisliked) Icons.Filled.ThumbDown else Icons.Filled.ThumbDownOffAlt,
+                icon = dislikeIcon,
                 label = if (isDisliked) "Убрать дизлайк" else "Не нравится",
                 tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                 onClick = onToggleDislike,
@@ -212,6 +221,11 @@ fun TrackMenuOverlay(
                 icon = Icons.Filled.Info,
                 label = "Информация о треке",
                 onClick = onInfo,
+            )
+            MenuAction(
+                icon = Icons.Filled.Image,
+                label = "Сохранить обложку в галерею",
+                onClick = { onSaveCover?.invoke() },
             )
 
             // У UGC-треков нет каталоговых страниц альбома и исполнителя.
@@ -289,7 +303,8 @@ fun PlaylistPickerOverlay(
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .padding(bottom = bottomPadding)
                 .navigationBarsPadding()
-                .glassSurface(shape = RoundedCornerShape(28.dp), strength = 2.2f)
+                .statusBarsPadding()
+                .glassSurface(strength = 2.2f)
                 .consumeClicks()
                 .padding(vertical = 10.dp),
         ) {
@@ -460,7 +475,7 @@ fun TrackInfoOverlay(
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
-                .glassSurface(shape = RoundedCornerShape(26.dp), strength = 2.4f)
+                .glassSurface(strength = 2.4f)
                 .consumeClicks()
                 .heightIn(max = 640.dp)
                 .verticalScroll(rememberScrollState())

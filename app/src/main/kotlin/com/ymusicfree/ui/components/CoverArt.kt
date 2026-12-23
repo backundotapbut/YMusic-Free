@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -161,7 +162,7 @@ fun CoverArt(
             }
         } else {
             Image(
-                painter = ColorPainter(Color(0xFF2A2A33)),
+                painter = ColorPainter(MaterialTheme.colorScheme.surfaceVariant),
                 contentDescription = null,
                 modifier = Modifier
                     .size(boxSize)
@@ -396,12 +397,12 @@ fun BlurredCoverBackground(
 
     Box(
         modifier = modifier
-            .background(Color(0xFF0B0B0F))
+            .background(Color(0xFF0A0A0A))
             .background(
                 Brush.verticalGradient(
                     listOf(
                         palette.first().copy(alpha = 0.55f),
-                        Color(0xFF0B0B0F),
+                        Color(0xFF0A0A0A),
                     ),
                 ),
             ),

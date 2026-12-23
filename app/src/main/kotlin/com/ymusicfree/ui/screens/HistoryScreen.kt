@@ -50,6 +50,7 @@ import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlayerViewModel
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import java.time.LocalDate
@@ -85,7 +86,7 @@ fun HistoryScreen(viewModel: PlayerViewModel) {
             .background(MaterialTheme.colorScheme.background)
             .padding(horizontal = 16.dp),
         state = listState,
-        contentPadding = PaddingValues(bottom = 24.dp),
+        contentPadding = bottomInsetPadding(24.dp),
     ) {
         item(key = "history_header") {
             Spacer(Modifier.height(8.dp))
@@ -135,7 +136,7 @@ fun HistoryScreen(viewModel: PlayerViewModel) {
                                     if (selected) {
                                         Modifier.background(MaterialTheme.colorScheme.primary)
                                     } else {
-                                        Modifier.glassSurface(shape = RoundedCornerShape(20.dp))
+                                        Modifier.glassSurface()
                                     },
                                 )
                                 .clickable { viewModel.selectHistoryDate(historyDay.date) }
@@ -329,7 +330,7 @@ private fun HistorySessionHeader(
             .fillMaxWidth()
             .padding(top = 10.dp)
             .clip(RoundedCornerShape(18.dp))
-            .glassSurface(shape = RoundedCornerShape(18.dp))
+            .glassSurface()
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

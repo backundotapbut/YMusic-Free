@@ -20,6 +20,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.Request
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 
 /** Запись о скачанном треке: метаданные + путь к файлу. */
 @Serializable
@@ -262,11 +263,45 @@ class DownloadStore(
                 }
             } ?: throw IOException("пустой ответ")
         }
-        target.length() > 0
+        // Битая загрузка (например, «дырка» из нулей в середине из-за обрыва
+        // потока): плеер упадёт на PARSING_CONTAINER_MALFORMED. Не сохраняем
+        // такой файл — трек можно скачать заново.
+        val corrupted = fileHasZeroHole(target)
+        if (corrupted) {
+            Log.w(TAG, "скачанный файл повреждён (нулевая дырка) trackId=$trackId size=${target.length()}")
+            runCatching { target.delete() }
+        }
+        !corrupted && target.length() > 0
     } catch (error: IOException) {
         Log.w(TAG, "не удалось скачать трек", error)
         runCatching { target.delete() }
         false
+    }
+
+    /**
+     * Проверяет файл на «дырку» из нулей. В валидном аудиофайле три 4-КБ окна
+     * (25%/50%/75% размера) не могут быть одновременно полностью нулевыми:
+     * даже тишина кодируется ненулевыми заголовками кадров. Дырка означает,
+     * что поток загрузки оборвался и файл нужно скачивать заново.
+     */
+    private fun fileHasZeroHole(file: File): Boolean {
+        val size = file.length()
+        if (size < 16 * 1024) return false
+        val sample = ByteArray(4 * 1024)
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                listOf(size / 4, size / 2, (size * 3) / 4).all { offset ->
+                    raf.seek(offset)
+                    var read = 0
+                    while (read < sample.size) {
+                        val n = raf.read(sample, read, sample.size - read)
+                        if (n <= 0) break
+                        read += n
+                    }
+                    (0 until read).all { sample[it] == 0.toByte() }
+                }
+            }
+        }.getOrDefault(false)
     }
 
     /**

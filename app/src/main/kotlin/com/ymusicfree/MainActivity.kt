@@ -25,11 +25,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,15 +44,18 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,8 +80,13 @@ import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlaylistPickerItem
 import com.ymusicfree.ui.PlaylistPickerState
+import com.ymusicfree.ui.RatingConfirmationAction
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.FullscreenPlayer
+import com.ymusicfree.ui.components.GlassBackdrop
+import com.ymusicfree.ui.components.GlassBackdropSource
+import com.ymusicfree.ui.components.GlassBackdropState
+import com.ymusicfree.ui.components.LocalBottomBarInset
 import com.ymusicfree.ui.components.LocalTrackMenuOpener
 import com.ymusicfree.ui.components.LoginSheet
 import com.ymusicfree.ui.components.MiniPlayer
@@ -82,7 +94,10 @@ import com.ymusicfree.ui.components.PlaylistPickerOverlay
 import com.ymusicfree.ui.components.ReplacementsOverlay
 import com.ymusicfree.ui.components.TrackInfoOverlay
 import com.ymusicfree.ui.components.TrackMenuOverlay
+import com.ymusicfree.ui.components.glassBackdropBlur
+import com.ymusicfree.ui.components.glassShape
 import com.ymusicfree.ui.components.glassSurface
+import com.ymusicfree.ui.components.rememberGlassBackdropState
 import com.ymusicfree.ui.screens.DetailScreen
 import com.ymusicfree.ui.screens.HomeScreen
 import com.ymusicfree.ui.screens.PlaylistsScreen
@@ -162,6 +177,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val source by viewModel.queueSource.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val banner by viewModel.banner.collectAsStateWithLifecycle()
+    val ratingConfirmation by viewModel.ratingConfirmation.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val musicLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val playlistsLoading by viewModel.playlistsLoading.collectAsStateWithLifecycle()
@@ -250,12 +266,23 @@ fun AppRoot(viewModel: PlayerViewModel) {
     // Реальная высота мини-плеера и нижней навигации. Меняется при включении/
     // выключении прогресса в мини-плеере, поэтому меню нельзя сдвигать фиксированным отступом.
     var bottomBarContentHeightPx by remember { mutableStateOf(0) }
+    val glassBackdrop = rememberGlassBackdropState()
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val bottomBarHeight = with(density) { bottomBarContentHeightPx.toDp() }
+    val contentBottomInset = bottomBarHeight + navBarBottom
 
     val showLoading = musicLoading || playlistsLoading || playlistLoading || detail.loading
+    val showMenu = menuTrack != null
+    val showPicker = playlistPickerState.track != null
+    val showInfo = infoTrack != null
+    val overlayOpen = showMenu || showPicker || showInfo || replacementsOpen
 
     // Диалог входа (LampSync-токен / OAuth Device Flow) должен перекрывать волну,
     // поэтому волна скрывается на время его показа.
     val showLogin = auth.deviceCode != null || (!auth.hasToken && !loginDismissed)
+    val glassEnabled = settings.themeGlass
+    val backdropActive = glassEnabled && !fullscreen && !overlayOpen && !showLogin
+    SideEffect { glassBackdrop.enabled = backdropActive }
 
     LaunchedEffect(banner) {
         if (banner != null) {
@@ -309,85 +336,112 @@ fun AppRoot(viewModel: PlayerViewModel) {
         corner = settings.cornerRadius.dp,
     )
 
-    val bgColor = if (settings.themeLight) Color.White else Color.Black
-
     YMusicFreeTheme(
         darkTheme = !settings.themeLight,
     ) {
+        val bgColor = MaterialTheme.colorScheme.background
+        val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        val menuBottomPadding = if (fullscreen) 0.dp else bottomBarHeight
         CompositionLocalProvider(LocalTrackMenuOpener provides { track ->
             viewModel.openTrackMenu(track)
         }) {
             CompositionLocalProvider(LocalGlassStyle provides glassStyle) {
                 Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
-                    Scaffold(
-                        containerColor = bgColor,
-                        bottomBar = { if (fullscreen) null else Column(
-                            modifier = Modifier.navigationBarsPadding()
+                    // Основной экран: источник размытого фона для стеклянных
+                    // панелей. При открытой шторке/меню весь блок размывается.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .glassBackdropBlur(
+                                enabled = glassEnabled && overlayOpen,
+                                radius = 18.dp,
+                            ),
+                    ) {
+                        GlassBackdropSource(
+                            state = glassBackdrop,
+                            modifier = Modifier.fillMaxSize().background(bgColor),
                         ) {
+                            CompositionLocalProvider(LocalBottomBarInset provides contentBottomInset) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(top = topInset),
+                                ) {
+                                    when (tab) {
+                                        Tab.Home -> HomeScreen(
+                                            viewModel = viewModel,
+                                            onOpenFullscreen = viewModel::openFullscreen,
+                                            onOpenPlaylists = { tab = Tab.Playlists },
+                                            // Открытый плейлист живёт только на вкладке «Плейлисты»
+                                            // и не должен скрывать волну на главной. Раньше после
+                                            // запуска трека из плейлиста волна оставалась выключенной
+                                            // до перезапуска приложения.
+                                            waveVisible = !fullscreen &&
+                                                !showLogin &&
+                                                detail.route == null &&
+                                                !overlayOpen &&
+                                                ratingConfirmation == null,
+                                        )
+                                        Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
+                                        Tab.Search -> SearchScreen(viewModel = viewModel)
+                                        Tab.Settings -> SettingsScreen(viewModel = viewModel)
+                                    }
+                                    if (detail.route != null) {
+                                        DetailScreen(
+                                            viewModel = viewModel,
+                                            onClose = viewModel::closeDetail,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Плавающие панели плеера и навигации. Контент экрана
+                        // продолжается под ними, поэтому стекло размывает списки.
+                        if (!fullscreen) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding(),
+                            ) {
                                 Column(
                                     modifier = Modifier.onSizeChanged {
                                         bottomBarContentHeightPx = it.height
                                     },
                                 ) {
-                                current?.let { track ->
-                                    MiniPlayer(
-                                        track = track,
-                                        isPlaying = isPlaying,
-                                        positionMs = position,
-                                        durationMs = duration,
-                                        isLiked = liked.contains(track.id),
-                                        sourceTitle = source.title.ifBlank { source.kind.name },
-                                        showProgress = settings.showMiniProgress,
-                                        onToggle = viewModel::toggle,
-                                        onNext = viewModel::next,
-                                        onPrevious = viewModel::previous,
-                                        canPrevious = position > 5000 || viewModel.hasPreviousTrack(),
-                                        onExpand = viewModel::openFullscreen,
-                                        onLike = viewModel::toggleLike,
-                                        onDownload = { viewModel.download(track) },
-                                        onSeek = viewModel::seekTo,
-                                        downloadsInProgress = viewModel.downloadsInProgress.value,
-                                        downloadProgress = viewModel.downloadProgress.value,
-                                        isDownloaded = track.id in downloadedIds,
+                                    current?.let { track ->
+                                        MiniPlayer(
+                                            track = track,
+                                            isPlaying = isPlaying,
+                                            positionMs = position,
+                                            durationMs = duration,
+                                            isLiked = liked.contains(track.id),
+                                            sourceTitle = source.title.ifBlank { source.kind.name },
+                                            showProgress = settings.showMiniProgress,
+                                            onToggle = viewModel::toggle,
+                                            onNext = viewModel::next,
+                                            onPrevious = viewModel::previous,
+                                            canPrevious = position > 5000 || viewModel.hasPreviousTrack(),
+                                            onExpand = viewModel::openFullscreen,
+                                            onLike = viewModel::toggleLike,
+                                            onDownload = { viewModel.download(track) },
+                                            onSeek = viewModel::seekTo,
+                                            downloadsInProgress = viewModel.downloadsInProgress.value,
+                                            downloadProgress = viewModel.downloadProgress.value,
+                                            isDownloaded = track.id in downloadedIds,
+                                            backdrop = glassBackdrop,
+                                        )
+                                    }
+                                    GlassNavBar(
+                                        current = tab,
+                                        backdrop = glassBackdrop,
+                                        onSelect = {
+                                            viewModel.closeDetail()
+                                            tab = it
+                                        },
                                     )
                                 }
-                                GlassNavBar(
-                                    current = tab,
-                                    onSelect = {
-                                        viewModel.closeDetail()
-                                        tab = it
-                                    },
-                                )
-                                }
-                            }
-                        },
-                    ) { padding ->
-                        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-                            when (tab) {
-                                Tab.Home -> HomeScreen(
-                                    viewModel = viewModel,
-                                    onOpenFullscreen = viewModel::openFullscreen,
-                                    onOpenPlaylists = { tab = Tab.Playlists },
-                                    // Открытый плейлист живёт только на вкладке «Плейлисты»
-                                    // и не должен скрывать волну на главной. Раньше после
-                                    // запуска трека из плейлиста волна оставалась выключенной
-                                    // до перезапуска приложения.
-                                    waveVisible = !fullscreen &&
-                                        !showLogin &&
-                                        detail.route == null &&
-                                        menuTrack == null &&
-                                        playlistPickerState.track == null &&
-                                        infoTrack == null,
-                                )
-                                Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
-                                Tab.Search -> SearchScreen(viewModel = viewModel)
-                                Tab.Settings -> SettingsScreen(viewModel = viewModel)
-                            }
-                            if (detail.route != null) {
-                                DetailScreen(
-                                    viewModel = viewModel,
-                                    onClose = viewModel::closeDetail,
-                                )
                             }
                         }
 
@@ -422,158 +476,188 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     message = message,
                                     isError = error != null,
                                     onDismiss = viewModel::dismissBanner,
+                                    backdrop = glassBackdrop,
                                 )
                             }
                         }
+                    }
 
-                        AnimatedVisibility(
-                            visible = fullscreen,
-                            enter = fadeIn(animationSpec = tween(durationMillis = 250)),
-                            exit = fadeOut(animationSpec = tween(durationMillis = 250)),
-                            modifier = Modifier.fillMaxSize(),
+                    AnimatedVisibility(
+                        visible = fullscreen,
+                        enter = fadeIn(animationSpec = tween(durationMillis = 250)),
+                        exit = fadeOut(animationSpec = tween(durationMillis = 250)),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .glassBackdropBlur(
+                                enabled = glassEnabled && fullscreen && overlayOpen,
+                                radius = 18.dp,
+                            ),
+                    ) {
+                        FullscreenPlayer(
+                            viewModel = viewModel,
+                            onClose = viewModel::closeFullscreen,
+                        )
+                    }
+
+                    if (showLogin) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(16.dp)
+                                .widthIn(max = 520.dp),
                         ) {
-                            FullscreenPlayer(
-                                viewModel = viewModel,
-                                onClose = viewModel::closeFullscreen,
+                            LoginSheet(
+                                state = auth,
+                                onStart = viewModel::startLogin,
+                                onToken = viewModel::loginWithToken,
+                                onDismiss = {
+                                    loginDismissed = true
+                                    viewModel.dismissLogin()
+                                },
+                                onCancelWaiting = {
+                                    loginDismissed = false
+                                    viewModel.dismissLogin()
+                                },
                             )
                         }
+                    }
 
-                        val showLogin = auth.deviceCode != null || (!auth.hasToken && !loginDismissed)
-                        if (showLogin) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .navigationBarsPadding()
-                                    .padding(16.dp)
-                                    .widthIn(max = 520.dp),
-                            ) {
-                                LoginSheet(
-                                    state = auth,
-                                    onStart = viewModel::startLogin,
-                                    onToken = viewModel::loginWithToken,
-                                    onDismiss = {
-                                        loginDismissed = true
-                                        viewModel.dismissLogin()
-                                    },
-                                    onCancelWaiting = {
-                                        loginDismissed = false
-                                        viewModel.dismissLogin()
-                                    },
-                                )
-                            }
-                        }
-
-                        val showMenu = menuTrack != null
-                        val showPicker = playlistPickerState.track != null
-                        val showInfo = infoTrack != null
-                        // Отступ снизу для шторок: ровно высота мини-плеера и навигации,
-                        // измеренная на лету. Так меню не уезжает под мини-плеер ни с
-                        // включённой шкалой прогресса, ни без неё.
-                        val bottomBarHeight = with(density) { bottomBarContentHeightPx.toDp() }
-                        val menuBottomPadding = if (fullscreen) 0.dp else bottomBarHeight
-                        if (showMenu) {
-                            menuTrack?.let { track ->
-                                val isLiked = liked.contains(track.id)
-                                val isDisliked = disliked.contains(track.id)
-                                val isDownloaded = downloadedIds.contains(track.id)
-                                val progress = viewModel.downloadProgress.value[track.id] ?: 0f
-                                TrackMenuOverlay(
-                                    track = track,
-                                    isLiked = isLiked,
-                                    isDisliked = isDisliked,
-                                    isDownloaded = isDownloaded,
-                                    downloadProgress = if (progress > 0f) progress else null,
-                                    isSpoofed = viewModel.hasPlayerReplacement(track.id),
-                                    bottomPadding = menuBottomPadding,
-                                    onDismiss = viewModel::closeTrackMenu,
-                                    onPlayNext = { viewModel.playNext(track) },
-                                    onAddToQueue = { viewModel.addToQueue(track) },
-                                    onAddToPlaylist = { viewModel.openPlaylistPicker(track) },
-                                    onToggleLike = { viewModel.toggleLike(track) },
-                                    onToggleDislike = { viewModel.toggleDislike(track) },
-                                    onDownload = { viewModel.download(track) },
-                                    onDeleteDownload = { viewModel.deleteDownload(track.id) },
-                                    onShare = { viewModel.shareTrack(track) },
-                                    onInfo = { viewModel.showTrackInfo(track) },
-                                    onOpenAlbum = { viewModel.openAlbumForTrack(track) },
-                                    onOpenArtist = { viewModel.openArtistForTrack(track) },
-                                    onPlayOriginal = { viewModel.playTrackOriginal(track) },
-                                    onPlayWaveFromTrack = { viewModel.playWaveFromTrack(track.id, track.title, track.cover) },
-                                    onOpenReplacements = {
-                                        viewModel.closeTrackMenu()
-                                        viewModel.openReplacements(track)
-                                    },
-                                )
-                            }
-                        }
-                        if (showPicker) {
-                            PlaylistPickerOverlay(
-                                state = playlistPickerState,
-                                onDismiss = viewModel::closePlaylistPicker,
-                                onToggle = viewModel::togglePlaylistMembership,
+                    // Меню и шторки — вне размываемого блока, чтобы сами панели
+                    // оставались чёткими поверх размытого фона.
+                    if (showMenu) {
+                        menuTrack?.let { track ->
+                            val isLiked = liked.contains(track.id)
+                            val isDisliked = disliked.contains(track.id)
+                            val isDownloaded = downloadedIds.contains(track.id)
+                            val progress = viewModel.downloadProgress.value[track.id] ?: 0f
+                            TrackMenuOverlay(
+                                track = track,
+                                isLiked = isLiked,
+                                isDisliked = isDisliked,
+                                isDownloaded = isDownloaded,
+                                downloadProgress = if (progress > 0f) progress else null,
+                                isSpoofed = viewModel.hasPlayerReplacement(track.id),
                                 bottomPadding = menuBottomPadding,
+                                onDismiss = viewModel::closeTrackMenu,
+                                onPlayNext = { viewModel.playNext(track) },
+                                onAddToQueue = { viewModel.addToQueue(track) },
+                                onAddToPlaylist = { viewModel.openPlaylistPicker(track) },
+                                onToggleLike = { viewModel.toggleLike(track) },
+                                onToggleDislike = { viewModel.toggleDislike(track) },
+                                onDownload = { viewModel.download(track) },
+                                onDeleteDownload = { viewModel.deleteDownload(track.id) },
+                                onShare = { viewModel.shareTrack(track) },
+                                onInfo = { viewModel.showTrackInfo(track) },
+                                onOpenAlbum = { viewModel.openAlbumForTrack(track) },
+                                onOpenArtist = { viewModel.openArtistForTrack(track) },
+                                onPlayOriginal = { viewModel.playTrackOriginal(track) },
+                                onPlayWaveFromTrack = { viewModel.playWaveFromTrack(track.id, track.title, track.cover) },
+                                onOpenReplacements = {
+                                    viewModel.closeTrackMenu()
+                                    viewModel.openReplacements(track)
+                                },
+                                onSaveCover = { viewModel.saveCoverToGallery(track) },
                             )
                         }
-                        if (showInfo) {
-                            infoTrack?.let { track ->
-                                TrackInfoOverlay(
-                                    track = track,
-                                    isDownloaded = downloadedIds.contains(track.id),
-                                    onDismiss = viewModel::dismissTrackInfo,
-                                    onOpenAlbum = { viewModel.openAlbumForTrack(track) },
-                                    onOpenArtist = { viewModel.openArtistForTrack(track) },
-                                )
-                            }
+                    }
+                    if (showPicker) {
+                        PlaylistPickerOverlay(
+                            state = playlistPickerState,
+                            onDismiss = viewModel::closePlaylistPicker,
+                            onToggle = viewModel::togglePlaylistMembership,
+                            bottomPadding = menuBottomPadding,
+                        )
+                    }
+                    if (showInfo) {
+                        infoTrack?.let { track ->
+                            TrackInfoOverlay(
+                                track = track,
+                                isDownloaded = downloadedIds.contains(track.id),
+                                onDismiss = viewModel::dismissTrackInfo,
+                                onOpenAlbum = { viewModel.openAlbumForTrack(track) },
+                                onOpenArtist = { viewModel.openArtistForTrack(track) },
+                            )
                         }
+                    }
 
-                        val focusedEntry = replacementEntries.firstOrNull {
-                            it.track.id == replacementFocus?.id
-                        }
-                        if (replacementsOpen) {
-                            ReplacementsOverlay(
-                                focused = focusedEntry,
-                                focusedTrack = replacementFocus,
-                                entries = replacementEntries,
-                                bottomPadding = menuBottomPadding,
-                                onDismiss = { viewModel.closeReplacements() },
-                                onSelect = { viewModel.openReplacements(it) },
-                                onReplaceAudio = { track ->
-                                    viewModel.closeReplacements()
-                                    replaceTrackId = track.id
-                                    audioPicker.launch(arrayOf("audio/*"))
-                                },
-                                onReplaceCover = { track ->
-                                    viewModel.closeReplacements()
-                                    replaceTrackId = track.id
-                                    coverPicker.launch(arrayOf("image/*"))
-                                },
-                                onSaveTitle = { track, title ->
-                                    viewModel.closeReplacements()
-                                    viewModel.replaceTrackTitle(track.id, title)
-                                },
-                                onClearTitle = { track ->
-                                    viewModel.closeReplacements()
-                                    viewModel.clearTrackTitle(track.id)
-                                },
-                                onClearCover = { track ->
-                                    viewModel.closeReplacements()
-                                    viewModel.clearTrackCover(track.id)
-                                },
-                                onRemoveAll = { track ->
-                                    viewModel.closeReplacements()
-                                    viewModel.removeTrackReplacement(track.id)
-                                },
-                                onTogglePriority = { track ->
-                                    viewModel.closeReplacements()
-                                    viewModel.togglePriority(track.id)
-                                },
-                                onImportConfig = { configPicker.launch(null) },
-                                onExportConfig = { includeAudio ->
-                                    exportIncludeAudio = includeAudio
-                                    exportPicker.launch(null)
-                                },
-                            )
-                        }
+                    val focusedEntry = replacementEntries.firstOrNull {
+                        it.track.id == replacementFocus?.id
+                    }
+                    if (replacementsOpen) {
+                        ReplacementsOverlay(
+                            focused = focusedEntry,
+                            focusedTrack = replacementFocus,
+                            entries = replacementEntries,
+                            bottomPadding = menuBottomPadding,
+                            onDismiss = { viewModel.closeReplacements() },
+                            onSelect = { viewModel.openReplacements(it) },
+                            onReplaceAudio = { track ->
+                                viewModel.closeReplacements()
+                                replaceTrackId = track.id
+                                audioPicker.launch(arrayOf("audio/*"))
+                            },
+                            onReplaceCover = { track ->
+                                viewModel.closeReplacements()
+                                replaceTrackId = track.id
+                                coverPicker.launch(arrayOf("image/*"))
+                            },
+                            onSaveTitle = { track, title ->
+                                viewModel.closeReplacements()
+                                viewModel.replaceTrackTitle(track.id, title)
+                            },
+                            onClearTitle = { track ->
+                                viewModel.closeReplacements()
+                                viewModel.clearTrackTitle(track.id)
+                            },
+                            onClearCover = { track ->
+                                viewModel.closeReplacements()
+                                viewModel.clearTrackCover(track.id)
+                            },
+                            onRemoveAll = { track ->
+                                viewModel.closeReplacements()
+                                viewModel.removeTrackReplacement(track.id)
+                            },
+                            onTogglePriority = { track ->
+                                viewModel.closeReplacements()
+                                viewModel.togglePriority(track.id)
+                            },
+                            onImportConfig = { configPicker.launch(null) },
+                            onExportConfig = { includeAudio ->
+                                exportIncludeAudio = includeAudio
+                                exportPicker.launch(null)
+                            },
+                        )
+                    }
+
+                    // Подтверждение снятия лайка / постановки дизлайка.
+                    ratingConfirmation?.let { pending ->
+                        val unlike = pending.action == RatingConfirmationAction.UNLIKE
+                        AlertDialog(
+                            onDismissRequest = viewModel::dismissRatingConfirmation,
+                            title = {
+                                Text(if (unlike) "Снять лайк?" else "Поставить дизлайк?")
+                            },
+                            text = {
+                                Text(
+                                    if (unlike) {
+                                        "Убрать трек «${pending.track.title}» из понравившихся?"
+                                    } else {
+                                        "Добавить трек «${pending.track.title}» в дизлайки?"
+                                    },
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = viewModel::confirmRatingAction) {
+                                    Text(if (unlike) "Снять" else "Поставить")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = viewModel::dismissRatingConfirmation) {
+                                    Text("Отмена")
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -585,45 +669,58 @@ fun AppRoot(viewModel: PlayerViewModel) {
 @Composable
 private fun GlassNavBar(
     current: Tab,
+    backdrop: GlassBackdropState?,
     onSelect: (Tab) -> Unit,
 ) {
-    Row(
+    val panelShape = glassShape()
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-            .glassSurface(shape = RoundedCornerShape(26.dp), strength = 1.7f)
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
-        Tab.entries.forEach { entry ->
-            val selected = entry == current
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(18.dp))
-                    .clickable { onSelect(entry) }
-                    .padding(vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Icon(
-                    imageVector = entry.icon,
-                    contentDescription = entry.label,
-                    tint = if (selected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        TextSecondary
-                    },
-                )
-                Text(
-                    text = entry.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (selected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        TextSecondary
-                    },
-                )
+        GlassBackdrop(
+            state = backdrop,
+            shape = panelShape,
+            modifier = Modifier.matchParentSize(),
+            blurRadius = 22.dp,
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .glassSurface(shape = panelShape, strength = 1.7f)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Tab.entries.forEach { entry ->
+                val selected = entry == current
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { onSelect(entry) }
+                        .padding(vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        imageVector = entry.icon,
+                        contentDescription = entry.label,
+                        tint = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            TextSecondary
+                        },
+                    )
+                    Text(
+                        text = entry.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            TextSecondary
+                        },
+                    )
+                }
             }
         }
     }
@@ -635,22 +732,30 @@ private fun BannerCard(
     message: String,
     isError: Boolean,
     onDismiss: () -> Unit,
+    backdrop: GlassBackdropState?,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color.Black.copy(alpha = 0.86f))
-            .glassSurface(shape = RoundedCornerShape(18.dp), strength = 1.6f)
-            .clickable { onDismiss() }
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.Start,
+    val panelShape = glassShape()
+    Box(modifier = Modifier.fillMaxWidth()) {
+        GlassBackdrop(
+            state = backdrop,
+            shape = panelShape,
+            modifier = Modifier.matchParentSize(),
+            blurRadius = 22.dp,
         )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .glassSurface(shape = panelShape, strength = 1.6f)
+                .clickable { onDismiss() }
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Start,
+            )
+        }
     }
 }

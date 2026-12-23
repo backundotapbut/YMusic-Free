@@ -91,7 +91,20 @@ class PlaybackService : MediaSessionService() {
         val foreground = player.playWhenReady &&
             (player.playbackState == Player.STATE_READY ||
                 player.playbackState == Player.STATE_BUFFERING)
-        onUpdateNotification(current, foreground)
+        // Media3 при foreground-обновлении вызывает startForegroundService().
+        // Если приложение в фоне (например, после окончания трека, запущенного
+        // без подмены, когда волна стартует из сервиса), система может бросить
+        // ForegroundServiceStartNotAllowedException. В этом случае безопасно
+        // обновляем уведомление без перевода сервиса в foreground.
+        try {
+            onUpdateNotification(current, foreground)
+        } catch (error: RuntimeException) {
+            if (foreground) {
+                runCatching { onUpdateNotification(current, false) }
+            } else {
+                runCatching { }
+            }
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
