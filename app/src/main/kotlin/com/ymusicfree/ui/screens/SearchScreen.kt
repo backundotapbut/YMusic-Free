@@ -172,6 +172,7 @@ fun SearchScreen(viewModel: PlayerViewModel) {
                 downloadedIds = downloadedIds,
                 downloadsInProgress = downloadsInProgress,
                 downloadProgress = downloadProgress,
+                showAlbum = settings.showAlbumNames,
             )
 
             1 -> ArtistResults(artists = artists, onOpen = viewModel::openArtist)
@@ -190,6 +191,7 @@ private fun TrackResults(
     downloadedIds: Set<String>,
     downloadsInProgress: Set<String>,
     downloadProgress: Map<String, Float>,
+    showAlbum: Boolean = false,
 ) {
     if (tracks.isEmpty()) {
         Text("Треки не найдены.", color = TextSecondary)
@@ -229,6 +231,7 @@ private fun TrackResults(
                 downloaded = track.id in downloadedIds,
                 isSpoofed = viewModel.hasPlayerReplacement(track.id),
                 showSpoofIndicator = true,
+                showAlbum = showAlbum,
                 downloadProgress = if (downloadsInProgress.contains(track.id)) {
                     downloadProgress[track.id] ?: 0f
                 } else {

@@ -207,6 +207,7 @@ fun HistoryScreen(viewModel: PlayerViewModel) {
                 downloadsInProgress = downloadsInProgress,
                 downloadProgress = downloadProgress,
                 showSpoofIndicator = settings.censorshipShowIndicator,
+                showAlbum = settings.showAlbumNames,
                 viewModel = viewModel,
             )
         }
@@ -224,6 +225,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.HistoryDayContent(
     downloadsInProgress: Set<String>,
     downloadProgress: Map<String, Float>,
     showSpoofIndicator: Boolean,
+    showAlbum: Boolean = false,
     viewModel: PlayerViewModel,
 ) {
     if (day.sessions.isEmpty()) {
@@ -277,6 +279,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.HistoryDayContent(
                         downloaded = track.id in downloadedIds,
                         isSpoofed = viewModel.hasPlayerReplacement(track.id),
                         showSpoofIndicator = showSpoofIndicator,
+                        showAlbum = showAlbum,
                         downloadProgress = if (track.id in downloadsInProgress) {
                             downloadProgress[track.id] ?: 0f
                         } else {

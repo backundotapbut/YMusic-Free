@@ -152,9 +152,9 @@ class DownloadStore(
      *
      * @return имя файла или null при ошибке.
      */
-    suspend fun download(track: Track): String? = withContext(Dispatchers.IO) {
-        Log.d(TAG, "download(trackId=${track.id}, title=${track.title}) start")
-        if (isDownloaded(track.id)) {
+    suspend fun download(track: Track, force: Boolean = false): String? = withContext(Dispatchers.IO) {
+        Log.d(TAG, "download(trackId=${track.id}, title=${track.title}, force=$force) start")
+        if (isDownloaded(track.id) && !force) {
             Log.d(TAG, "download(trackId=${track.id}) already downloaded")
             return@withContext downloadedTrack(track.id)?.fileName
         }
@@ -192,6 +192,12 @@ class DownloadStore(
                 return@withContext null
             }
 
+            // Перекачка: старую запись и файл удаляем только после того, как
+            // новая версия успешно скачана во временный файл.
+            if (force) {
+                downloadedTrack(track.id)?.let { deleteFile(it) }
+                _tracks.value = _tracks.value.filterNot { it.id == track.id }
+            }
             val fileName = "${track.id}.mp3"
             val saved = saveToDestination(temp, fileName) ?: return@withContext null
             val record = DownloadedTrack.from(track, saved.fileName, System.currentTimeMillis())

@@ -146,6 +146,17 @@ data class SuggestResponse(
  *  - continuation очереди шлёт только `queue`, без `settings2`;
  *  - get-file-info оборачивает ответ в `result.downloadInfo`.
  */
+/** Данные аккаунта из /account/status: uid, логин и отображаемое имя. */
+data class AccountInfo(
+    val uid: Long,
+    val login: String? = null,
+    val displayName: String? = null,
+) {
+    /** Имя для показа: логин, иначе отображаемое имя. */
+    val name: String?
+        get() = login?.takeIf { it.isNotBlank() } ?: displayName?.takeIf { it.isNotBlank() }
+}
+
 class YandexApi(
     private val tokenProvider: () -> String?,
     private val baseUrl: String = "https://api.music.yandex.net",
@@ -373,11 +384,19 @@ class YandexApi(
 
     // ── Аккаунт ───────────────────────────────────────────────────────
 
-    suspend fun accountUid(): Long? {
+    suspend fun accountInfo(): AccountInfo? {
         val result = get("/account/status") ?: return null
         val account = result.optJSONObject("account") ?: return null
-        return account.optLong("uid").takeIf { it != 0L }
+        val uid = account.optLong("uid").takeIf { it != 0L } ?: return null
+        val login = account.optStringOrNull("login")
+        val displayName = account.optStringOrNull("display_name")
+            ?: account.optStringOrNull("displayName")
+            ?: account.optStringOrNull("full_name")
+            ?: account.optStringOrNull("name")
+        return AccountInfo(uid = uid, login = login, displayName = displayName)
     }
+
+    suspend fun accountUid(): Long? = accountInfo()?.uid
 
     /** Проверка реального соединения с Яндексом. */
     suspend fun checkConnection(): Boolean = runCatching {
@@ -728,11 +747,13 @@ class YandexApi(
             val sessions = tab.optJSONArray("items").objectList().mapNotNull(::parseHistorySession)
             HistoryDay(date = date, sessions = sessions)
         }
+        // Не копим историю глубже 30 дней: старые дни не показываем и не кэшируем.
+        val limited = HistoryWindow.filter(days)
         Log.d(
             TAG,
-            "musicHistory() days=${days.size} sessions=${days.sumOf { it.sessions.size }}",
+            "musicHistory() days=${days.size} kept=${limited.size} sessions=${limited.sumOf { it.sessions.size }}",
         )
-        return days
+        return limited
     }
 
     /**

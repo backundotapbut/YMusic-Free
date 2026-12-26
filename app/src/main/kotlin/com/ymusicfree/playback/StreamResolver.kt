@@ -40,16 +40,26 @@ class StreamResolver(
         val offlineNow = offline()
         Log.d(TAG, "resolve(trackId=${track.id}, title=${track.title}, offline=$offlineNow) start")
 
+        // Принудительно отключённая подмена для конкретного трека: никаких
+        // спуфов (ни скачанных, ни локальных, ни удалённых) — только оригинал.
+        val spoofDisabled = censor.isSpoofDisabled(track.id)
+
         // 1. Скачанная подмена — уже локальная копия нужной версии. Ей не нужна
         // сеть, поэтому она важнее удалённого URL, который может отвалиться.
-        downloads.localSpoofUrlById(track.id)?.let { url ->
-            Log.d(TAG, "resolve(trackId=${track.id}) using DOWNLOADED SPOOF: $url")
-            return url
+        if (!spoofDisabled) {
+            downloads.localSpoofUrlById(track.id)?.let { url ->
+                Log.d(TAG, "resolve(trackId=${track.id}) using DOWNLOADED SPOOF: $url")
+                return url
+            }
         }
 
         // 2. Подмена FckCensor: desktop-правило или локальный файл, иначе
         // удалённая ссылка (только пока сеть доступна).
-        val replacement = censor.audioReplacement(track.id, track = track, offline = offlineNow)
+        val replacement = if (spoofDisabled) {
+            FckCensorEngine.AudioReplacement.None
+        } else {
+            censor.audioReplacement(track.id, track = track, offline = offlineNow)
+        }
         if (replacement is FckCensorEngine.AudioReplacement.Url) {
             if (!replacement.remote) {
                 Log.d(TAG, "resolve(trackId=${track.id}) using LOCAL SPOOF: ${replacement.url}")

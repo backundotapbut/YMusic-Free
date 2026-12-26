@@ -25,11 +25,21 @@ data class Lyrics(
     /** Активная строка для позиции воспроизведения. */
     fun activeLine(positionMs: Long): Int {
         if (lines.isEmpty()) return -1
-        var index = -1
-        for (i in lines.indices) {
-            if (lines[i].timeMs <= positionMs) index = i else break
+        // Бинарный поиск последней строки, время которой <= positionMs.
+        // Строки отсортированы по времени при разборе LRC.
+        var lo = 0
+        var hi = lines.size - 1
+        var result = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (lines[mid].timeMs <= positionMs) {
+                result = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
         }
-        return index
+        return result
     }
 
     companion object {

@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +24,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Tune
@@ -45,6 +48,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -115,12 +119,18 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        SettingsCard {
-            Text("Аккаунт", style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(4.dp))
+        SettingsSection(
+            title = "Аккаунт",
+            id = "account",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             if (auth.hasToken) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Вы вошли", modifier = Modifier.weight(1f))
+                    Text(
+                        text = auth.accountName?.let { "Вы вошли как $it" } ?: "Вы вошли",
+                        modifier = Modifier.weight(1f),
+                    )
                     AssistChip(
                         onClick = { viewModel.logout() },
                         label = { Text("Выйти") },
@@ -144,9 +154,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             }
         }
 
-        SectionGap()
-        SectionTitle("Оформление")
-        SettingsCard {
+        SettingsSection(
+            title = "Оформление",
+            id = "look",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             SwitchRow(
                 title = "Liquid glass",
                 subtitle = "Прозрачные панели с размытием фона на главном экране и в плеере",
@@ -191,11 +204,29 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 checked = settings.keepScreenOn,
                 onChange = viewModel::setKeepScreenOn,
             )
+            SwitchRow(
+                title = "Названия альбомов в списках",
+                subtitle = "Показывать альбом рядом с исполнителем в строках треков (по умолчанию скрыто)",
+                checked = settings.showAlbumNames,
+                onChange = viewModel::setShowAlbumNames,
+            )
+            OptionRow(
+                title = "Фон плеера без аппаратного размытия",
+                options = listOf(
+                    "color" to "Только цвет",
+                    "cover" to "Цвет + размытая обложка",
+                ),
+                selected = settings.fullscreenBgFallback,
+                onSelect = viewModel::setFullscreenBgFallback,
+            )
         }
 
-        SectionGap()
-        SectionTitle("Волна")
-        SettingsCard {
+        SettingsSection(
+            title = "Волна",
+            id = "wave",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             SwitchRow(
                 title = "Волна звука",
                 subtitle = "Визуализация амплитуды трека в мини-плеере и полном экране",
@@ -281,9 +312,172 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        SectionGap()
-        SectionTitle("Очередь")
-        SettingsCard {
+        SettingsSection(
+            title = "Анимация волны",
+            id = "wave_animation",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
+            OptionRow(
+                title = "Режим окрашивания",
+                options = listOf(
+                    "multi" to "Палитра обложки",
+                    "single" to "Один цвет",
+                    "rainbow" to "Радуга",
+                ),
+                selected = settings.waveColorMode,
+                onSelect = viewModel::setWaveColorMode,
+            )
+            SliderRow(
+                title = "Яркость цвета",
+                valueText = "${settings.waveColorBrightness}%",
+                value = settings.waveColorBrightness.toFloat(),
+                range = 0f..200f,
+                steps = 39,
+                defaultValue = 100f,
+                onChange = { viewModel.setWaveColorBrightness(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorBrightness(100) },
+            )
+            SliderRow(
+                title = "Контраст цвета",
+                valueText = "${settings.waveColorContrast}%",
+                value = settings.waveColorContrast.toFloat(),
+                range = 50f..200f,
+                steps = 29,
+                defaultValue = 100f,
+                onChange = { viewModel.setWaveColorContrast(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorContrast(100) },
+            )
+            SliderRow(
+                title = "Насыщенность цвета",
+                valueText = "${settings.waveColorSaturation}%",
+                value = settings.waveColorSaturation.toFloat(),
+                range = 0f..200f,
+                steps = 39,
+                defaultValue = 100f,
+                onChange = { viewModel.setWaveColorSaturation(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorSaturation(100) },
+            )
+            SliderRow(
+                title = "Сдвиг оттенка",
+                valueText = "${settings.waveColorHueShift}°",
+                value = settings.waveColorHueShift.toFloat(),
+                range = -180f..180f,
+                steps = 71,
+                defaultValue = 0f,
+                onChange = { viewModel.setWaveColorHueShift(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorHueShift(0) },
+            )
+            SliderRow(
+                title = "Порог насыщенности обложки",
+                valueText = "${settings.waveColorMinSaturation}%",
+                value = settings.waveColorMinSaturation.toFloat(),
+                range = 0f..100f,
+                steps = 19,
+                defaultValue = 5f,
+                onChange = { viewModel.setWaveColorMinSaturation(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorMinSaturation(5) },
+            )
+            SliderRow(
+                title = "Минимальная светлота обложки",
+                valueText = "${settings.waveColorMinLightness}%",
+                value = settings.waveColorMinLightness.toFloat(),
+                range = 0f..100f,
+                steps = 19,
+                defaultValue = 3f,
+                onChange = { viewModel.setWaveColorMinLightness(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorMinLightness(3) },
+            )
+            SliderRow(
+                title = "Максимальная светлота обложки",
+                valueText = "${settings.waveColorMaxLightness}%",
+                value = settings.waveColorMaxLightness.toFloat(),
+                range = 0f..100f,
+                steps = 19,
+                defaultValue = 98f,
+                onChange = { viewModel.setWaveColorMaxLightness(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorMaxLightness(98) },
+            )
+            SliderRow(
+                title = "Минимальная светлота цвета волны",
+                valueText = "${settings.waveColorLightnessMin}%",
+                value = settings.waveColorLightnessMin.toFloat(),
+                range = 0f..100f,
+                steps = 19,
+                defaultValue = 0f,
+                onChange = { viewModel.setWaveColorLightnessMin(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorLightnessMin(0) },
+            )
+            SliderRow(
+                title = "Максимальная светлота цвета волны",
+                valueText = "${settings.waveColorLightnessMax}%",
+                value = settings.waveColorLightnessMax.toFloat(),
+                range = 0f..100f,
+                steps = 19,
+                defaultValue = 100f,
+                onChange = { viewModel.setWaveColorLightnessMax(it.roundToInt()) },
+                onReset = { viewModel.setWaveColorLightnessMax(100) },
+            )
+            SliderRow(
+                title = "Интенсивность отклика",
+                valueText = "${settings.waveIntensity}%",
+                value = settings.waveIntensity.toFloat(),
+                range = 0f..250f,
+                steps = 49,
+                defaultValue = 130f,
+                onChange = { viewModel.setWaveIntensity(it.roundToInt()) },
+                onReset = { viewModel.setWaveIntensity(130) },
+            )
+            SwitchRow(
+                title = "Динамическая энергия",
+                subtitle = "Автоматически усиливать тихие участки трека",
+                checked = settings.waveDynamicEnergy,
+                onChange = viewModel::setWaveDynamicEnergy,
+            )
+            SwitchRow(
+                title = "Плавное сглаживание",
+                subtitle = "Плавная атака и затухание вместо мгновенной реакции",
+                checked = settings.waveSmoothDynamics,
+                onChange = viewModel::setWaveSmoothDynamics,
+            )
+            SliderRow(
+                title = "Сила сглаживания",
+                valueText = "${settings.waveSmoothing}%",
+                value = settings.waveSmoothing.toFloat(),
+                range = 0f..90f,
+                steps = 17,
+                defaultValue = 20f,
+                onChange = { viewModel.setWaveSmoothing(it.roundToInt()) },
+                onReset = { viewModel.setWaveSmoothing(20) },
+            )
+            SliderRow(
+                title = "Частота обновления волны",
+                valueText = "${settings.waveFps} к/с",
+                value = settings.waveFps.toFloat(),
+                range = 15f..60f,
+                steps = 8,
+                defaultValue = 30f,
+                onChange = { viewModel.setWaveFps(it.roundToInt()) },
+                onReset = { viewModel.setWaveFps(30) },
+            )
+            OptionRow(
+                title = "Разрешение волны",
+                options = listOf(
+                    "540" to "540p",
+                    "720" to "720p",
+                    "1080" to "1080p",
+                ),
+                selected = settings.waveResolution,
+                onSelect = viewModel::setWaveResolution,
+            )
+        }
+
+        SettingsSection(
+            title = "Очередь",
+            id = "queue",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             OptionRow(
                 title = "Действие в конце очереди",
                 options = listOf(
@@ -319,9 +513,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        SectionGap()
-        SectionTitle("Лайки и дизлайки")
-        SettingsCard {
+        SettingsSection(
+            title = "Лайки и дизлайки",
+            id = "ratings",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             SwitchRow(
                 title = "Подтверждать действия",
                 subtitle = "Спрашивать перед снятием лайка или установкой дизлайка",
@@ -330,9 +527,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        SectionGap()
-        SectionTitle("Поиск")
-        SettingsCard {
+        SettingsSection(
+            title = "Поиск",
+            id = "search",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             SliderRow(
                 title = "Задержка поиска в плейлисте",
                 valueText = if (settings.playlistSearchDebounceMs == 0) {
@@ -354,9 +554,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        SectionGap()
-        SectionTitle("Офлайн")
-        SettingsCard {
+        SettingsSection(
+            title = "Офлайн",
+            id = "offline",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             Text(
                 "Скачано: ${downloads.size} треков, ${downloadsSize / 1024 / 1024} МБ",
                 style = MaterialTheme.typography.bodyMedium,
@@ -454,9 +657,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
-        SectionGap()
-        SectionTitle("Тексты песен")
-        SettingsCard {
+        SettingsSection(
+            title = "Тексты песен",
+            id = "lyrics",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             SwitchRow(
                 title = "Автозагрузка текста",
                 subtitle = "Загружать текст при смене трека",
@@ -492,11 +698,30 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 checked = settings.showLyricsSource,
                 onChange = viewModel::setShowLyricsSource,
             )
+            SliderRow(
+                title = "Возврат автопрокрутки после листания",
+                valueText = if (settings.lyricsScrollResetMs == 0) {
+                    "сразу"
+                } else if (settings.lyricsScrollResetMs % 1000 == 0) {
+                    "${settings.lyricsScrollResetMs / 1000} с"
+                } else {
+                    "${settings.lyricsScrollResetMs / 1000.0} с"
+                },
+                value = settings.lyricsScrollResetMs.toFloat(),
+                range = 0f..10000f,
+                steps = 19,
+                defaultValue = 3000f,
+                onChange = { viewModel.setLyricsScrollResetMs(it.roundToInt()) },
+                onReset = { viewModel.setLyricsScrollResetMs(3000) },
+            )
         }
 
-        SectionGap()
-        SectionTitle("Цензура / FckCensor")
-        SettingsCard {
+        SettingsSection(
+            title = "Цензура / FckCensor",
+            id = "censor",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
             SwitchRow(
                 title = "Обход цензуры",
                 subtitle = "Подменять недоступные треки на альтернативные версии",
@@ -570,6 +795,42 @@ private fun folderLabel(path: String): String {
             ?: uri.lastPathSegment
             ?: path
     }.getOrDefault(path)
+}
+
+@Composable
+private fun SettingsSection(
+    title: String,
+    id: String,
+    collapsedSections: Set<String>,
+    onToggle: (String) -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val expanded = id !in collapsedSections
+    Spacer(Modifier.height(16.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onToggle(id) }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            contentDescription = if (expanded) "Свернуть раздел" else "Развернуть раздел",
+            tint = MaterialTheme.colorScheme.primary,
+        )
+    }
+    Spacer(Modifier.height(6.dp))
+    if (expanded) {
+        SettingsCard(content = content)
+    }
 }
 
 @Composable

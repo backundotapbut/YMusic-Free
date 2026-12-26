@@ -228,6 +228,7 @@ class MusicRepository(
         scope.launch {
             settings.flow.collect { settings ->
                 _manualOffline.value = settings.manualOffline
+                censor.spoofDisabledTracks = settings.spoofDisabledTrackIds
             }
         }
         // Периодическое обновление позиции. Работает и на паузе — иначе
@@ -1000,53 +1001,130 @@ class MusicRepository(
         setPlaylist(tracks, startIndex, keepStart = keepStart)
     }
 
-    /** Воспроизведение трека в оригинале (без подмены FckCensor). */
+    /** Официальный (не подменённый) URL потока: кэш → get-file-info → download-info. */
+    private suspend fun resolveOriginalUrl(track: Track, quality: String): String? {
+        streamUrlCache.get(track.id, quality)?.let { return it }
+        val url = runCatching {
+            val streamUrl = api.getFileInfoUrls(
+                track.id,
+                quality,
+                "mp3",
+                isUgc = track.isUgc,
+            ).firstOrNull()
+            if (streamUrl != null) {
+                streamUrl
+            } else {
+                api.downloadInfo(track.id).maxByOrNull { it.bitrateInKbps }?.let {
+                    api.directLink(it.downloadInfoUrl, it.codec)
+                }
+            }
+        }.getOrNull() ?: return null
+        streamUrlCache.put(track.id, quality, url)
+        return url
+    }
+
+    /**
+     * Воспроизведение трека в оригинале (без подмены FckCensor) без потери
+     * текущей очереди и волны.
+     *
+     * Трек не заменяет очередь: если он уже есть в плеере, подставляем
+     * официальный URL только в его элемент и переходим на него; иначе
+     * добавляем трек в конец очереди. Источник очереди и активная сессия
+     * волны сохраняются, а следующие переходы снова идут через обычный
+     * резолвер (с подменами), если для трека не включён постоянный отказ
+     * от подмены.
+     */
     suspend fun playTrackOriginal(track: Track) {
-        if (_isOffline.value) return onError("для оригинала нужен интернет")
+        if (_isOffline.value || _manualOffline.value) return onError("для оригинала нужен интернет")
         _isLoading.value = true
         try {
             val quality = runCatching { settings.current().streamQuality }.getOrDefault("hq")
-            val url = runCatching {
-                val streamUrl = api.getFileInfoUrls(
-                    track.id,
-                    quality,
-                    "mp3",
-                    isUgc = track.isUgc,
-                ).firstOrNull()
-                if (streamUrl != null) streamUrl
-                else {
-                    api.downloadInfo(track.id).maxByOrNull { it.bitrateInKbps }?.let {
-                        api.directLink(it.downloadInfoUrl, it.codec)
-                    }
-                }
-            }.getOrNull()
+            val url = resolveOriginalUrl(track, quality)
             if (url == null) return onError("не удалось получить ссылку на оригинал")
-            deactivateWave()
-            _tracks.value = listOf(track)
-            _queueSource.value = QueueSource(
-                kind = QueueKind.OTHER,
-                title = "Оригинал",
-                subtitle = "без подмены",
-                coverUri = track.cover,
-                context = "other",
-            )
-            val items = listOf(mediaItem(url, track))
-            _addedIds.value = listOf(track.id)
-            _originalTracks = listOf(track)
-            player.setMediaItems(items)
-            // Один трек — перемешивать нечего.
-            player.shuffleModeEnabled = false
-            applyPlayerRepeatMode()
-            player.prepare()
-            player.seekTo(0, 0)
-            player.play()
-            ensureService()
-            _currentIndex.value = 0
-            _currentTrack.value = track
-            applyTrackDuration(track)
+
+            val queue = _tracks.value
+            val existingIndex = queue.indexOfFirst { it.id == track.id }
+            val playableCount = minOf(queue.size, player.mediaItemCount)
+            if (queue.isNotEmpty() && existingIndex in 0 until playableCount) {
+                // Трек уже в очереди: меняем только его элемент, волна и
+                // остальные элементы остаются на месте.
+                player.replaceMediaItem(existingIndex, mediaItem(url, spoofed(track)))
+                player.shuffleModeEnabled = false
+                applyPlayerRepeatMode()
+                player.prepare()
+                player.seekTo(existingIndex, 0)
+                player.play()
+                ensureService()
+                _currentIndex.value = existingIndex
+                _currentTrack.value = spoofed(track)
+                applyTrackDuration(track)
+            } else if (queue.isEmpty() || player.mediaItemCount == 0) {
+                // Очереди нет: единственный трек, источник очереди не меняем.
+                _tracks.value = listOf(track)
+                _originalTracks = listOf(track)
+                _addedIds.value = listOf(track.id)
+                player.setMediaItems(listOf(mediaItem(url, spoofed(track))), 0, 0)
+                player.shuffleModeEnabled = false
+                applyPlayerRepeatMode()
+                player.prepare()
+                player.seekTo(0, 0)
+                player.play()
+                ensureService()
+                _currentIndex.value = 0
+                _currentTrack.value = spoofed(track)
+                applyTrackDuration(track)
+            } else {
+                // Трека нет в очереди: добавляем в конец, сохраняя волну.
+                val newIndex = player.mediaItemCount
+                player.addMediaItem(mediaItem(url, spoofed(track)))
+                _tracks.value = queue + track
+                _addedIds.value = _addedIds.value + track.id
+                if (_originalTracks.isNotEmpty()) _originalTracks = _originalTracks + track
+                player.shuffleModeEnabled = false
+                applyPlayerRepeatMode()
+                player.prepare()
+                player.seekTo(newIndex, 0)
+                player.play()
+                ensureService()
+                _currentIndex.value = newIndex
+                _currentTrack.value = spoofed(track)
+                applyTrackDuration(track)
+            }
             saveQueueSnapshot()
         } finally {
             _isLoading.value = false
+        }
+    }
+
+    /**
+     * Переприменяет подмену после изменения персонального запрета подмены
+     * для трека. Если трек играет сейчас, его источник перерезолвивается
+     * с сохранением позиции и состояния воспроизведения.
+     */
+    fun applySpoofOverride(trackId: String) {
+        _tracks.value = _tracks.value.map { if (it.id == trackId) spoofed(it) else it }
+        _currentTrack.value = _currentTrack.value?.let { if (it.id == trackId) spoofed(it) else it }
+        saveQueueSnapshot()
+        if (currentTrackId() != trackId) return
+        scope.launch {
+            val index = player.currentMediaItemIndex
+            if (index < 0 || index >= player.mediaItemCount) return@launch
+            val track = _tracks.value.firstOrNull { it.id == trackId } ?: return@launch
+            // Пока трек не начинал играть, можно просто перерезолвить; иначе
+            // сохраняем позицию, чтобы смена источника не отбрасывала к началу.
+            val url = resolveForPlayback(track) ?: return@launch
+            if (player.currentMediaItemIndex != index ||
+                player.currentMediaItem?.localConfiguration?.tag != trackId
+            ) {
+                return@launch
+            }
+            val position = player.currentPosition.coerceAtLeast(0)
+            val shouldPlay = player.playWhenReady || player.isPlaying
+            player.replaceMediaItem(index, mediaItem(url, spoofed(track)))
+            player.prepare()
+            player.seekTo(index, position)
+            if (shouldPlay) player.play()
+            _currentTrack.value = spoofed(track)
         }
     }
 
@@ -2567,10 +2645,10 @@ class MusicRepository(
         if (_isOffline.value) return
         runCatching { tokenStore.getToken() }
         runCatching { censor.loadRemote() }
-        val account = runCatching { api.accountUid() }.getOrNull()
+        val account = runCatching { api.accountInfo() }.getOrNull()
         if (account != null) {
-            uid = account
-            cache.saveAccount(account)
+            uid = account.uid
+            cache.saveAccount(account.uid, account.name)
         }
         loadLikedIds()
         loadDislikedIds()
@@ -3311,7 +3389,7 @@ class MusicRepository(
                 // файл, desktop-правило, затем удалённый URL при наличии сети.
                 // Оригинал здесь нельзя брать: он может быть зацензурен.
                 val spoofCandidates = mutableListOf<String>()
-                if (track != null) {
+                if (track != null && !censor.isSpoofDisabled(trackId)) {
                     downloads.localSpoofUrlById(trackId)?.let { spoofCandidates += it }
                     censor.localFileUrl(trackId)?.let { spoofCandidates += it }
                     censor.desktopAudioReplacement(track)?.let { spoofCandidates += it }

@@ -547,6 +547,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                 onToggleDislike = { viewModel.toggleDislike(track) },
                                 onDownload = { viewModel.download(track) },
                                 onDeleteDownload = { viewModel.deleteDownload(track.id) },
+                                onRedownload = { viewModel.redownload(track) },
                                 onShare = { viewModel.shareTrack(track) },
                                 onInfo = { viewModel.showTrackInfo(track) },
                                 onOpenAlbum = { viewModel.openAlbumForTrack(track) },
@@ -558,6 +559,11 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     viewModel.openReplacements(track)
                                 },
                                 onSaveCover = { viewModel.saveCoverToGallery(track) },
+                                isSpoofDisabled = viewModel.isSpoofDisabled(track.id),
+                                onToggleSpoofDisabled = {
+                                    viewModel.closeTrackMenu()
+                                    viewModel.toggleTrackSpoofDisabled(track.id)
+                                },
                             )
                         }
                     }

@@ -1,5 +1,6 @@
 package com.ymusicfree.ui.components
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -14,12 +15,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.ymusicfree.data.AppSettings
 import com.ymusicfree.data.YandexApi
 import com.ymusicfree.data.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +50,67 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Настройки окрашивания волны в духе Colorize 2: режим (палитра обложки,
+ * один доминирующий цвет, радуга), яркость/контраст/насыщенность/сдвиг тона,
+ * пороги отбора цветов обложки и ограничение светлоты результата.
+ *
+ * Значения по умолчанию совпадают с прежним поведением (палитра из 6 стопов
+ * обложки без дополнительной коррекции).
+ */
+data class WaveColorOptions(
+    val mode: String = "multi",
+    val brightness: Float = 1f,
+    val contrast: Float = 1f,
+    val saturation: Float = 1f,
+    val hueShift: Float = 0f,
+    val minSaturation: Float = 0.05f,
+    val minLightness: Float = 0.03f,
+    val maxLightness: Float = 0.98f,
+    val outputLightnessMin: Float = 0f,
+    val outputLightnessMax: Float = 1f,
+) {
+    /** Ключ кэша: меняется при любом изменении параметров окрашивания. */
+    val key: String
+        get() = "m=$mode;b=${(brightness * 100).roundToInt()};c=${(contrast * 100).roundToInt()};" +
+            "s=${(saturation * 100).roundToInt()};h=${hueShift.roundToInt()};" +
+            "ms=${(minSaturation * 100).roundToInt()};" +
+            "mn=${(minLightness * 100).roundToInt()};mx=${(maxLightness * 100).roundToInt()};" +
+            "lo=${(outputLightnessMin * 100).roundToInt()};hi=${(outputLightnessMax * 100).roundToInt()}"
+}
+
+/** Настройки окрашивания волны из общих настроек приложения. */
+fun AppSettings.toWaveColorOptions(): WaveColorOptions = WaveColorOptions(
+    mode = waveColorMode,
+    brightness = waveColorBrightness / 100f,
+    contrast = waveColorContrast / 100f,
+    saturation = waveColorSaturation / 100f,
+    hueShift = waveColorHueShift.toFloat(),
+    minSaturation = waveColorMinSaturation / 100f,
+    minLightness = waveColorMinLightness / 100f,
+    maxLightness = waveColorMaxLightness / 100f,
+    outputLightnessMin = waveColorLightnessMin / 100f,
+    outputLightnessMax = waveColorLightnessMax / 100f,
+)
+
+/**
+ * Источник обложки трека: модель `Track.cover` (включая локальные подмены
+ * file:/content:) или локально сохранённая обложка из `cacheDir/import`.
+ * Тот же приоритет, что у `MusicRepository.mediaItem`, чтобы фон плеера,
+ * мини-обложка и уведомление показывали одну и ту же картинку.
+ */
+fun trackCoverModel(track: Track?, context: Context? = null, size: Int = 400): String? {
+    if (track == null) return null
+    val cover = track.cover
+    if (!cover.isNullOrBlank()) return YandexApi.coverUrl(cover, size)
+    if (context != null) {
+        val localFile = File(context.cacheDir, "import/cover_${track.id}.jpg")
+        if (localFile.exists()) return Uri.fromFile(localFile).toString()
+    }
+    return null
+}
 
 object CoverColors {
     /** Запасные цвета: тёплый жёлтый + фиолетовый Яндекс.Музыки. */
@@ -55,75 +123,137 @@ object CoverColors {
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val failed = ConcurrentHashMap.newKeySet<String>()
 
-    fun cached(url: String?): List<Color> = url?.let { _palettes.value[it] } ?: fallback
+    // Готовые размытые фоны полноэкранного плеера (маленькая битмапа).
+    private val blurredCache = ConcurrentHashMap<String, ImageBitmap>()
 
-    fun known(url: String?): Boolean = url != null && _palettes.value.containsKey(url)
+    fun cacheKey(url: String, options: WaveColorOptions = WaveColorOptions()): String =
+        "$url|${options.key}"
 
-    fun put(url: String, colors: List<Color>) {
-        if (_palettes.value[url] == colors) return
-        _palettes.value = _palettes.value + (url to colors)
+    fun cached(url: String?, options: WaveColorOptions = WaveColorOptions()): List<Color> =
+        url?.let { _palettes.value[cacheKey(it, options)] } ?: fallback
+
+    fun known(url: String?, options: WaveColorOptions = WaveColorOptions()): Boolean {
+        val key = url?.let { cacheKey(it, options) } ?: return false
+        return _palettes.value.containsKey(key) || key in failed
+    }
+
+    fun put(url: String, colors: List<Color>, options: WaveColorOptions = WaveColorOptions()) {
+        val key = cacheKey(url, options)
+        if (_palettes.value[key] == colors) return
+        _palettes.value = _palettes.value + (key to colors)
     }
 
     /**
      * Гарантирует палитру для URL: скачивает обложку и считает 6 стопов
-     * по алгоритму VibeColorizer. Возвращает null, если цветов нет.
+     * по алгоритму VibeColorizer с учётом [options]. Возвращает null, если
+     * цветов нет.
      */
-    suspend fun ensure(url: String, context: android.content.Context): List<Color>? {
-        _palettes.value[url]?.let { return it }
-        if (url in failed || !inFlight.add(url)) return null
+    suspend fun ensure(
+        url: String,
+        context: Context,
+        options: WaveColorOptions = WaveColorOptions(),
+    ): List<Color>? {
+        val key = cacheKey(url, options)
+        _palettes.value[key]?.let { return it }
+        if (key in failed || !inFlight.add(key)) return null
         return try {
-            val colors = withContext(Dispatchers.IO) { downloadAndExtract(url, context) }
+            val colors = withContext(Dispatchers.IO) {
+                if (options.mode == "rainbow") {
+                    rainbowPalette(options)
+                } else {
+                    loadBitmap(url, context)?.let { extractVibeColors(it, options) }
+                }
+            }
             if (colors.isNullOrEmpty()) {
-                failed.add(url)
+                failed.add(key)
                 null
             } else {
-                put(url, colors)
+                put(url, colors, options)
                 colors
             }
         } finally {
-            inFlight.remove(url)
+            inFlight.remove(key)
         }
     }
 
-    private fun downloadAndExtract(url: String, context: android.content.Context): List<Color>? = runCatching {
-        // Локальная подмена обложки: читаем файл напрямую, HttpURLConnection
-        // не умеет file://.
-        if (url.startsWith("file:")) {
-            val path = Uri.parse(url).path ?: return@runCatching null
-            val bitmap = BitmapFactory.decodeFile(File(path).absolutePath) ?: return@runCatching null
-            return@runCatching extractVibeColors(bitmap)
+    /** Размытый фон для полноэкранного плеера (кэшируется по URL). */
+    suspend fun blurred(url: String, context: Context): ImageBitmap? {
+        blurredCache[url]?.let { return it }
+        val bitmap = withContext(Dispatchers.IO) {
+            runCatching {
+                val source = loadBitmap(url, context) ?: return@runCatching null
+                // Двухступенчатое уменьшение с билинейной фильтрацией даёт
+                // мягкое размытие без RenderEffect: работает на всех API и
+                // не зависит от багов аппаратного blur на части устройств.
+                val tiny = Bitmap.createScaledBitmap(source, 24, 24, true)
+                val smooth = Bitmap.createScaledBitmap(tiny, 128, 128, true)
+                if (tiny !== source) tiny.recycle()
+                if (source !== tiny) source.recycle()
+                smooth.asImageBitmap()
+            }.getOrNull()
         }
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 15_000
+        if (bitmap != null) {
+            if (blurredCache.size > 16) blurredCache.clear()
+            blurredCache[url] = bitmap
         }
-        connection.inputStream.use { input ->
-            val bitmap = BitmapFactory.decodeStream(input) ?: return@runCatching null
-            extractVibeColors(bitmap)
+        return bitmap
+    }
+
+    private fun loadBitmap(url: String, context: Context): Bitmap? {
+        return when {
+            url.startsWith("file:") -> {
+                val path = Uri.parse(url).path ?: return null
+                BitmapFactory.decodeFile(File(path).absolutePath)
+            }
+            url.startsWith("content:") -> {
+                context.contentResolver.openInputStream(Uri.parse(url))?.use { input ->
+                    BitmapFactory.decodeStream(input)
+                }
+            }
+            else -> {
+                val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 15_000
+                }
+                connection.inputStream.use { input ->
+                    BitmapFactory.decodeStream(input)
+                }
+            }
         }
-    }.getOrNull()
+    }
 }
 
 /**
- * Палитра обложки конкретного URL.
+ * Палитра обложки конкретного URL с учётом настроек окрашивания.
  *
  * Мгновенно отдаёт запасные цвета, а после генерации — настоящие 6 стопов,
  * поэтому волна и фон плеера «оживают» сразу.
  */
 @Composable
-fun rememberCoverPalette(url: String?, context: android.content.Context): List<Color> {
+fun rememberCoverPalette(
+    url: String?,
+    context: Context,
+    options: WaveColorOptions = WaveColorOptions(),
+): List<Color> {
     val palettes by CoverColors.palettes.collectAsStateWithLifecycle()
-    LaunchedEffect(url) {
-        if (url != null && !CoverColors.known(url)) CoverColors.ensure(url, context)
+    val key = url?.let { CoverColors.cacheKey(it, options) }
+    LaunchedEffect(key) {
+        if (url != null && key != null && !CoverColors.known(url, options)) {
+            CoverColors.ensure(url, context, options)
+        }
     }
-    return url?.let { palettes[it] } ?: CoverColors.fallback
+    return key?.let { palettes[it] } ?: CoverColors.fallback
 }
 
-/** Палитра обложки трека (URL берётся из модели). */
+/** Палитра обложки трека (URL берётся из модели/локальной подмены). */
 @Composable
-fun rememberCoverPaletteForTrack(track: Track?, context: android.content.Context): List<Color> {
-    val url = track?.cover?.let { YandexApi.coverUrl(it) }
-    return rememberCoverPalette(url, context)
+fun rememberCoverPaletteForTrack(
+    track: Track?,
+    context: Context,
+    options: WaveColorOptions = WaveColorOptions(),
+): List<Color> {
+    val url = trackCoverModel(track, context)
+    return rememberCoverPalette(url, context, options)
 }
 
 /**
@@ -142,7 +272,7 @@ fun CoverArt(
     withPalette: Boolean = false,
 ) {
     val context = LocalContext.current
-    val coverUrl = track?.cover?.let { YandexApi.coverUrl(it) }
+    val coverUrl = trackCoverModel(track, context)
 
     Box(modifier = modifier.size(boxSize)) {
         if (coverUrl != null) {
@@ -151,7 +281,7 @@ fun CoverArt(
                     .data(coverUrl)
                     .crossfade(true)
                     .build(),
-                contentDescription = track.title,
+                contentDescription = track?.title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .size(boxSize)
@@ -176,7 +306,7 @@ fun CoverArt(
 @Composable
 private fun PaletteProbe(
     url: String,
-    context: android.content.Context,
+    context: Context,
     onPalette: (List<Color>) -> Unit,
 ) {
     LaunchedEffect(url) {
@@ -191,6 +321,7 @@ private fun PaletteProbe(
 // Порт ключевой части аддона: выборка 160×160, квантование RGB, фильтр
 // по насыщенности/светлоте, взвешенный скоринг (частота × насыщенность),
 // кластеризация и раскладка цветов в порядок стопов шейдера волны.
+// Дополнительно — параметры окрашивания в духе Colorize 2.
 
 private const val BLACK_LIGHTNESS_MAX = 0.05f
 
@@ -255,6 +386,37 @@ private fun normalizeHue(h: Float): Float {
     return if (v < 0f) v + 360f else v
 }
 
+private fun clampLightness(l: Float, options: WaveColorOptions): Float {
+    val lo = min(options.outputLightnessMin, options.outputLightnessMax).coerceIn(0f, 1f)
+    val hi = max(options.outputLightnessMin, options.outputLightnessMax).coerceIn(0f, 1f)
+    return l.coerceIn(lo, hi)
+}
+
+/** Применяет к цвету яркость, контраст, насыщенность, сдвиг тона и ограничение светлоты. */
+private fun adjustColor(h: Float, s: Float, l: Float, options: WaveColorOptions): Color {
+    val hue = normalizeHue(h + options.hueShift)
+    val sat = (s * options.saturation).coerceIn(0f, 1f)
+    var light = l * options.brightness
+    light = (light - 0.5f) * options.contrast + 0.5f
+    light = clampLightness(light, options)
+    val rgb = hslToRgb(hue, sat, light)
+    return Color(rgb.r, rgb.g, rgb.b)
+}
+
+/** Радужная палитра из 6 стопов (режим «Радуга»). */
+private fun rainbowPalette(options: WaveColorOptions): List<Color> {
+    val baseHue = normalizeHue(options.hueShift)
+    val baseLight = clampLightness(0.55f, options)
+    return List(6) { index ->
+        adjustColor(
+            h = baseHue + index * 60f,
+            s = (0.8f * options.saturation).coerceIn(0.25f, 1f),
+            l = baseLight,
+            options = options.copy(hueShift = 0f, saturation = 1f, brightness = 1f, contrast = 1f),
+        )
+    }
+}
+
 /**
  * Взвешенный алгоритм VibeColorizer (`colorAlgorithm: "weight"`):
  * частота × (0.5 + насыщенность × 0.5).
@@ -271,7 +433,12 @@ private fun weightedScore(s: Float, l: Float, frequency: Float): Float {
 private fun quantizeChannel(v: Int, step: Float): Int =
     min(255, (floor(v / step) * step + step / 2f).toInt())
 
-private fun extractVibeColors(bitmap: Bitmap): List<Color> {
+private fun extractVibeColors(
+    bitmap: Bitmap,
+    options: WaveColorOptions = WaveColorOptions(),
+): List<Color> {
+    if (options.mode == "rainbow") return rainbowPalette(options)
+
     val size = 160
     val scaled = Bitmap.createScaledBitmap(bitmap, size, size, true)
     val pixels = IntArray(size * size)
@@ -282,6 +449,9 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
     val step = 256f / level
     val histogram = HashMap<Int, Bucket>()
     var accepted = 0
+    val minSat = options.minSaturation.coerceIn(0f, 1f)
+    val minLight = options.minLightness.coerceIn(0f, 1f)
+    val maxLight = options.maxLightness.coerceIn(0f, 1f)
 
     for (pixel in pixels) {
         val alpha = (pixel ushr 24) and 0xFF
@@ -290,8 +460,9 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
         val g = (pixel shr 8) and 0xFF
         val b = pixel and 0xFF
         val hsl = rgbToHsl(r, g, b)
-        if (hsl.s < 0.05f) continue
-        if (hsl.l < 0.03f || hsl.l > 0.98f) continue
+        if (hsl.s < minSat) continue
+        if (hsl.l < minLight || hsl.l > maxLight) continue
+        if (hsl.s < 0.01f) continue
         if (hsl.l <= BLACK_LIGHTNESS_MAX) continue
 
         val key = (quantizeChannel(r, step) shl 16) or
@@ -306,8 +477,8 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
     }
 
     if (accepted == 0) {
-        // Серо-чёрная обложка: волна всё равно должна быть цветной,
-        // поэтому берём средний цвет и раскладываем его во все стопы.
+        // Серо-чёрная обложка или слишком строгие пороги: волна всё равно
+        // должна быть цветной, поэтому берём средний цвет и раскладываем его.
         var r = 0L
         var g = 0L
         var b = 0L
@@ -320,7 +491,8 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
             count++
         }
         if (count == 0) return emptyList()
-        val avg = Color((r / count).toInt(), (g / count).toInt(), (b / count).toInt())
+        val hsl = rgbToHsl((r / count).toInt(), (g / count).toInt(), (b / count).toInt())
+        val avg = adjustColor(hsl.h, hsl.s, hsl.l, options)
         return List(6) { avg }
     }
 
@@ -366,14 +538,19 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
     val top = clusters.sortedByDescending { it.weight }.take(6)
     if (top.isEmpty()) return emptyList()
 
-    // prepareColor: saturationBoost = 1.1, hueRotation = 0, lightnessBoost = 1.
+    // prepareColor: saturationBoost = 1.1, затем коррекция Colorize-параметрами.
     val prepared = top.map { entry ->
-        val rgb = hslToRgb(
-            normalizeHue(entry.h),
-            (entry.s * 1.1f).coerceIn(0f, 1f),
-            entry.l.coerceIn(0f, 1f),
+        adjustColor(
+            h = entry.h,
+            s = (entry.s * 1.1f).coerceIn(0f, 1f),
+            l = entry.l,
+            options = options,
         )
-        Color(rgb.r, rgb.g, rgb.b)
+    }
+
+    // Режим «один цвет»: доминирующий цвет обложки во все шесть стопов.
+    if (options.mode == "single") {
+        return List(6) { prepared[0] }
     }
 
     // STOP_PRIORITY: topStart, middleStart, bottomStart, topEnd, middleEnd, bottomEnd.
@@ -385,14 +562,27 @@ private fun extractVibeColors(bitmap: Bitmap): List<Color> {
     }
 }
 
-/** Полноразмерная обложка с размытием и палитрой — фон полноэкранного плеера. */
+/**
+ * Полноразмерная обложка с размытием и палитрой — фон полноэкранного плеера.
+ *
+ * Размытие делается программно (уменьшение битмапы с билинейной фильтрацией),
+ * а не через `Modifier.blur`: RenderEffect на части устройств/API не рисовал
+ * слой с AsyncImage, и фон выглядел сплошным тёмным. Здесь же используется
+ * тот же источник обложки, что у мини-обложки и медиа-уведомления, поэтому
+ * локальные подмены обложки тоже видны на фоне.
+ */
 @Composable
 fun BlurredCoverBackground(
     track: Track?,
     modifier: Modifier = Modifier,
+    /** "color" — фолбэк только цветом; "cover" — цвет + низкокачественная размытая обложка, если доступна. */
+    fallback: String = "color",
 ) {
     val context = LocalContext.current
-    val coverUrl = track?.cover?.let { YandexApi.coverUrl(it, 600) }
+    // Полноразмерная обложка (до 1000 px) для аппаратного размытия: в отличие
+    // от программного уменьшения до 128 px, она остаётся детализированной
+    // и не выглядит «мылом».
+    val coverUrl = trackCoverModel(track, context, 1000)
     val palette = rememberCoverPaletteForTrack(track, context)
 
     Box(
@@ -408,21 +598,38 @@ fun BlurredCoverBackground(
             ),
     ) {
         if (coverUrl != null) {
-            val blurModifier = if (Build.VERSION.SDK_INT >= 31) {
-                Modifier.blur(80.dp).scale(1.6f)
-            } else {
-                Modifier
+            if (Build.VERSION.SDK_INT >= 31) {
+                // Прежнее поведение: полноразмерная обложка под RenderEffect-размытием.
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(coverUrl)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .blur(80.dp)
+                        .scale(1.6f)
+                        .fillMaxSize(),
+                )
+            } else if (fallback == "cover") {
+                // На API < 31 аппаратного размытия нет: показываем заранее
+                // размытую обложку низкого разрешения, если она доступна.
+                var blurred by remember(coverUrl) { mutableStateOf<ImageBitmap?>(null) }
+                LaunchedEffect(coverUrl) {
+                    blurred = CoverColors.blurred(coverUrl, context)
+                }
+                blurred?.let { bitmap ->
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(coverUrl)
-                    .crossfade(true)
-                    .build(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = blurModifier.fillMaxSize(),
-            )
         }
+        // Затемняющая вуаль: текст и элементы управления остаются читаемыми.
         Box(
             modifier = Modifier
                 .fillMaxSize()

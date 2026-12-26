@@ -183,6 +183,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             isSpoofed = { id -> viewModel.hasPlayerReplacement(id) },
             onPlayOriginal = { viewModel.playTrackOriginal(it) },
             showSpoofIndicator = settings.censorshipShowIndicator,
+            showAlbum = settings.showAlbumNames,
             searchDebounceMs = settings.playlistSearchDebounceMs,
             onDownloadAll = { viewModel.downloadPlaylistAll(tracks) },
             onDeleteDownloads = { viewModel.deletePlaylistDownloads(tracks) },
@@ -542,6 +543,7 @@ private fun PlaylistDetail(
     onPlayOriginal: (Track) -> Unit,
     showSpoofIndicator: Boolean,
     searchDebounceMs: Int,
+    showAlbum: Boolean = false,
     onDownloadAll: () -> Unit,
     onDeleteDownloads: () -> Unit,
     onDeleteTrackDownload: ((Track) -> Unit)? = null,
@@ -809,6 +811,7 @@ private fun PlaylistDetail(
                 downloaded = isDownloaded(track.id),
                 isSpoofed = isSpoofed(track.id),
                 showSpoofIndicator = showSpoofIndicator,
+                showAlbum = showAlbum,
                 downloadProgress = if (downloadsInProgress.contains(track.id)) {
                     downloadProgress[track.id] ?: 0f
                 } else {

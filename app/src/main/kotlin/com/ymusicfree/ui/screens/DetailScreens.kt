@@ -226,6 +226,7 @@ fun DetailScreen(
                     downloaded = track.id in downloadedIds,
                     isSpoofed = viewModel.hasPlayerReplacement(track.id),
                     showSpoofIndicator = settings.censorshipShowIndicator,
+                    showAlbum = settings.showAlbumNames,
                     downloadProgress = if (downloadsInProgress.contains(track.id)) {
                         downloadProgress[track.id] ?: 0f
                     } else {

@@ -98,7 +98,47 @@ data class AppSettings(
     val showTrackTextInPlayer: Boolean = false,
     /** Спрашивать подтверждение перед снятием лайка или постановкой дизлайка. */
     val confirmLikeDislike: Boolean = false,
+    /** Показывать название альбома в строках треков (по умолчанию скрыто). */
+    val showAlbumNames: Boolean = false,
+    /** Через сколько мс после ручной прокрутки текста вернуть автопрокрутку (0 — сразу). */
+    val lyricsScrollResetMs: Int = 3000,
+    /** Режим окрашивания волны: multi — палитра обложки, single — один доминирующий цвет, rainbow — радуга. */
+    val waveColorMode: String = "multi",
+    val waveColorBrightness: Int = 100,       // 0..200 %
+    val waveColorContrast: Int = 100,         // 50..200 %
+    val waveColorSaturation: Int = 100,       // 0..200 %
+    val waveColorHueShift: Int = 0,           // -180..180 градусов
+    val waveColorMinSaturation: Int = 5,      // порог отбора цветов обложки, %
+    val waveColorMinLightness: Int = 3,       // нижний порог светлоты, %
+    val waveColorMaxLightness: Int = 98,      // верхний порог светлоты, %
+    val waveColorLightnessMin: Int = 0,       // ограничение светлоты результата, %
+    val waveColorLightnessMax: Int = 100,
+    /** Коэффициент интенсивности отклика волны на звук, 0..250 % (130 % — штатное значение). */
+    val waveIntensity: Int = 130,
+    /** Автоматически усиливать тихие участки (динамическая энергия). */
+    val waveDynamicEnergy: Boolean = true,
+    /** Плавное сглаживание атаки/затухания спектра. */
+    val waveSmoothDynamics: Boolean = false,
+    /** Коэффициент сглаживания 0..90 % (больше — плавнее). */
+    val waveSmoothing: Int = 20,
+    /** Частота обновления волны, кадров в секунду (15..60). */
+    val waveFps: Int = 30,
+    /** Разрешение буфера волны: 540, 720 или 1080. */
+    val waveResolution: String = "720",
+    /** Треки, для которых принудительно отключена любая подмена (играет оригинал). */
+    val spoofDisabledTrackIds: Set<String> = emptySet(),
+    /**
+     * Фолбэк фона полноэкранного плеера, когда аппаратное размытие обложки
+     * недоступно (API < 31): "color" — только цветной градиент, "cover" —
+     * градиент + заранее размытая обложка низкого разрешения, если доступна.
+     */
+    val fullscreenBgFallback: String = "color",
+    /** Свёрнутые категории на экране настроек (id разделов). */
+    val collapsedSettingsSections: Set<String> = setOf(WAVE_ANIMATION_SECTION),
 ) {
+    companion object {
+        const val WAVE_ANIMATION_SECTION = "wave_animation"
+    }
     /** Код качества для get-file-info. */
     val streamQuality: String
         get() = when (audioQuality) {
@@ -157,6 +197,27 @@ class SettingsStore(private val context: Context) {
         val THEME_LIGHT = booleanPreferencesKey("theme_light")
         val SHOW_TRACK_TEXT_IN_PLAYER = booleanPreferencesKey("show_track_text_in_player")
         val CONFIRM_LIKE_DISLIKE = booleanPreferencesKey("confirm_like_dislike")
+        val SHOW_ALBUM_NAMES = booleanPreferencesKey("show_album_names")
+        val LYRICS_SCROLL_RESET_MS = intPreferencesKey("lyrics_scroll_reset_ms")
+        val WAVE_COLOR_MODE = stringPreferencesKey("wave_color_mode")
+        val WAVE_COLOR_BRIGHTNESS = intPreferencesKey("wave_color_brightness")
+        val WAVE_COLOR_CONTRAST = intPreferencesKey("wave_color_contrast")
+        val WAVE_COLOR_SATURATION = intPreferencesKey("wave_color_saturation")
+        val WAVE_COLOR_HUE_SHIFT = intPreferencesKey("wave_color_hue_shift")
+        val WAVE_COLOR_MIN_SATURATION = intPreferencesKey("wave_color_min_saturation")
+        val WAVE_COLOR_MIN_LIGHTNESS = intPreferencesKey("wave_color_min_lightness")
+        val WAVE_COLOR_MAX_LIGHTNESS = intPreferencesKey("wave_color_max_lightness")
+        val WAVE_COLOR_LIGHTNESS_MIN = intPreferencesKey("wave_color_lightness_min")
+        val WAVE_COLOR_LIGHTNESS_MAX = intPreferencesKey("wave_color_lightness_max")
+        val WAVE_INTENSITY = intPreferencesKey("wave_intensity")
+        val WAVE_DYNAMIC_ENERGY = booleanPreferencesKey("wave_dynamic_energy")
+        val WAVE_SMOOTH_DYNAMICS = booleanPreferencesKey("wave_smooth_dynamics")
+        val WAVE_SMOOTHING = intPreferencesKey("wave_smoothing")
+        val WAVE_FPS = intPreferencesKey("wave_fps")
+        val WAVE_RESOLUTION = stringPreferencesKey("wave_resolution")
+        val SPOOF_DISABLED_TRACKS = stringPreferencesKey("spoof_disabled_track_ids")
+        val FULLSCREEN_BG_FALLBACK = stringPreferencesKey("fullscreen_bg_fallback")
+        val COLLAPSED_SETTINGS_SECTIONS = stringPreferencesKey("collapsed_settings_sections")
     }
 
     val flow: Flow<AppSettings> = context.dataStore.data.map { prefs -> read(prefs) }
@@ -228,6 +289,37 @@ class SettingsStore(private val context: Context) {
             ),
             showTrackTextInPlayer = bool(Keys.SHOW_TRACK_TEXT_IN_PLAYER, false),
             confirmLikeDislike = bool(Keys.CONFIRM_LIKE_DISLIKE, false),
+            showAlbumNames = bool(Keys.SHOW_ALBUM_NAMES, false),
+            lyricsScrollResetMs = int(Keys.LYRICS_SCROLL_RESET_MS, 3000).coerceIn(0, 15000),
+            waveColorMode = str(Keys.WAVE_COLOR_MODE, "multi"),
+            waveColorBrightness = int(Keys.WAVE_COLOR_BRIGHTNESS, 100).coerceIn(0, 200),
+            waveColorContrast = int(Keys.WAVE_COLOR_CONTRAST, 100).coerceIn(50, 200),
+            waveColorSaturation = int(Keys.WAVE_COLOR_SATURATION, 100).coerceIn(0, 200),
+            waveColorHueShift = int(Keys.WAVE_COLOR_HUE_SHIFT, 0).coerceIn(-180, 180),
+            waveColorMinSaturation = int(Keys.WAVE_COLOR_MIN_SATURATION, 5).coerceIn(0, 100),
+            waveColorMinLightness = int(Keys.WAVE_COLOR_MIN_LIGHTNESS, 3).coerceIn(0, 100),
+            waveColorMaxLightness = int(Keys.WAVE_COLOR_MAX_LIGHTNESS, 98).coerceIn(0, 100),
+            waveColorLightnessMin = int(Keys.WAVE_COLOR_LIGHTNESS_MIN, 0).coerceIn(0, 100),
+            waveColorLightnessMax = int(Keys.WAVE_COLOR_LIGHTNESS_MAX, 100).coerceIn(0, 100),
+            waveIntensity = int(Keys.WAVE_INTENSITY, 130).coerceIn(0, 250),
+            waveDynamicEnergy = bool(Keys.WAVE_DYNAMIC_ENERGY, true),
+            waveSmoothDynamics = bool(Keys.WAVE_SMOOTH_DYNAMICS, false),
+            waveSmoothing = int(Keys.WAVE_SMOOTHING, 20).coerceIn(0, 90),
+            waveFps = int(Keys.WAVE_FPS, 30).coerceIn(15, 60),
+            waveResolution = str(Keys.WAVE_RESOLUTION, "720"),
+            spoofDisabledTrackIds = str(Keys.SPOOF_DISABLED_TRACKS, "")
+                .split('\n')
+                .filter { it.isNotBlank() }
+                .toSet(),
+            fullscreenBgFallback = str(Keys.FULLSCREEN_BG_FALLBACK, "color")
+                .let { if (it == "cover") "cover" else "color" },
+            collapsedSettingsSections = str(Keys.COLLAPSED_SETTINGS_SECTIONS, "__default__").let { raw ->
+                if (raw == "__default__") {
+                    setOf(AppSettings.WAVE_ANIMATION_SECTION)
+                } else {
+                    raw.split('\n').filter { it.isNotBlank() }.toSet()
+                }
+            },
         )
     }
 

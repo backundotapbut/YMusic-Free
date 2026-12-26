@@ -39,7 +39,9 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -88,6 +90,7 @@ fun TrackMenuOverlay(
     onToggleDislike: () -> Unit,
     onDownload: () -> Unit,
     onDeleteDownload: () -> Unit,
+    onRedownload: (() -> Unit)? = null,
     onShare: () -> Unit,
     onInfo: () -> Unit,
     onOpenAlbum: (() -> Unit)?,
@@ -96,6 +99,10 @@ fun TrackMenuOverlay(
     onPlayWaveFromTrack: (() -> Unit)?,
     onOpenReplacements: (() -> Unit)? = null,
     onSaveCover: (() -> Unit)? = null,
+    /** Принудительно ли отключена любая подмена для трека. */
+    isSpoofDisabled: Boolean = false,
+    /** Переключить персональный запрет подмены для трека. */
+    onToggleSpoofDisabled: (() -> Unit)? = null,
     bottomPadding: Dp = 0.dp,
 ) {
     if (track == null) return
@@ -188,6 +195,13 @@ fun TrackMenuOverlay(
                     tint = MaterialTheme.colorScheme.primary,
                     onClick = onDeleteDownload,
                 )
+                if (onRedownload != null) {
+                    MenuAction(
+                        icon = Icons.Filled.Refresh,
+                        label = "Перекачать трек",
+                        onClick = onRedownload,
+                    )
+                }
             } else {
                 MenuAction(
                     icon = Icons.Filled.Download,
@@ -232,7 +246,8 @@ fun TrackMenuOverlay(
             val showAlbumPage = onOpenAlbum != null && !track.isUgc
             val showArtistPages = !track.isUgc && track.artists.any { it.name.isNotBlank() }
             if (showAlbumPage || showArtistPages || (isSpoofed && onPlayOriginal != null) ||
-                onPlayWaveFromTrack != null || onOpenReplacements != null
+                onPlayWaveFromTrack != null || onOpenReplacements != null ||
+                onToggleSpoofDisabled != null
             ) {
                 MenuDivider()
             }
@@ -260,6 +275,22 @@ fun TrackMenuOverlay(
                     label = "Играть оригинал (без подмены)",
                     tint = MaterialTheme.colorScheme.primary,
                     onClick = onPlayOriginal,
+                )
+            }
+            onToggleSpoofDisabled?.let {
+                MenuAction(
+                    icon = Icons.Filled.Sync,
+                    label = if (isSpoofDisabled) {
+                        "Включить подмену для трека"
+                    } else {
+                        "Отключить подмену для трека"
+                    },
+                    tint = if (isSpoofDisabled) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    onClick = onToggleSpoofDisabled,
                 )
             }
             onPlayWaveFromTrack?.let {

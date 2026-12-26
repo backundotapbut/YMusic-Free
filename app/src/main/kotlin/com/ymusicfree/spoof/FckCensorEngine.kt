@@ -96,6 +96,22 @@ class FckCensorEngine(
             invalidatePlayerReplacementCache()
         }
 
+    /**
+     * Треки, для которых пользователь принудительно отключил любую подмену
+     * (аудио и метаданные): такой трек всегда играет оригинал. Множество
+     * зеркалится из настроек (DataStore) и не сохраняется в конфиг FckCensor.
+     */
+    @Volatile
+    var spoofDisabledTracks: Set<String> = emptySet()
+        set(value) {
+            if (field == value) return
+            field = value
+            invalidatePlayerReplacementCache()
+        }
+
+    /** Принудительно отключена ли подмена для трека. */
+    fun isSpoofDisabled(trackId: String): Boolean = trackId in spoofDisabledTracks
+
     private fun invalidatePlayerReplacementCache() {
         replacementCacheVersion++
     }
@@ -528,7 +544,7 @@ class FckCensorEngine(
      * удалённая подмена всё равно не загрузится без сети.
      */
     fun audioReplacement(trackId: String, track: Track? = null, offline: Boolean = false): AudioReplacement {
-        if (hasException(trackId)) return AudioReplacement.None
+        if (hasException(trackId) || isSpoofDisabled(trackId)) return AudioReplacement.None
 
         val local = localFileUrl(trackId)
         val remote = remoteUrl(trackId)
@@ -600,6 +616,7 @@ class FckCensorEngine(
      */
     fun spoofTrack(track: Track): Track? {
         if (!bypassEnabled) return null
+        if (isSpoofDisabled(track.id)) return null
         var result = track.copy()
 
         val desktopSpoof = desktopTrackSpoof(track)
@@ -684,7 +701,7 @@ class FckCensorEngine(
      * на оригинальную (зацензуренную) версию, когда подмена недоступна.
      */
     fun hasConfiguredAudioReplacement(trackId: String, track: Track? = null): Boolean {
-        if (hasException(trackId)) return false
+        if (hasException(trackId) || isSpoofDisabled(trackId)) return false
         if (track != null && desktopAudioReplacement(track) != null) return true
         if (localFileUrl(trackId) != null) return true
         return remoteUrl(trackId) != null

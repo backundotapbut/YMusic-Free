@@ -9,6 +9,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.sqrt
 
 /**
@@ -18,6 +20,13 @@ import kotlin.math.sqrt
  * Если Visualizer недоступен (эмулятор, нет разрешения RECORD_AUDIO), UI
  * автоматически переключается на детерминированную эвристику — волна всё равно
  * двигается и окрашивается в цвета обложки.
+ *
+ * Частотный анализ:
+ *  - FFT-бины привязываются к реальным герцам (binHz = samplingRate / captureSize),
+ *    а не делятся на 48 равных частей по количеству бинов;
+ *  - три диапазона как в PulseSync: low 20–250 Гц, mid 250–2500 Гц, high 2500–12000 Гц;
+ *  - 48 полос для спектра собираются в логарифмической шкале 30 Гц … 16 кГц;
+ *  - магнитуды сжимаются `1 - exp(-k * x)`, чтобы тихие ВЧ и бас были заметны.
  */
 @UnstableApi
 class AudioEnergyController(
@@ -29,9 +38,22 @@ class AudioEnergyController(
     /** Общая громкость 0..1. */
     val level: StateFlow<Float> = _level.asStateFlow()
 
+    private val _low = MutableStateFlow(0f)
+    private val _mid = MutableStateFlow(0f)
+    private val _high = MutableStateFlow(0f)
+
+    /** Энергия низких частот 20–250 Гц, 0..1. */
+    val low: StateFlow<Float> = _low.asStateFlow()
+
+    /** Энергия средних частот 250–2500 Гц, 0..1. */
+    val mid: StateFlow<Float> = _mid.asStateFlow()
+
+    /** Энергия высоких частот 2500–12000 Гц, 0..1. */
+    val high: StateFlow<Float> = _high.asStateFlow()
+
     private val _bands = MutableStateFlow(FloatArray(BANDS))
 
-    /** Спектр из [BANDS] полос 0..1. */
+    /** Спектр из [BANDS] полос 0..1 (логарифмическая шкала частот). */
     val bands: StateFlow<FloatArray> = _bands.asStateFlow()
 
     private val _active = MutableStateFlow(false)
@@ -41,6 +63,11 @@ class AudioEnergyController(
 
     private var visualizer: Visualizer? = null
     private var sessionId = 0
+
+    // Переиспользуемые буферы: колбэки Visualizer приходят с одного потока.
+    private var mags = FloatArray(0)
+    private val bandEdges = FloatArray(BANDS + 1)
+    private val bandLevels = FloatArray(BANDS)
 
     fun start() {
         if (visualizer != null) return
@@ -75,26 +102,50 @@ class AudioEnergyController(
                         samplingRate: Int,
                     ) {
                         if (fft == null || fft.size < 4) return
+                        // В байтовом массиве FFT на каждую частоту приходится
+                        // пара байт (re, im), т.е. бинов в два раза меньше.
                         val bins = fft.size / 2
-                        val result = FloatArray(BANDS)
-                        val perBand = (bins / BANDS).coerceAtLeast(1)
-                        for (band in 0 until BANDS) {
-                            val start = band * perBand
-                            val end = ((band + 1) * perBand).coerceAtMost(bins)
-                            if (start >= end) continue
-                            var sum = 0.0
-                            for (i in start until end) {
-                                val re = fft[2 * i].toInt()
-                                val im = fft[2 * i + 1].toInt()
-                                sum += (re * re + im * im).toDouble()
-                            }
-                            val rms = sqrt(sum / (end - start))
-                            result[band] = (rms / 160.0).toFloat().coerceIn(0f, 1f)
+                        val rate = if (samplingRate > 0) samplingRate else 44100
+                        val binHz = rate.toFloat() / fft.size
+                        if (mags.size != bins) mags = FloatArray(bins)
+                        val magnitude = mags
+
+                        for (i in 0 until bins) {
+                            val re = fft[2 * i].toInt()
+                            val im = fft[2 * i + 1].toInt()
+                            // Сырая магнитуда, нормированная на полную шкалу байта.
+                            val raw = sqrt((re * re + im * im).toDouble()).toFloat() / 128f
+                            // Мягкая компрессия: поднимает тихие ВЧ и бас.
+                            magnitude[i] = (1f - exp(-2.4f * raw)).coerceIn(0f, 1f)
                         }
-                        _bands.value = result
+
+                        _low.value = rangeEnergy(20f, 250f, binHz, 1.05f)
+                        _mid.value = rangeEnergy(250f, 2500f, binHz, 1.15f)
+                        _high.value = rangeEnergy(2500f, 12000f, binHz, 1.35f)
+
+                        // 48 полос в логарифмической шкале 30 Гц … 16 кГц.
+                        val nyquist = rate / 2f
+                        val fMin = 30f
+                        val fMax = minOf(16000f, nyquist * 0.98f).coerceAtLeast(fMin * 2f)
+                        val ratio = fMax / fMin
+                        val levels = bandLevels
+                        for (band in 0 until BANDS) {
+                            val startHz = fMin * ratio.pow(band.toFloat() / BANDS)
+                            val endHz = fMin * ratio.pow((band + 1).toFloat() / BANDS)
+                            val startBin = (startHz / binHz).toInt().coerceIn(0, bins - 1)
+                            val endBin = (endHz / binHz).toInt().coerceIn(startBin + 1, bins)
+                            val tilt = 1f + 0.45f * band.toFloat() / (BANDS - 1)
+                            var sum = 0f
+                            for (i in startBin until endBin) sum += magnitude[i]
+                            val value = (sum / (endBin - startBin)) * tilt
+                            levels[band] = value.coerceIn(0f, 1f)
+                        }
+                        _bands.value = levels.copyOf()
                     }
                 },
-                Visualizer.getMaxCaptureRate() / 2,
+                // Максимальная частота съёма данных (обычно ~20 Гц вместо
+                // прежних ~10 Гц) — волне больше свежих кадров спектра.
+                Visualizer.getMaxCaptureRate(),
                 true,
                 true,
             )
@@ -107,6 +158,22 @@ class AudioEnergyController(
         }
     }
 
+    /** Средняя сжатая магнитуда бинов, попадающих в диапазон [fromHz, toHz). */
+    private fun rangeEnergy(fromHz: Float, toHz: Float, binHz: Float, tilt: Float): Float {
+        val bins = mags.size
+        if (bins == 0) return 0f
+        var start = (fromHz / binHz).toInt().coerceIn(0, bins - 1)
+        var end = (toHz / binHz).toInt().coerceIn(start + 1, bins)
+        if (start >= end) return 0f
+        var sum = 0f
+        for (i in start until end) sum += mags[i]
+        val avg = sum / (end - start)
+        // Учёт логарифмического характера восприятия громкости.
+        return (1f - exp(-2.0f * avg * tilt)).coerceIn(0f, 1f)
+    }
+
+    private fun Float.pow(exponent: Float): Float = exp(exponent * ln(this))
+
     fun stop() {
         runCatching {
             visualizer?.enabled = false
@@ -115,6 +182,9 @@ class AudioEnergyController(
         visualizer = null
         _active.value = false
         _level.value = 0f
+        _low.value = 0f
+        _mid.value = 0f
+        _high.value = 0f
         _bands.value = FloatArray(BANDS)
     }
 

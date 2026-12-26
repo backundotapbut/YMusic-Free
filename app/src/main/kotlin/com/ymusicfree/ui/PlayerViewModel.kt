@@ -153,6 +153,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** Реальная громкость/спектр для аудио-реактивной волны. */
     val audioLevel: StateFlow<Float> = container.audioEnergy.level
     val audioBands: StateFlow<FloatArray> = container.audioEnergy.bands
+    /** Три частотных входа волны: низ 20–250 Гц, середина 250–2500 Гц, верх 2500–12000 Гц. */
+    val audioLow: StateFlow<Float> = container.audioEnergy.low
+    val audioMid: StateFlow<Float> = container.audioEnergy.mid
+    val audioHigh: StateFlow<Float> = container.audioEnergy.high
     val audioEnergyActive: StateFlow<Boolean> = container.audioEnergy.active
 
     private val _playlists = MutableStateFlow<List<Playlist>>(emptyList())
@@ -384,6 +388,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 container.censor.bypassEnabled = config.censorshipBypassEnabled
                 container.censor.remoteEnabled = config.censorshipRemoteEnabled
                 container.censor.localEnabled = config.censorshipLocalEnabled
+                container.censor.spoofDisabledTracks = config.spoofDisabledTrackIds
             }
         }
         // После возврата сети обновляем плейлисты и открытый экран.
@@ -408,6 +413,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             hasToken = tokenStore.hasToken,
             error = null,
         )
+        if (tokenStore.hasToken) refreshAccountName()
+    }
+
+    /** Подгружает имя аккаунта: сначала из кэша, затем из /account/status. */
+    private fun refreshAccountName() {
+        viewModelScope.launch {
+            val cached = runCatching { container.cache.account() }.getOrNull()
+            if (!cached?.name.isNullOrBlank()) {
+                _auth.value = _auth.value.copy(accountName = cached.name)
+            }
+            if (isOffline.value) return@launch
+            val info = runCatching { container.api.accountInfo() }.getOrNull() ?: return@launch
+            container.cache.saveAccount(info.uid, info.name)
+            if (tokenStore.hasToken) {
+                _auth.value = _auth.value.copy(accountName = info.name)
+            }
+        }
     }
 
     fun startLogin() {
@@ -423,6 +445,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 is DeviceAuth.PollResult.Success -> {
                     tokenStore.save(result.accessToken, result.refreshToken, result.expiresIn)
                     _auth.value = AuthState(hasToken = true, accountName = null)
+                    refreshAccountName()
                     music.init()
                     loadPlaylists()
                 }
@@ -448,14 +471,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return@launch
         }
         tokenStore.save(trimmed, null, 0)
-        val uid = kotlin.runCatching { container.api.accountUid() }.getOrNull()
-        if (uid == null) {
+        val info = kotlin.runCatching { container.api.accountInfo() }.getOrNull()
+        if (info == null) {
             tokenStore.clear()
             _auth.value = _auth.value.copy(error = "токен не подошёл или истёк")
             return@launch
         }
-        container.cache.saveAccount(uid)
-        _auth.value = AuthState(hasToken = true, accountName = null)
+        container.cache.saveAccount(info.uid, info.name)
+        _auth.value = AuthState(hasToken = true, accountName = info.name)
         music.init()
         loadPlaylists()
     }
@@ -857,7 +880,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 container.cache.saveHistory(emptyList())
                 return@launch
             }
-            val merged = mergeHistoryDays(fresh, _history.value.days)
+            val merged = com.ymusicfree.data.HistoryWindow.filter(
+                mergeHistoryDays(fresh, _history.value.days),
+            )
             val selected = _history.value.selectedDate
                 ?.takeIf { date -> merged.any { it.date == date } }
                 ?: merged.firstOrNull()?.date
@@ -1825,6 +1850,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _banner.value = if (file != null) "трек скачан" else "не удалось скачать трек"
     }
 
+    /**
+     * Перекачивает уже скачанный трек заново — с учётом текущих подмен
+     * (например, если раньше был скачан оригинал, а теперь настроена подмена).
+     */
+    fun redownload(track: Track) = viewModelScope.launch {
+        if (!container.downloads.isDownloaded(track.id)) {
+            download(track)
+            return@launch
+        }
+        val file = kotlin.runCatching { container.downloads.download(track, force = true) }.getOrNull()
+        _downloadsSize.value = container.downloads.totalSizeBytes()
+        if (file != null) {
+            // Если трек играет или стоит в очереди — перерезолвим источник,
+            // чтобы подхватилась новая (подменённая) версия.
+            music.applySpoofOverride(track.id)
+            _banner.value = "трек перекачан"
+        } else {
+            _banner.value = "не удалось перекачать трек"
+        }
+    }
+
     fun deleteDownload(trackId: String) = viewModelScope.launch {
         container.downloads.delete(trackId)
         _downloadsSize.value = container.downloads.totalSizeBytes()
@@ -1944,6 +1990,98 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         it[androidx.datastore.preferences.core.intPreferencesKey("wave_size")] = percent.coerceIn(50, 200)
     }
 
+    // ── Волна: окрашивание (в духе Colorize 2) ─────────────────────────
+
+    fun setWaveColorMode(mode: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("wave_color_mode")] = mode
+    }
+
+    fun setWaveColorBrightness(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_brightness")] = percent.coerceIn(0, 200)
+    }
+
+    fun setWaveColorContrast(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_contrast")] = percent.coerceIn(50, 200)
+    }
+
+    fun setWaveColorSaturation(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_saturation")] = percent.coerceIn(0, 200)
+    }
+
+    fun setWaveColorHueShift(degrees: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_hue_shift")] = degrees.coerceIn(-180, 180)
+    }
+
+    fun setWaveColorMinSaturation(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_min_saturation")] = percent.coerceIn(0, 100)
+    }
+
+    fun setWaveColorMinLightness(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_min_lightness")] = percent.coerceIn(0, 100)
+    }
+
+    fun setWaveColorMaxLightness(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_max_lightness")] = percent.coerceIn(0, 100)
+    }
+
+    fun setWaveColorLightnessMin(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_lightness_min")] = percent.coerceIn(0, 100)
+    }
+
+    fun setWaveColorLightnessMax(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_color_lightness_max")] = percent.coerceIn(0, 100)
+    }
+
+    // ── Волна: динамика (в духе PulseSync) ─────────────────────────────
+
+    fun setWaveIntensity(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_intensity")] = percent.coerceIn(0, 250)
+    }
+
+    fun setWaveDynamicEnergy(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("wave_dynamic_energy")] = enabled
+    }
+
+    fun setWaveSmoothDynamics(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("wave_smooth_dynamics")] = enabled
+    }
+
+    fun setWaveSmoothing(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_smoothing")] = percent.coerceIn(0, 90)
+    }
+
+    fun setWaveFps(fps: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_fps")] = fps.coerceIn(15, 60)
+    }
+
+    fun setWaveResolution(value: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("wave_resolution")] = value
+    }
+
+    fun setShowAlbumNames(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("show_album_names")] = enabled
+    }
+
+    fun setFullscreenBgFallback(value: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("fullscreen_bg_fallback")] =
+            if (value == "cover") "cover" else "color"
+    }
+
+    /** Сворачивает/разворачивает категорию настроек; состояние переживает перезапуск. */
+    fun toggleSettingsSection(sectionId: String) {
+        val current = settingsState.value.collapsedSettingsSections
+        val updated = if (sectionId in current) current - sectionId else current + sectionId
+        updateSettings {
+            it[androidx.datastore.preferences.core.stringPreferencesKey("collapsed_settings_sections")] =
+                updated.joinToString("\n")
+        }
+    }
+
+    fun setLyricsScrollResetMs(millis: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("lyrics_scroll_reset_ms")] =
+            millis.coerceIn(0, 15000)
+    }
+
     fun setWaveMood(value: String) = viewModelScope.launch {
         settings.update { it[androidx.datastore.preferences.core.stringPreferencesKey("wave_mood")] = value }
         val current = settings.current()
@@ -2020,6 +2158,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         container.censor.hasPlayerReplacement(trackId)
 
     fun hasException(trackId: String): Boolean = container.censor.hasException(trackId)
+
+    /** Принудительно ли отключена подмена для трека (играет оригинал). */
+    fun isSpoofDisabled(trackId: String): Boolean = container.censor.isSpoofDisabled(trackId)
+
+    /**
+     * Переключает персональный запрет подмены для трека. Хранится в настройках
+     * приложения (не в конфиге FckCensor) и применяется сразу, в том числе к
+     * уже играющему треку.
+     */
+    fun toggleTrackSpoofDisabled(trackId: String) = viewModelScope.launch {
+        val current = settings.current().spoofDisabledTrackIds
+        val disabled = trackId !in current
+        val updated = if (disabled) current + trackId else current - trackId
+        settings.update {
+            it[androidx.datastore.preferences.core.stringPreferencesKey("spoof_disabled_track_ids")] =
+                updated.joinToString("\n")
+        }
+        container.censor.spoofDisabledTracks = updated
+        music.applySpoofOverride(trackId)
+        refreshLocalTrack(trackId)
+        _banner.value = if (disabled) {
+            "подмена для трека отключена — играет оригинал"
+        } else {
+            "подмена для трека снова включена"
+        }
+    }
 
     fun localReplacementPriority(trackId: String): Boolean =
         container.censor.remotePriority(trackId)

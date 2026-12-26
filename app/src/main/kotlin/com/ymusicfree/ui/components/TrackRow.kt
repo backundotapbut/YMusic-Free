@@ -58,6 +58,8 @@ fun TrackRow(
     downloaded: Boolean,
     isSpoofed: Boolean = false,
     showSpoofIndicator: Boolean = true,
+    /** Показывать ли название альбома рядом с исполнителем (по умолчанию скрыто). */
+    showAlbum: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     downloadProgress: Float? = null,
@@ -128,7 +130,7 @@ fun TrackRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 val albumTitle = track.albumTitle
-                if (albumTitle != null) {
+                if (showAlbum && albumTitle != null) {
                     Text(
                         text = " · $albumTitle",
                         style = MaterialTheme.typography.bodyMedium,

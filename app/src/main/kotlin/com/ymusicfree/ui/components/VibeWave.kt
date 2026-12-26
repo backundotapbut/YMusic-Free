@@ -59,6 +59,10 @@ fun VibeWave(
     height: Dp = 300.dp,
     bands: FloatArray = EmptyBands,
     level: Float = 0f,
+    /** Три частотных входа: низ 20–250 Гц, середина 250–2500 Гц, верх 2500–12000 Гц. */
+    low: Float = 0f,
+    mid: Float = 0f,
+    high: Float = 0f,
     sensitivity: Float = 1f,
     reduceMotion: Boolean = false,
     /** false — волна скрыта (полноэкранный плеер, меню, детали). */
@@ -73,11 +77,25 @@ fun VibeWave(
     trackId: String = "",
     /** Фон под волной; по умолчанию — фон текущей темы (чёрный в тёмной, светлый в светлой). */
     backgroundColor: Color? = null,
+    /** Коэффициент интенсивности отклика (0..2.5; 1.3 — штатный). */
+    intensity: Float = 1.3f,
+    /** Автоматически усиливать тихие участки спектра. */
+    dynamicEnergy: Boolean = true,
+    /** Плавное сглаживание атаки/затухания вместо мгновенной атаки. */
+    smoothDynamics: Boolean = false,
+    /** Коэффициент сглаживания 0..0.9 (больше — плавнее). */
+    smoothing: Float = 0.2f,
+    /** Частота обновления, кадров в секунду (15..60). */
+    fps: Int = 30,
+    /** Разрешение квадратного GL-буфера (540, 720 или 1080). */
+    resolution: Int = 720,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val renderer = remember { VibeRenderer() }
     val resolvedBackground = backgroundColor ?: MaterialTheme.colorScheme.background
+    val safeFps = fps.coerceIn(15, 60)
+    val safeResolution = resolution.coerceIn(360, 1440)
 
     // Передаём состояние в GL-поток. Массивы копируются внутри renderer,
     // чтобы кадр не увидел наполовину обновлённые данные.
@@ -88,27 +106,34 @@ fun VibeWave(
             colors = if (playing) colors else PausedWaveColors,
             bands = bands,
             level = level,
+            low = low,
+            mid = mid,
+            high = high,
             sensitivity = sensitivity,
             reduceMotion = reduceMotion,
             energy = energy,
             energyStrength = energyStrength,
             size = size,
             trackId = trackId,
+            intensity = intensity,
+            dynamicEnergy = dynamicEnergy,
+            smoothDynamics = smoothDynamics,
+            smoothing = smoothing,
         )
     }
 
-    val glView = remember(context) {
+    val glView = remember(context, safeResolution) {
         GLSurfaceView(context).apply {
             setEGLContextClientVersion(2)
             setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-            // Фиксированный квадратный буфер 720×720 — волна рисуется в 1:1,
+            // Квадратный буфер выбранного разрешения — волна рисуется в 1:1,
             // затем масштабируется под размер карточки через параметр size.
-            holder.setFixedSize(720, 720)
+            holder.setFixedSize(safeResolution, safeResolution)
             // В Compose обычный SurfaceView прячется за окном: поднимаем
             // GL-слой над окном, иначе волна выглядит чёрным прямоугольником.
             setZOrderOnTop(true)
             setRenderer(renderer)
-            // Рисуем ровно 30 кадров в секунду по запросу. В CONTINUOUSLY
+            // Рисуем по запросу с выбранной частотой. В CONTINUOUSLY
             // пропущенные кадры на части драйверов показывают чёрный буфер —
             // именно это выглядело как частое мерцание.
             renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
@@ -121,11 +146,12 @@ fun VibeWave(
         glView.setBackgroundColor(resolvedBackground.toArgb())
     }
 
-    LaunchedEffect(glView, active) {
+    LaunchedEffect(glView, active, safeFps) {
         if (!active) return@LaunchedEffect
+        val frameDelay = (1000L / safeFps).coerceAtLeast(16L)
         while (isActive) {
             glView.requestRender()
-            delay(33L)
+            delay(frameDelay)
         }
     }
 
@@ -175,28 +201,31 @@ private const val NOISE_SIZE = 360
 private const val SPARK_SIZE = 512
 
 private val FALLBACK_COLORS = PausedWaveColors
+private val EMPTY_BANDS = FloatArray(0)
 
-/** Цвета в порядке, который ждёт composite-шейдер: bottom, middle, top. */
-private fun shaderColors(colors: List<Color>): FloatArray {
+/** STOP_PRIORITY: topStart, middleStart, bottomStart, topEnd, middleEnd, bottomEnd. */
+private val SHADER_ORDER = intArrayOf(2, 1, 0, 5, 4, 3)
+
+/**
+ * Заполняет [out] цветами в порядке, который ждёт composite-шейдер:
+ * vColor[0..2] — начала слоёв (снизу вверх), vColor[3..5] — их концы.
+ * Ничего не аллоцирует.
+ */
+private fun fillShaderColors(colors: List<Color>, out: FloatArray) {
     val source = colors.ifEmpty { FALLBACK_COLORS }
-    val six = FloatArray(18)
-    for (i in 0 until 6) {
-        val color = source[i % source.size]
-        six[i * 3] = color.red
-        six[i * 3 + 1] = color.green
-        six[i * 3 + 2] = color.blue
-    }
-    // STOP_PRIORITY: topStart, middleStart, bottomStart, topEnd, middleEnd, bottomEnd.
-    // vColor[0..2] — начала слоёв (снизу вверх), vColor[3..5] — их концы.
-    val order = intArrayOf(2, 1, 0, 5, 4, 3)
-    val shader = FloatArray(18)
+    val size = source.size
     for (dst in 0 until 6) {
-        val src = order[dst]
-        shader[dst * 3] = six[src * 3]
-        shader[dst * 3 + 1] = six[src * 3 + 1]
-        shader[dst * 3 + 2] = six[src * 3 + 2]
+        val color = source[SHADER_ORDER[dst] % size]
+        out[dst * 3] = color.red
+        out[dst * 3 + 1] = color.green
+        out[dst * 3 + 2] = color.blue
     }
-    return shader
+}
+
+private fun initialShaderColors(): FloatArray {
+    val out = FloatArray(18)
+    fillShaderColors(emptyList(), out)
+    return out
 }
 
 private class VibeRenderer : GLSurfaceView.Renderer {
@@ -206,11 +235,18 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     @Volatile private var level = 0f
     @Volatile private var bands: FloatArray = FloatArray(0)
     @Volatile private var hostScale = 1f
-    @Volatile private var colorTarget: FloatArray = shaderColors(emptyList())
+    @Volatile private var colorTarget: FloatArray = initialShaderColors()
     @Volatile private var externalEnergy = 0.5f
     @Volatile private var energyStrength = 1f
     @Volatile private var sizeMultiplier = 1f
     @Volatile private var trackId = ""
+    @Volatile private var audioLow = 0f
+    @Volatile private var audioMid = 0f
+    @Volatile private var audioHigh = 0f
+    @Volatile private var intensity = 1.3f
+    @Volatile private var dynamicEnergy = true
+    @Volatile private var smoothDynamics = false
+    @Volatile private var smoothing = 0.2f
     @Volatile private var bgR = 0f
     @Volatile private var bgG = 0f
     @Volatile private var bgB = 0f
@@ -218,10 +254,21 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     private val colorCurrent = FloatArray(18)
     private val audioRaw = FloatArray(3)
     private val audio = FloatArray(3)
+    private val audioTargetsBuf = FloatArray(3)
+    private val pendingColors = FloatArray(18)
     private val blobParams = FloatArray(12)
     private val react = FloatArray(3)
+    private val releaseMs = floatArrayOf(350f, 500f, 220f)
+    private val rotations = floatArrayOf(
+        -0.3f, 0.3f, 0.2f,
+        -0.3f, -0.3f, -0.2f,
+        -0.3f, -0.3f, 0.2f,
+    )
+    private var bandsBuf = EMPTY_BANDS
     private var audioRatio = 0f
     private var energy = 0.2f
+    private var dynamicAvg = 0.32f
+    private var trackRngValue = 0.5f
     private var time = (Math.random() * 3600.0).toFloat()
     private var lastNanos = 0L
 
@@ -241,28 +288,57 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     private val sparkUniforms = HashMap<String, Int>()
     private val compositeUniforms = HashMap<String, Int>()
 
+    @Synchronized
     fun update(
         playing: Boolean,
         colors: List<Color>,
         bands: FloatArray,
         level: Float,
-        sensitivity: Float,
-        reduceMotion: Boolean,
+        low: Float = 0f,
+        mid: Float = 0f,
+        high: Float = 0f,
+        sensitivity: Float = 1f,
+        reduceMotion: Boolean = false,
         energy: Float = 0.5f,
         energyStrength: Float = 1f,
         size: Float = 1f,
         trackId: String = "",
+        intensity: Float = 1.3f,
+        dynamicEnergy: Boolean = true,
+        smoothDynamics: Boolean = false,
+        smoothing: Float = 0.2f,
     ) {
         this.playing = playing
-        this.bands = if (bands.isEmpty()) FloatArray(0) else bands.copyOf()
+        // Три частотных входа приоритетнее старого массива полос. Массив
+        // полос копируется только если частотные входы не переданы (старые
+        // вызовы) и только в переиспользуемый буфер.
+        this.audioLow = low.coerceIn(0f, 1f)
+        this.audioMid = mid.coerceIn(0f, 1f)
+        this.audioHigh = high.coerceIn(0f, 1f)
+        val useBands = low == 0f && mid == 0f && high == 0f
+        if (useBands && bands.isNotEmpty()) {
+            if (bandsBuf.size != bands.size) bandsBuf = FloatArray(bands.size)
+            bands.copyInto(bandsBuf)
+            this.bands = bandsBuf
+        } else {
+            this.bands = EMPTY_BANDS
+        }
         this.level = level.coerceIn(0f, 1f)
         this.sensitivity = sensitivity.coerceIn(0.2f, 3f)
         this.reduceMotion = reduceMotion
-        this.colorTarget = shaderColors(colors)
+        fillShaderColors(colors, pendingColors)
+        if (!pendingColors.contentEquals(colorTarget)) {
+            colorTarget = pendingColors.copyOf()
+        }
         this.externalEnergy = energy.coerceIn(0f, 1f)
         this.energyStrength = energyStrength.coerceIn(0f, 2f)
         this.sizeMultiplier = size.coerceIn(0.5f, 2f)
         this.trackId = trackId
+        this.trackRngValue = trackRng(trackId)
+        this.intensity = intensity.coerceIn(0f, 2.5f)
+        this.dynamicEnergy = dynamicEnergy
+        this.smoothDynamics = smoothDynamics
+        this.smoothing = smoothing.coerceIn(0f, 0.9f)
     }
 
     fun setBackgroundColor(color: Color) {
@@ -420,7 +496,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         GLES20.glUseProgram(0)
     }
 
-    /** Тот же расчёт, что `dt.update(t)` в worker.js. */
+    /** Тот же расчёт, что `dt.update(t)` в worker.js. Без аллокаций на кадр. */
     private fun advance(dtMs: Float) {
         val dt = dtMs / 1000f
         val targetEnergy = if (playing) 0.65f else 0.2f
@@ -436,39 +512,69 @@ private class VibeRenderer : GLSurfaceView.Renderer {
             colorCurrent[i] += (target[i] - colorCurrent[i]) * colorK
         }
 
-        val targets = audioTargets()
-        val release = floatArrayOf(350f, 500f, 220f)
-        for (i in 0..2) {
-            val next = (targets[i] * sensitivity).coerceIn(0f, 1f)
-            audioRaw[i] = if (next >= audioRaw[i]) {
-                next
-            } else {
-                max(next, audioRaw[i] - dtMs / release[i])
+        val targets = audioTargetsBuf
+        fillAudioTargets(targets)
+
+        // Интенсивность — множитель к штатной реакции (1.3 = 100%).
+        val intensityGain = (intensity / 1.3f).coerceIn(0f, 2.5f)
+        var autoGain = 1f
+        if (dynamicEnergy) {
+            // Медленная оценка средней энергии: тихие треки/участки получают
+            // больше усиления, громкие — меньше, чтобы волна не «залипала».
+            val average = (targets[0] + targets[1] + targets[2]) / 3f
+            dynamicAvg += (average - dynamicAvg) * min(1f, dtMs / 1500f)
+            autoGain = if (dynamicAvg > 0.02f) (0.32f / dynamicAvg).coerceIn(0.75f, 2.0f) else 1f
+        }
+        val gain = (sensitivity * intensityGain * autoGain).coerceIn(0f, 5f)
+
+        if (smoothDynamics) {
+            // Сглаживание: коэффициент 0..0.9 задаёт долю удержания за кадр 33 мс.
+            val retain = smoothing.coerceIn(0f, 0.9f)
+            val frameK = (1f - Math.pow(retain.toDouble(), (dtMs / 33f).toDouble())).toFloat()
+                .coerceIn(0.02f, 1f)
+            for (i in 0..2) {
+                val next = (targets[i] * gain).coerceIn(0f, 1f)
+                audioRaw[i] += (next - audioRaw[i]) * frameK
+            }
+        } else {
+            for (i in 0..2) {
+                val next = (targets[i] * gain).coerceIn(0f, 1f)
+                audioRaw[i] = if (next >= audioRaw[i]) {
+                    next
+                } else {
+                    max(next, audioRaw[i] - dtMs / releaseMs[i])
+                }
             }
         }
         val ratioTarget = if (playing) 1f else 0f
         audioRatio += (ratioTarget - audioRatio) * min(1f, dtMs / 300f)
         for (i in 0..2) audio[i] = audioRaw[i] * audioRatio
 
-        val rotations = arrayOf(
-            floatArrayOf(-0.3f, 0.3f, 0.2f),
-            floatArrayOf(-0.3f, -0.3f, -0.2f),
-            floatArrayOf(-0.3f, -0.3f, 0.2f),
-        )
         for (layer in 0..2) {
-            val rotation = rotations[layer]
-            val spin = time * rotation[2]
+            val base = layer * 3
+            val spin = time * rotations[base + 2]
             val sinSpin = sin(spin)
             val cosSpin = cos(spin)
             val phase = 1.57f * layer
-            blobParams[layer * 4] = rotation[0] * cosSpin - rotation[1] * sinSpin
-            blobParams[layer * 4 + 1] = rotation[0] * sinSpin + rotation[1] * cosSpin
-            blobParams[layer * 4 + 2] = sin(time + phase) + 1f
-            blobParams[layer * 4 + 3] = -0.5f * sin(2f * time + 0.5f * phase)
+            val out = layer * 4
+            blobParams[out] = rotations[base] * cosSpin - rotations[base + 1] * sinSpin
+            blobParams[out + 1] = rotations[base] * sinSpin + rotations[base + 1] * cosSpin
+            blobParams[out + 2] = sin(time + phase) + 1f
+            blobParams[out + 3] = -0.5f * sin(2f * time + 0.5f * phase)
         }
     }
 
-    private fun audioTargets(): FloatArray {
+    /** Заполняет [out] тремя целями low/mid/high. Ничего не аллоцирует. */
+    private fun fillAudioTargets(out: FloatArray) {
+        val lowInput = audioLow
+        val midInput = audioMid
+        val highInput = audioHigh
+        if (lowInput > 0.002f || midInput > 0.002f || highInput > 0.002f) {
+            out[0] = lowInput
+            out[1] = midInput
+            out[2] = highInput
+            return
+        }
         val currentBands = bands
         if (currentBands.isNotEmpty()) {
             var any = false
@@ -491,19 +597,17 @@ private class VibeRenderer : GLSurfaceView.Renderer {
                 var high = 0f
                 for (i in midEnd until n) high += currentBands[i]
                 high /= (n - midEnd).coerceAtLeast(1)
-                return floatArrayOf(
-                    (low * 2.6f).coerceIn(0f, 1f),
-                    (mid * 2.6f).coerceIn(0f, 1f),
-                    (high * 3.0f).coerceIn(0f, 1f),
-                )
+                out[0] = (low * 2.6f).coerceIn(0f, 1f)
+                out[1] = (mid * 2.6f).coerceIn(0f, 1f)
+                out[2] = (high * 3.0f).coerceIn(0f, 1f)
+                return
             }
         }
 
         // Нет реальных FFT-данных (Visualizer недоступен — нет RECORD_AUDIO).
         // Генерируем псевдо-ритм, засеиваемый id трека, чтобы разные треки
-        // пульсировали по-разному (как в Яндекс.Музыке: low/mid/high +
-        // энергия трека + индивидуальный темп).
-        val rng = trackRng(trackId)
+        // пульсировали по-разному (low/mid/high + энергия трека + темп).
+        val rng = trackRngValue
         val bpm = (65f + rng * 90f).coerceIn(60f, 160f)
         val beat = time * (bpm / 60f)
         val beatPhase = beat % 1f
@@ -513,12 +617,10 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         val snareOn = (bar >= 1f && bar < 2f) || (bar >= 3f && bar < 4f)
         val snare = if (snareOn) exp(-7.5f * barPhase) else 0f
         val hat = exp(-26f * ((beat * 2f) % 1f))
-        val intensity = if (level > 0.01f) level else 0.5f
-        return floatArrayOf(
-            (intensity * (0.2f + 0.8f * kick + rng * 0.2f)).coerceIn(0f, 1f),
-            (intensity * (0.15f + 0.6f * snare + (rng - 0.5f) * 0.3f)).coerceIn(0f, 1f),
-            (intensity * (0.05f + 0.5f * hat + (rng - 0.5f) * 0.4f)).coerceIn(0f, 1f),
-        )
+        val pseudoIntensity = if (level > 0.01f) level else 0.5f
+        out[0] = (pseudoIntensity * (0.2f + 0.8f * kick + rng * 0.2f)).coerceIn(0f, 1f)
+        out[1] = (pseudoIntensity * (0.15f + 0.6f * snare + (rng - 0.5f) * 0.3f)).coerceIn(0f, 1f)
+        out[2] = (pseudoIntensity * (0.05f + 0.5f * hat + (rng - 0.5f) * 0.4f)).coerceIn(0f, 1f)
     }
 
     /** Простой LCG, засеиваемый id трека: возвращает 0..1 детерминированно для каждого трека. */

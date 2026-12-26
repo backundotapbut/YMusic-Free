@@ -142,11 +142,14 @@ class AccountCache(context: Context) {
     suspend fun savePlaylistTracks(kind: Long, tracks: List<Track>) =
         write(playlistTracksFile(kind), tracks, ListSerializer(Track.serializer()))
 
-    suspend fun history(): List<HistoryDay> =
-        read(historyFile, ListSerializer(HistoryDay.serializer())) ?: emptyList()
+    suspend fun history(): List<HistoryDay> {
+        val stored = read(historyFile, ListSerializer(HistoryDay.serializer())) ?: return emptyList()
+        // Храним и отдаём только последние 30 дней: старые записи отбрасываем.
+        return HistoryWindow.filter(stored)
+    }
 
     suspend fun saveHistory(days: List<HistoryDay>) =
-        write(historyFile, days, ListSerializer(HistoryDay.serializer()))
+        write(historyFile, HistoryWindow.filter(days), ListSerializer(HistoryDay.serializer()))
 
     suspend fun queue(): QueueSnapshot? = read(queueFile, QueueSnapshot.serializer())
 

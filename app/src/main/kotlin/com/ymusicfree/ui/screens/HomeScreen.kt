@@ -42,11 +42,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
+import com.ymusicfree.data.AppSettings
 import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
@@ -56,6 +58,7 @@ import com.ymusicfree.ui.components.VibeWave
 import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.components.rememberCoverPaletteForTrack
+import com.ymusicfree.ui.components.toWaveColorOptions
 import com.ymusicfree.ui.theme.TextSecondary
 import java.io.File
 
@@ -80,8 +83,6 @@ fun HomeScreen(
     val error by viewModel.error.collectAsStateWithLifecycle()
     val source by viewModel.queueSource.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
-    val level by viewModel.audioLevel.collectAsStateWithLifecycle()
-    val bands by viewModel.audioBands.collectAsStateWithLifecycle()
     val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
@@ -123,7 +124,8 @@ fun HomeScreen(
         replaceTrackId = null
     }
 
-    val palette = rememberCoverPaletteForTrack(current, context)
+    val colorOptions = settings.toWaveColorOptions()
+    val palette = rememberCoverPaletteForTrack(current, context, colorOptions)
 
     LazyColumn(
         modifier = Modifier
@@ -186,18 +188,14 @@ fun HomeScreen(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.Center,
             ) {
-                VibeWave(
+                HomeWaveView(
+                    viewModel = viewModel,
                     playing = isPlaying,
                     colors = palette,
-                    bands = bands,
-                    level = level,
-                    sensitivity = settings.waveSensitivity,
                     energy = current?.energy ?: 0.5f,
-                    energyStrength = settings.waveEnergy,
-                    size = waveSize,
-                    reduceMotion = settings.reduceMotion,
-                    active = waveVisible,
                     trackId = current?.id ?: "",
+                    active = waveVisible,
+                    settings = settings,
                     modifier = Modifier
                         .width(waveHeroSize)
                         .height(waveHeroSize)
@@ -254,6 +252,7 @@ fun HomeScreen(
                     track = track,
                     playing = track.id == current?.id,
                     downloaded = track.id in downloadedIds,
+                    showAlbum = settings.showAlbumNames,
                     isSpoofed = viewModel.hasPlayerReplacement(track.id),
                     showSpoofIndicator = settings.censorshipShowIndicator,
                     downloadProgress = if (downloadsInProgress.contains(track.id)) {
@@ -573,3 +572,51 @@ private fun WaveOptionList(
     }
 }
 
+
+/**
+ * Изолированный сборщик аудио-потоков для волны.
+ *
+ * Подписка на level/bands/low/mid/high живёт здесь, а не на уровне всего
+ * экрана: каждый кадр Visualizer перерисовывает только эту обёртку, а не
+ * список треков и остальные элементы главной.
+ */
+@Composable
+private fun HomeWaveView(
+    viewModel: PlayerViewModel,
+    playing: Boolean,
+    colors: List<Color>,
+    energy: Float,
+    trackId: String,
+    active: Boolean,
+    settings: AppSettings,
+    modifier: Modifier = Modifier,
+) {
+    val level by viewModel.audioLevel.collectAsStateWithLifecycle()
+    val bands by viewModel.audioBands.collectAsStateWithLifecycle()
+    val low by viewModel.audioLow.collectAsStateWithLifecycle()
+    val mid by viewModel.audioMid.collectAsStateWithLifecycle()
+    val high by viewModel.audioHigh.collectAsStateWithLifecycle()
+    VibeWave(
+        playing = playing,
+        colors = colors,
+        bands = bands,
+        level = level,
+        low = low,
+        mid = mid,
+        high = high,
+        sensitivity = settings.waveSensitivity,
+        energy = energy,
+        energyStrength = settings.waveEnergy,
+        size = settings.waveSize / 100f,
+        reduceMotion = settings.reduceMotion,
+        active = active,
+        trackId = trackId,
+        intensity = settings.waveIntensity / 100f,
+        dynamicEnergy = settings.waveDynamicEnergy,
+        smoothDynamics = settings.waveSmoothDynamics,
+        smoothing = settings.waveSmoothing / 100f,
+        fps = settings.waveFps,
+        resolution = settings.waveResolution.toIntOrNull() ?: 720,
+        modifier = modifier,
+    )
+}
