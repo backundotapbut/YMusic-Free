@@ -90,6 +90,7 @@ data class PlaylistDetail(
     val title: String = "",
     val description: String? = null,
     val trackCount: Int = 0,
+    val revision: Int = 0,
     val cover: Cover? = null,
     val ogImage: String? = null,
     val image: String? = null,
@@ -117,7 +118,13 @@ data class LyricsInfo(
     @SerialName("downloadUrl") val downloadUrl: String = "",
     @SerialName("externalLyricId") val externalLyricId: String? = null,
     val writers: List<String> = emptyList(),
-)
+    /** Правообладатель текста из поля `major` ответа Яндекса (например, MUSIXMATCH). */
+    val major: String? = null,
+) {
+    /** Текст размечен Musixmatch (Яндекс отдаёт его через тот же эндпоинт). */
+    val isMusixmatch: Boolean
+        get() = major?.contains("musixmatch", ignoreCase = true) == true
+}
 
 /** Альбом вместе с треками (для страницы альбома). */
 data class AlbumWithTracks(
@@ -978,53 +985,161 @@ class YandexApi(
         return details
     }
 
+    /**
+     * Разбирает ответ Яндекса с объектом плейлиста.
+     *
+     * Эндпоинты создания/изменения плейлиста (как и десктопный клиент)
+     * возвращают сам плейлист в корне JSON, без обёртки `result`.
+     */
+    private fun parsePlaylistResponse(body: String?, fallbackUid: Long = 0L): Playlist? {
+        if (body.isNullOrBlank()) return null
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val obj = when (val result = root.opt("result")) {
+            is JSONObject -> result
+            else -> root
+        }
+        return decode(obj, Playlist.serializer())
+            ?: lenientPlaylist(obj, fallbackUid)
+            ?: run {
+                // На некоторые запросы приходит только { "result": { "kind": ... } }
+                val kind = obj.optLong("kind").takeIf { it != 0L } ?: return null
+                Playlist(
+                    kind = kind,
+                    uid = obj.optLong("uid").takeIf { it != 0L } ?: fallbackUid,
+                    title = obj.optString("title"),
+                    description = obj.optStringOrNull("description"),
+                    trackCount = obj.optInt("trackCount", 0),
+                    revision = obj.optInt("revision", 0),
+                )
+            }
+    }
+
+    /**
+     * Меняет состав плейлиста (POST /users/{uid}/playlists/{kind}/change).
+     *
+     * Как и десктопный клиент, передаём `diff` и `revision` обычными полями
+     * формы; revision обязателен и должен совпадать с текущей ревизией
+     * плейлиста, иначе сервер отклоняет изменение.
+     */
+    private suspend fun playlistChange(uid: Long, kind: Long, diff: JSONArray): Playlist? {
+        val detail = playlist(uid, kind)
+        val revision = detail?.revision ?: 0
+        val body = post(
+            "/users/$uid/playlists/$kind/change",
+            form = mapOf("diff" to diff.toString(), "revision" to revision.toString()),
+        )
+        val updated = parsePlaylistResponse(body, fallbackUid = uid)
+        if (updated == null) Log.w(TAG, "playlistChange(uid=$uid, kind=$kind, revision=$revision) failed")
+        return updated
+    }
+
     suspend fun playlistInsertTrack(uid: Long, kind: Long, trackId: String, albumId: Long, at: Int): Boolean {
         val diff = JSONArray()
             .put(JSONObject().put("op", "insert").put("at", at).put("insert", JSONObject().put("id", trackId).put("album_id", albumId)))
-        val payload = JSONObject()
-            .put("diff", diff.toString())
-            .put("revision", 1)
-        return post("/users/$uid/playlists/$kind/change", rawJson = payload.toString()) != null
+        return playlistChange(uid, kind, diff) != null
     }
 
     suspend fun playlistDeleteTrack(uid: Long, kind: Long, trackId: String, albumId: Long, at: Int): Boolean {
         val diff = JSONArray()
             .put(
                 JSONObject().put("op", "delete").put("at", at)
-                    .put("delete", JSONObject().put("id", trackId).put("album_id", albumId)),
+                    .put("before", JSONObject().put("id", trackId).put("album_id", albumId)),
             )
-        val payload = JSONObject()
-            .put("diff", diff.toString())
-            .put("revision", 1)
-        return post("/users/$uid/playlists/$kind/change", rawJson = payload.toString()) != null
+        return playlistChange(uid, kind, diff) != null
     }
 
-    /** Создаёт новый плейлист с указанным названием. Возвращает его kind или null. */
-    suspend fun playlistCreate(uid: Long, title: String): Long? {
+    /**
+     * Создаёт новый плейлист.
+     *
+     * POST /users/{uid}/playlists/create?visibility=public&title=...
+     * (без тела запроса). Возвращает созданный плейлист или null.
+     */
+    suspend fun playlistCreate(uid: Long, title: String): Playlist? {
         Log.d(TAG, "playlistCreate(uid=$uid, title=$title) start")
-        val result = kotlin.runCatching {
-            post(
-                "/users/$uid/playlists",
-                params = mapOf("kinds" to ""),
-                form = mapOf("title" to title),
-            )
-        }.getOrNull()
-        Log.d(TAG, "playlistCreate(uid=$uid, title=$title) response=$result")
-        return runCatching {
-            val obj = JSONObject(result ?: "{}")
-            val kind = obj.optLong("kind").takeIf { it != 0L }
-            if (kind != null) kind else {
-                // Ответ может быть в поле result
-                val resultObj = obj.optJSONObject("result")
-                resultObj?.optLong("kind").takeIf { it != 0L } ?: obj.optLong("playlist", 0L).takeIf { it != 0L }
-            }
-        }.getOrNull()
+        val body = post(
+            "/users/$uid/playlists/create",
+            params = mapOf("visibility" to "public", "title" to title),
+            noBody = true,
+        )
+        val created = parsePlaylistResponse(body, fallbackUid = uid)
+        Log.d(TAG, "playlistCreate(uid=$uid) kind=${created?.kind}")
+        return created
     }
 
-    /** Удаляет плейлист по kind. */
+    /** Переименовывает плейлист: POST /users/{uid}/playlists/{kind}/name?value=... */
+    suspend fun playlistRename(uid: Long, kind: Long, name: String): Playlist? =
+        parsePlaylistResponse(
+            post("/users/$uid/playlists/$kind/name", params = mapOf("value" to name), noBody = true),
+            fallbackUid = uid,
+        )
+
+    /** Меняет описание: POST /users/{uid}/playlists/{kind}/description?value=... */
+    suspend fun playlistSetDescription(uid: Long, kind: Long, description: String): Playlist? =
+        parsePlaylistResponse(
+            post("/users/$uid/playlists/$kind/description", params = mapOf("value" to description), noBody = true),
+            fallbackUid = uid,
+        )
+
+    /** Меняет приватность: POST /users/{uid}/playlists/{kind}/visibility?value=private|public */
+    suspend fun playlistSetVisibility(uid: Long, kind: Long, isPrivate: Boolean): Playlist? =
+        parsePlaylistResponse(
+            post(
+                "/users/$uid/playlists/$kind/visibility",
+                params = mapOf("value" to if (isPrivate) "private" else "public"),
+                noBody = true,
+            ),
+            fallbackUid = uid,
+        )
+
+    /**
+     * Загружает обложку плейлиста: POST /users/{uid}/playlists/{kind}/cover/upload
+     * multipart-полем `image`.
+     */
+    suspend fun playlistUploadCover(
+        uid: Long,
+        kind: Long,
+        bytes: ByteArray,
+        fileName: String = "cover.jpg",
+        mimeType: String = "image/jpeg",
+    ): Playlist? = withContext(Dispatchers.IO) {
+        val url = "$baseUrl/users/$uid/playlists/$kind/cover/upload"
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("image", fileName, bytes.toRequestBody(mimeType.toMediaType()))
+            .build()
+        val request = request(url)
+            .header("x-yandex-music-without-invocation-info", "1")
+            .post(multipart)
+            .build()
+        val body = try {
+            retry("POST playlist cover") {
+                Http.client.newCall(request).execute().use { response ->
+                    val text = response.body?.string() ?: ""
+                    if (!response.isSuccessful) {
+                        val message = "HTTP ${response.code} on POST playlist cover: ${text.take(200)}"
+                        Log.w(TAG, message)
+                        if (response.code in 400..499) throw HttpError(response.code, message)
+                        throw IOException(message)
+                    }
+                    text
+                }
+            }
+        } catch (error: HttpError) {
+            onConnectionAlive?.invoke()
+            return@withContext null
+        }
+        if (body == null) onConnectionLost?.invoke() else onConnectionAlive?.invoke()
+        parsePlaylistResponse(body, fallbackUid = uid)
+    }
+
+    /** Удаляет плейлист: POST /users/{uid}/playlists/{kind}/delete. */
     suspend fun playlistDelete(uid: Long, kind: Long): Boolean {
         Log.d(TAG, "playlistDelete(uid=$uid, kind=$kind) start")
-        val ok = delete("/users/$uid/playlists/$kind") == true
+        var ok = post("/users/$uid/playlists/$kind/delete", noBody = true) != null
+        if (!ok) {
+            // Запасной вариант для старых серверов/аккаунтов.
+            ok = delete("/users/$uid/playlists/$kind") == true
+        }
         Log.d(TAG, "playlistDelete(uid=$uid, kind=$kind) ok=$ok")
         return ok
     }
@@ -1824,6 +1939,11 @@ class YandexApi(
         } else {
             emptyList()
         }
+        // Правообладатель текста: {"id":560,"name":"MUSIXMATCH","prettyName":"Musixmatch"}.
+        val majorObj = result.optJSONObject("major")
+        val major = majorObj?.let { obj ->
+            obj.optString("prettyName").ifBlank { obj.optString("name") }.ifBlank { null }
+        }
         return LyricsInfo(
             lyricId = result.optLong("lyricId", result.optLong("lyric_id", 0L)),
             downloadUrl = downloadUrl,
@@ -1831,12 +1951,19 @@ class YandexApi(
                 .ifBlank { result.optString("external_lyric_id") }
                 .ifBlank { null },
             writers = writers,
+            major = major,
         )
     }
 
     suspend fun lyricsText(url: String): String? = withContext(Dispatchers.IO) {
         retry("lyrics download") {
-            Http.downloadClient.newCall(request(url).build()).execute().use { response ->
+            // Ссылка на текст уже подписана (S3 presigned URL): не шлём OAuth и
+            // заголовки клиента Яндекса, только обычный запрос.
+            val fileRequest = Request.Builder()
+                .url(url)
+                .header("Accept", "*/*")
+                .build()
+            Http.downloadClient.newCall(fileRequest).execute().use { response ->
                 if (!response.isSuccessful) throw IOException("HTTP ${response.code} on lyrics")
                 response.body?.string()
             }
@@ -1912,6 +2039,7 @@ class YandexApi(
             title = obj.optString("title"),
             description = obj.optStringOrNull("description"),
             trackCount = obj.optInt("trackCount", 0).takeIf { it > 0 } ?: items.size,
+            revision = obj.optInt("revision", 0),
             cover = obj.optJSONObject("cover")?.let { decode(it, Cover.serializer()) },
             ogImage = obj.optStringOrNull("ogImage"),
             image = obj.optStringOrNull("image"),
@@ -1929,6 +2057,7 @@ class YandexApi(
             description = obj.optStringOrNull("description"),
             trackCount = obj.optInt("trackCount", 0),
             revision = obj.optInt("revision", 0),
+            visibility = obj.optStringOrNull("visibility"),
             owner = obj.optJSONObject("owner")?.let { decode(it, PlaylistOwner.serializer()) ?: lenientOwner(it) },
             cover = obj.optJSONObject("cover")?.let { decode(it, Cover.serializer()) },
             ogImage = obj.optStringOrNull("ogImage"),

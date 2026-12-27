@@ -629,6 +629,11 @@ class FckCensorEngine(
             localSpoof.originalArtists?.let { result = result.copy(artists = it) }
             localSpoof.originalCoverUri?.let { result = result.copy(coverUri = it) }
         }
+        // Запоминаем исходные метаданные (после отката локальных подмен, до
+        // применения новых): по ним поиск находит трек и по оригиналу, и по подмене.
+        val baseTitle = result.title
+        val baseArtistNames = result.artists.joinToString(", ") { it.name }
+        val baseAlbumTitles = result.albums.joinToString(", ") { it.title }
         // Локальный спуф имеет приоритет над desktop, desktop — над отсутствием.
         val mergedLocal: LocalTrackSpoof? = when {
             localSpoof != null -> localSpoof
@@ -668,7 +673,12 @@ class FckCensorEngine(
         }
         if (albums != result.albums) result = result.copy(albums = albums)
 
-        return if (result == track) null else result
+        if (result == track) return null
+        return result.copy(
+            sourceTitle = track.sourceTitle ?: baseTitle,
+            sourceArtistNames = track.sourceArtistNames ?: baseArtistNames,
+            sourceAlbumTitles = track.sourceAlbumTitles ?: baseAlbumTitles,
+        )
     }
 
     fun hasSpoof(trackId: String): Boolean =

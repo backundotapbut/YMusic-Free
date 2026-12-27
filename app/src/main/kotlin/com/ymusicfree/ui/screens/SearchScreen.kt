@@ -144,10 +144,24 @@ fun SearchScreen(viewModel: PlayerViewModel) {
                     selected = tab == index,
                     onClick = { tab = index },
                     text = {
-                        Text(
-                            text = if (count > 0) "$label · $count" else label,
-                            maxLines = 1,
-                        )
+                        // Название вкладки и счётчик — в две строки: иначе
+                        // «Исполнители · 12» не влезает в треть ширины экрана
+                        // и обрезается до «Исполнител».
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = label,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            if (count > 0) {
+                                Text(
+                                    text = count.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     },
                 )
             }

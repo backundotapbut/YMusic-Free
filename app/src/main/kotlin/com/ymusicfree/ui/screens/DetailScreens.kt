@@ -19,7 +19,9 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -140,7 +142,27 @@ fun DetailScreen(
                         text = detail.title,
                         style = MaterialTheme.typography.titleMedium,
                         color = TextSecondary,
+                        modifier = Modifier.weight(1f),
                     )
+                    // Поделиться доступно только для каталоговых исполнителей
+                    // (id > 0); у загруженных пользователем страницы нет.
+                    val artistRoute = route as? DetailRoute.Artist
+                    if (artistRoute != null && artistRoute.id > 0L) {
+                        IconButton(onClick = { viewModel.shareArtist(artistRoute.id, detail.title) }) {
+                            Icon(
+                                Icons.Filled.Share,
+                                contentDescription = "Поделиться",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        IconButton(onClick = { viewModel.copyArtistLink(artistRoute.id) }) {
+                            Icon(
+                                Icons.Filled.Link,
+                                contentDescription = "Скопировать ссылку",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {

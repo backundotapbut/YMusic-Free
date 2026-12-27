@@ -5,6 +5,14 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -24,7 +32,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
@@ -36,6 +43,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -49,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -272,16 +282,6 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = { viewModel.setWaveEnergy(it.toInt()) },
                 onReset = { viewModel.setWaveEnergy(100) },
             )
-            SliderRow(
-                title = "Размер волны",
-                valueText = "${settings.waveSize.toInt()}%",
-                value = settings.waveSize,
-                range = 50f..200f,
-                steps = 15,
-                defaultValue = 100f,
-                onChange = { viewModel.setWaveSize(it.toInt()) },
-                onReset = { viewModel.setWaveSize(100) },
-            )
             OptionRow(
                 title = "Настроение станции",
                 options = listOf(
@@ -451,6 +451,32 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onReset = { viewModel.setWaveSmoothing(20) },
             )
             SliderRow(
+                title = "Размер волны",
+                valueText = "${settings.waveSize.toInt()}%",
+                value = settings.waveSize,
+                range = 30f..300f,
+                steps = 26,
+                defaultValue = 100f,
+                onChange = { viewModel.setWaveSize(it.roundToInt()) },
+                onReset = { viewModel.setWaveSize(100) },
+            )
+            SliderRow(
+                title = "Скорость движения",
+                valueText = "${settings.waveMotionSpeed}%",
+                value = settings.waveMotionSpeed.toFloat(),
+                range = 30f..300f,
+                steps = 26,
+                defaultValue = 100f,
+                onChange = { viewModel.setWaveMotionSpeed(it.roundToInt()) },
+                onReset = { viewModel.setWaveMotionSpeed(100) },
+            )
+            SwitchRow(
+                title = "Волна без отступов",
+                subtitle = "Фон волны на всю ширину экрана, без боковых полей 16 dp (по умолчанию включено)",
+                checked = settings.waveFullBleed,
+                onChange = viewModel::setWaveFullBleed,
+            )
+            SliderRow(
                 title = "Частота обновления волны",
                 valueText = "${settings.waveFps} к/с",
                 value = settings.waveFps.toFloat(),
@@ -551,6 +577,28 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 "Поиск запускается после того, как ввод текста остановится на указанное время",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
+            )
+            Spacer(Modifier.height(10.dp))
+            TextFieldRow(
+                title = "Знаки объединения (ИЛИ)",
+                value = settings.searchUnionSeparators,
+                hint = "Слитно, например: /,|",
+                description = "Если в запросе есть такой знак, части запроса объединяются: " +
+                    "«a / b» найдёт треки, где есть «a» или «b». По умолчанию «/». " +
+                    "Знаки пишутся слитно; буквы, цифры и пробелы не допускаются. " +
+                    "Пустая строка — весь запрос всегда пересечение.",
+                onValueChange = viewModel::setSearchUnionSeparators,
+            )
+            TextFieldRow(
+                title = "Знаки пересечения (И)",
+                value = settings.searchIntersectionSeparators,
+                hint = "Слитно, например: ,;+ (можно оставить пустым)",
+                description = "Весь запрос по умолчанию — пересечение (И): слова через пробел, " +
+                    "запятую, дефис, тире и другие знаки ищутся все вместе, порядок не важен. " +
+                    "«автор - трек», «трек - автор» и без знаков находят одно и то же. " +
+                    "Здесь можно указать дополнительные знаки-разделители (слитно; " +
+                    "буквы и цифры не допускаются).",
+                onValueChange = viewModel::setSearchIntersectionSeparators,
             )
         }
 
@@ -679,12 +727,19 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 title = "Источник текста",
                 options = listOf(
                     "auto" to "Авто",
-                    "yandex" to "Яндекс",
                     "lrclib" to "LRCLIB",
+                    "musixmatch" to "Musixmatch",
+                    "yandex" to "Яндекс",
                     "genius" to "Genius",
                 ),
                 selected = settings.lyricsSource,
                 onSelect = viewModel::setLyricsSource,
+            )
+            Text(
+                "LRCLIB отдаёт пословно-синхронизированный текст (подсветка слов по мере пения), " +
+                    "если он есть; Musixmatch приходит через Яндекс.Музыку.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
             )
             SwitchRow(
                 title = "Текст в проигрывателе",
@@ -806,6 +861,12 @@ private fun SettingsSection(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val expanded = id !in collapsedSections
+    // Стрелка плавно поворачивается при сворачивании/разворачивании раздела.
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 0f else 180f,
+        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        label = "settingsSectionArrow",
+    )
     Spacer(Modifier.height(16.dp))
     Row(
         modifier = Modifier
@@ -822,14 +883,34 @@ private fun SettingsSection(
             modifier = Modifier.weight(1f),
         )
         Icon(
-            imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            imageVector = Icons.Filled.ExpandMore,
             contentDescription = if (expanded) "Свернуть раздел" else "Развернуть раздел",
             tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.rotate(arrowRotation),
         )
     }
-    Spacer(Modifier.height(6.dp))
-    if (expanded) {
-        SettingsCard(content = content)
+    // Содержимое раздела раскрывается и сворачивается по высоте с плавным
+    // появлением/растворением; сама карточка остаётся в дереве, пока играет
+    // анимация сворачивания.
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            expandFrom = Alignment.Top,
+        ) + fadeIn(animationSpec = tween(durationMillis = 200)),
+        exit = shrinkVertically(
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            shrinkTowards = Alignment.Top,
+        ) + fadeOut(animationSpec = tween(durationMillis = 140)),
+    ) {
+        Column(modifier = Modifier.padding(top = 6.dp)) {
+            SettingsCard(content = content)
+        }
+    }
+    if (!expanded) {
+        // Небольшой отступ снизу, чтобы заголовок свёрнутого раздела не
+        // прилипал к следующему (раньше его давал Spacer перед карточкой).
+        Spacer(Modifier.height(6.dp))
     }
 }
 
@@ -933,6 +1014,49 @@ private fun SliderRow(
             },
             valueRange = range,
             steps = steps,
+        )
+    }
+}
+
+/** Строка настроек с текстовым полем (знаки поискового запроса и т. п.). */
+@Composable
+private fun TextFieldRow(
+    title: String,
+    value: String,
+    hint: String,
+    description: String,
+    onValueChange: (String) -> Unit,
+) {
+    Column(modifier = Modifier.padding(vertical = 6.dp)) {
+        Text(title, style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(4.dp))
+        // Во время ввода держим локальный черновик, чтобы поле не «прыгало»
+        // из-за асинхронного сохранения в DataStore.
+        var draft by remember { mutableStateOf(value) }
+        var editing by remember { mutableStateOf(false) }
+        LaunchedEffect(value, editing) {
+            if (!editing) draft = value
+        }
+        OutlinedTextField(
+            value = draft,
+            onValueChange = {
+                editing = true
+                draft = it
+                onValueChange(it)
+            },
+            singleLine = true,
+            placeholder = { Text(hint) },
+            modifier = Modifier.fillMaxWidth(),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f),
+            ),
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = description,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
         )
     }
 }

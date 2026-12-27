@@ -11,10 +11,23 @@ import org.json.JSONObject
 import java.io.IOException
 import kotlin.math.abs
 
-/** Строка синхронизированного текста. */
-data class LyricLine(val timeMs: Long, val text: String)
+/** Одно слово (или пробельный фрагмент) с меткой времени для пословной синхронизации. */
+data class LyricWord(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long? = null,
+)
 
-/** Текст песни с возможностью синхронизации. */
+/** Строка синхронизированного текста. */
+data class LyricLine(
+    val timeMs: Long,
+    val text: String,
+    val endMs: Long? = null,
+    /** Слова строки с метками времени; пусто, если пословной синхронизации нет. */
+    val words: List<LyricWord> = emptyList(),
+)
+
+/** Текст песни с возможностью синхронизации (по строкам и, если есть, по словам). */
 data class Lyrics(
     val trackId: String,
     val source: String,
@@ -22,6 +35,9 @@ data class Lyrics(
     val synced: Boolean,
     val lines: List<LyricLine> = emptyList(),
 ) {
+    /** Есть ли пословная синхронизация (сейчас приходит только из LRCLIB). */
+    val wordSynced: Boolean get() = lines.any { it.words.isNotEmpty() }
+
     /** Активная строка для позиции воспроизведения. */
     fun activeLine(positionMs: Long): Int {
         if (lines.isEmpty()) return -1
@@ -38,6 +54,20 @@ data class Lyrics(
             } else {
                 hi = mid - 1
             }
+        }
+        return result
+    }
+
+    /**
+     * Индекс последнего слова, которое уже началось к [positionMs], внутри строки
+     * [lineIndex]; -1, если слов нет или ни одно ещё не началось.
+     */
+    fun activeWord(lineIndex: Int, positionMs: Long): Int {
+        val line = lines.getOrNull(lineIndex) ?: return -1
+        if (line.words.isEmpty()) return -1
+        var result = -1
+        for (i in line.words.indices) {
+            if (line.words[i].startMs <= positionMs) result = i else break
         }
         return result
     }
@@ -84,6 +114,133 @@ data class Lyrics(
             }
         }
 
+        /**
+         * Разбор пословно-синхронизированного файла LRCLIB (поле `lyricsfile`, формат YAML):
+         *
+         * ```
+         * lines:
+         * - text: Давалке МСК стреляю сиги — ковбой
+         *   start_ms: 4030
+         *   end_ms: 6910
+         *   words:
+         *   - text: 'Давалке '
+         *     start_ms: 4030
+         *   ...
+         * ```
+         *
+         * Строки с `words` получают пословные метки; строки без них — обычную
+         * построчную синхронизацию по `start_ms`/`end_ms`. Блок `plain: |-` в конце
+         * файла (и прочие ключи верхнего уровня) игнорируется. Если строк нет —
+         * возвращается null, и вызывающий код использует `syncedLyrics` (LRC).
+         */
+        fun parseLyricsFile(
+            text: String,
+            trackId: String = "",
+            source: String = "lrclib",
+        ): Lyrics? {
+            val lines = ArrayList<LyricLine>()
+            var inLines = false
+            var lineText: String? = null
+            var lineStart: Long? = null
+            var lineEnd: Long? = null
+            val lineWords = ArrayList<LyricWord>()
+            var wordText: String? = null
+            var wordStart: Long? = null
+
+            fun flushWord() {
+                val wt = wordText ?: return
+                val ws = wordStart
+                if (ws != null && wt.isNotEmpty()) lineWords += LyricWord(wt, ws)
+                wordText = null
+                wordStart = null
+            }
+
+            fun flushLine() {
+                flushWord()
+                val textValue = lineText
+                val start = lineStart
+                if (textValue != null && start != null) {
+                    lines += LyricLine(
+                        timeMs = start,
+                        text = textValue,
+                        endMs = lineEnd,
+                        words = lineWords.toList(),
+                    )
+                }
+                lineText = null
+                lineStart = null
+                lineEnd = null
+                lineWords.clear()
+            }
+
+            for (raw in text.lineSequence()) {
+                val row = raw.trimEnd('\r')
+                if (!inLines) {
+                    if (row.trim() == "lines:") inLines = true
+                    continue
+                }
+                if (row.isBlank()) continue
+                // Новый ключ верхнего уровня (`plain: |-` и т. п.) — список строк закончился.
+                if (!row[0].isWhitespace() && !row.startsWith("-")) break
+                val trimmed = row.trimStart()
+                val indent = row.length - trimmed.length
+                when {
+                    trimmed.startsWith("- text:") -> {
+                        val value = yamlScalar(trimmed.removePrefix("- text:").trim())
+                        if (indent >= 2) {
+                            // Слово внутри строки.
+                            flushWord()
+                            wordText = value
+                        } else {
+                            flushLine()
+                            lineText = value
+                        }
+                    }
+                    trimmed.startsWith("start_ms:") -> {
+                        val ms = trimmed.removePrefix("start_ms:").trim().toLongOrNull() ?: continue
+                        if (wordText != null) wordStart = ms else if (indent <= 2) lineStart = ms
+                    }
+                    trimmed.startsWith("end_ms:") -> {
+                        val ms = trimmed.removePrefix("end_ms:").trim().toLongOrNull() ?: continue
+                        if (wordText != null) {
+                            val wt = wordText
+                            val ws = wordStart
+                            if (wt != null && ws != null) lineWords += LyricWord(wt, ws, ms)
+                            wordText = null
+                            wordStart = null
+                        } else if (indent <= 2) {
+                            lineEnd = ms
+                        }
+                    }
+                }
+            }
+            flushLine()
+            if (lines.isEmpty()) return null
+            val sorted = lines.sortedBy { it.timeMs }
+            return Lyrics(
+                trackId = trackId,
+                source = source,
+                plain = sorted.joinToString("\n") { it.text },
+                synced = true,
+                lines = sorted,
+            )
+        }
+
+        /** Скаляр YAML: `'...'` (с `''` внутри), `"..."` или обычный текст. */
+        private fun yamlScalar(raw: String): String {
+            val value = raw.trim()
+            if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+                return value.substring(1, value.length - 1).replace("''", "'")
+            }
+            if (value.length >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+                return value.substring(1, value.length - 1)
+                    .replace("\\\"", "\"")
+                    .replace("\\n", "\n")
+                    .replace("\\\\", "\\")
+            }
+            return value
+        }
+
         private fun parseLrcTime(match: MatchResult): Long {
             val minutes = match.groupValues[1].toLongOrNull() ?: 0L
             val seconds = match.groupValues[2].toLongOrNull() ?: 0L
@@ -114,11 +271,12 @@ fun lyricsSourceLabel(source: String): String = when (source.lowercase()) {
 /**
  * Тексты песен из нескольких источников.
  *
- * Порядок по умолчанию: LRCLIB (название+автор) → Яндекс.Музыка (LRC, синхронизированный) → Genius.
- * Порядок настраивается в настройках.
+ * Порядок по умолчанию: LRCLIB (название+автор) → Musixmatch (через Яндекс.Музыку) →
+ * Яндекс.Музыка (LRC, синхронизированный) → Genius. Порядок настраивается в настройках.
  *
- * Синхронизированный текст всегда приоритетнее обычного: если первый источник
- * вернул только plain-текст, продолжаем искать synced в остальных, а plain
+ * Синхронизированный текст всегда приоритетнее обычного, а пословная синхронизация
+ * (LRCLIB) приоритетнее построчной: если источник вернул только plain-текст или
+ * построчный LRC, продолжаем искать слова в остальных источниках, а найденное
  * держим как запасной вариант.
  */
 class LyricsRepository(
@@ -137,25 +295,45 @@ class LyricsRepository(
     ): Result {
         val order = when (preferredSource) {
             "yandex" -> listOf("yandex", "lrclib", "genius")
-            "lrclib" -> listOf("lrclib", "yandex", "genius")
-            "genius" -> listOf("genius", "yandex", "lrclib")
-            else -> listOf("lrclib", "yandex", "genius")
+            "musixmatch" -> listOf("musixmatch", "lrclib", "yandex", "genius")
+            "lrclib" -> listOf("lrclib", "musixmatch", "yandex", "genius")
+            "genius" -> listOf("genius", "lrclib", "musixmatch", "yandex")
+            else -> listOf("lrclib", "musixmatch", "yandex", "genius")
         }
         var plainFallback: Lyrics? = null
-        for (source in order) {
-            val candidate = when (source) {
-                "yandex" -> fromYandex(track)
+        var syncedFallback: Lyrics? = null
+        // Один и тот же источник не запрашиваем дважды (musixmatch и yandex — это
+        // один эндпоинт Яндекса, просто с разным фильтром по правообладателю).
+        val loaded = HashMap<String, Lyrics?>()
+        suspend fun load(source: String): Lyrics? {
+            if (loaded.containsKey(source)) return loaded[source]
+            val value = when (source) {
+                "yandex" -> fromYandex(track, onlyMusixmatch = false)
+                "musixmatch" -> fromYandex(track, onlyMusixmatch = true)
                 "lrclib" -> fromLrclib(track)
                 "genius" -> fromGenius(track)
                 else -> null
-            } ?: continue
+            }
+            loaded[source] = value
+            return value
+        }
+
+        for ((index, source) in order.withIndex()) {
+            val candidate = load(source) ?: continue
             if (!isUsable(candidate)) continue
             if (candidate.synced && candidate.lines.isNotEmpty()) {
-                return Result.Found(candidate)
+                // Пословная синхронизация — лучший вариант, возвращаем сразу.
+                if (candidate.wordSynced) return Result.Found(candidate)
+                if (syncedFallback == null) syncedFallback = candidate
+                // Если дальше по порядку ещё встретится LRCLIB (единственный
+                // источник пословной синхронизации) — ищем дальше, вдруг там есть слова.
+                val lrclibAhead = order.drop(index + 1).any { it == "lrclib" }
+                if (!lrclibAhead) return Result.Found(candidate)
+                continue
             }
             if (plainFallback == null) plainFallback = candidate
         }
-        return plainFallback?.let { Result.Found(it) } ?: Result.NotFound
+        return (syncedFallback ?: plainFallback)?.let { Result.Found(it) } ?: Result.NotFound
     }
 
     private fun isUsable(lyrics: Lyrics): Boolean {
@@ -163,15 +341,23 @@ class LyricsRepository(
         return plain.isNotEmpty() && !plain.equals("null", ignoreCase = true)
     }
 
-    private suspend fun fromYandex(track: Track): Lyrics? = withContext(Dispatchers.IO) {
-        val info = runCatching { api.lyricsInfo(track.id) }.getOrNull() ?: return@withContext null
-        if (info.downloadUrl.isBlank()) return@withContext null
-        // Ссылка уже подписана; скачиваем текст.
-        val raw = runCatching { api.lyricsText(info.downloadUrl) }.getOrNull() ?: return@withContext null
-        val text = raw.sanitized() ?: return@withContext null
-        // Яндекс отдаёт LRC при format=LRC; если меток нет — обычный текст.
-        Lyrics.parseLrc(text, track.id, source = "yandex")
-    }
+    /**
+     * Текст из Яндекс.Музыки. Яндекс отдаёт LRC вместе с правообладателем (`major`):
+     * для треков, размеченных Musixmatch, источником показываем «Musixmatch»,
+     * остальные — «Яндекс Музыка». При [onlyMusixmatch] берём только такие треки.
+     */
+    private suspend fun fromYandex(track: Track, onlyMusixmatch: Boolean): Lyrics? =
+        withContext(Dispatchers.IO) {
+            val info = runCatching { api.lyricsInfo(track.id) }.getOrNull() ?: return@withContext null
+            val source = if (info.isMusixmatch) "musixmatch" else "yandex"
+            if (onlyMusixmatch && source != "musixmatch") return@withContext null
+            if (info.downloadUrl.isBlank()) return@withContext null
+            // Ссылка уже подписана; скачиваем текст.
+            val raw = runCatching { api.lyricsText(info.downloadUrl) }.getOrNull() ?: return@withContext null
+            val text = raw.sanitized() ?: return@withContext null
+            // Яндекс отдаёт LRC при format=LRC; если меток нет — обычный текст.
+            Lyrics.parseLrc(text, track.id, source = source)
+        }
 
     /** Иногда сервер отдаёт строку "null" или пустые обёртки — это не текст песни. */
     private fun String.sanitized(): String? {
@@ -184,47 +370,73 @@ class LyricsRepository(
     }
 
     private suspend fun fromLrclib(track: Track): Lyrics? = withContext(Dispatchers.IO) {
-        val artist = track.artists.firstOrNull()?.name ?: return@withContext null
-        val title = track.title
         val duration = track.durationSec
+        val titles = listOfNotNull(
+            track.title.trim().takeIf { it.isNotEmpty() },
+            track.sourceTitle?.trim()?.takeIf { it.isNotEmpty() },
+        ).distinct()
+        if (titles.isEmpty()) return@withContext null
 
         // Пробуем разные варианты исполнителя: полный список, каждого по отдельности,
-        // и перестановку — у разных источников разный порядок артистов.
+        // и перестановку — у разных источников разный порядок артистов. Исходные
+        // (до подмены) название и исполнители тоже учитываются.
         val artistVariants = mutableListOf<String>()
         artistVariants.add(track.artists.map { it.name }.joinToString(", "))
         track.artists.forEach { a -> artistVariants.add(a.name) }
-        if (track.artists.size > 1) {
-            artistVariants.add(track.artists.reversed().map { it.name }.joinToString(", "))
+        track.sourceArtistNames?.split(",")?.forEach { name ->
+            val trimmed = name.trim()
+            if (trimmed.isNotEmpty()) artistVariants.add(trimmed)
         }
+        artistVariants.add(
+            track.artists.map { it.name }.reversed().joinToString(", "),
+        )
+        val artists = artistVariants.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (artists.isEmpty()) return@withContext null
 
         var plainFallback: Lyrics? = null
-        for (a in artistVariants.distinct()) {
-            val url = buildString {
-                append("https://lrclib.net/api/get?")
-                append("artist_name=").append(a.encode())
-                append("&track_name=").append(title.encode())
-                if (duration > 0) {
-                    append("&duration=").append(duration)
+        var syncedFallback: Lyrics? = null
+        for (a in artists) {
+            for (title in titles) {
+                val url = buildString {
+                    append("https://lrclib.net/api/get?")
+                    append("artist_name=").append(a.encode())
+                    append("&track_name=").append(title.encode())
+                    if (duration > 0) {
+                        append("&duration=").append(duration)
+                    }
                 }
+                val text = get(url) ?: continue
+                val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                val candidate = parseLrclibEntry(json, track) ?: continue
+                if (candidate.wordSynced) return@withContext candidate
+                if (candidate.synced && candidate.lines.isNotEmpty()) {
+                    if (syncedFallback == null) syncedFallback = candidate
+                    continue
+                }
+                if (plainFallback == null) plainFallback = candidate
             }
-            val text = get(url) ?: continue
-            val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
-            val candidate = parseLrclibEntry(json, track) ?: continue
-            if (candidate.synced && candidate.lines.isNotEmpty()) return@withContext candidate
-            if (plainFallback == null) plainFallback = candidate
         }
 
-        // Точный запрос не нашёл synced (или вовсе ничего) — пробуем поиск
-        // LRCLIB и выбираем наиболее близкий по длительности вариант.
+        // Точный запрос не нашёл пословную синхронизацию — пробуем поиск LRCLIB.
         val fromSearch = searchLrclib(track)
         if (fromSearch != null) {
-            if (fromSearch.synced && fromSearch.lines.isNotEmpty()) return@withContext fromSearch
+            if (fromSearch.wordSynced) return@withContext fromSearch
+            if (syncedFallback == null && fromSearch.synced && fromSearch.lines.isNotEmpty()) {
+                syncedFallback = fromSearch
+            }
             if (plainFallback == null) plainFallback = fromSearch
         }
-        return@withContext plainFallback
+        return@withContext syncedFallback ?: plainFallback
     }
 
     private fun parseLrclibEntry(json: JSONObject, track: Track): Lyrics? {
+        // Сначала пословно-синхронизированный файл (YAML), если LRCLIB его отдал.
+        val lyricsFile = json.optString("lyricsfile").ifBlank { null }?.sanitized()
+        if (!lyricsFile.isNullOrBlank()) {
+            Lyrics.parseLyricsFile(lyricsFile, track.id, source = "lrclib")?.let { parsed ->
+                if (parsed.synced && parsed.lines.isNotEmpty()) return parsed
+            }
+        }
         val synced = json.optString("syncedLyrics").ifBlank { null }?.sanitized()
         val plain = json.optString("plainLyrics").ifBlank { synced }?.sanitized()
         if (synced.isNullOrBlank() && plain.isNullOrBlank()) return null
@@ -238,41 +450,88 @@ class LyricsRepository(
     }
 
     private suspend fun searchLrclib(track: Track): Lyrics? = withContext(Dispatchers.IO) {
-        val artist = track.artists.firstOrNull()?.name ?: return@withContext null
-        val url = buildString {
-            append("https://lrclib.net/api/search?")
-            append("track_name=").append(track.title.encode())
-            append("&artist_name=").append(artist.encode())
-        }
-        val body = get(url) ?: return@withContext null
-        val array = runCatching { JSONArray(body) }.getOrNull() ?: return@withContext null
+        val title = track.title.trim().ifEmpty { track.sourceTitle?.trim().orEmpty() }
+        if (title.isEmpty()) return@withContext null
+        val artist = track.artists.firstOrNull()?.name?.trim().orEmpty()
 
-        data class Candidate(val json: JSONObject, val hasSynced: Boolean, val diffMs: Long)
+        data class Candidate(
+            val json: JSONObject,
+            val hasSynced: Boolean,
+            val hasWords: Boolean,
+            val diffMs: Long,
+        )
 
-        val candidates = mutableListOf<Candidate>()
-        for (i in 0 until array.length()) {
-            val json = array.optJSONObject(i) ?: continue
-            val synced = json.optString("syncedLyrics").ifBlank { null }?.sanitized()
-            val plain = json.optString("plainLyrics").ifBlank { synced }?.sanitized()
-            if (synced.isNullOrBlank() && plain.isNullOrBlank()) continue
-            val durationSec = json.optLong("duration", 0L)
-            val diff = if (track.durationMs > 0 && durationSec > 0) {
-                abs(durationSec * 1000L - track.durationMs)
-            } else {
-                Long.MAX_VALUE
+        suspend fun query(includeArtist: Boolean): List<Candidate>? {
+            val url = buildString {
+                append("https://lrclib.net/api/search?")
+                append("track_name=").append(title.encode())
+                if (includeArtist && artist.isNotEmpty()) {
+                    append("&artist_name=").append(artist.encode())
+                }
             }
-            candidates += Candidate(json, !synced.isNullOrBlank(), diff)
+            val body = get(url) ?: return null
+            val array = runCatching { JSONArray(body) }.getOrNull() ?: return null
+            val result = ArrayList<Candidate>()
+            for (i in 0 until array.length()) {
+                val json = array.optJSONObject(i) ?: continue
+                // Название должно совпадать с искомым (без учёта регистра, знаков,
+                // «(feat. …)», «[Remastered]» и т. п.). Иначе поиск только по
+                // названию «Amore» цепляет чужие песни «Amore, amore, amore…».
+                if (!titleMatches(title, json.optString("trackName"))) continue
+                // При поиске без исполнителя (он мог быть записан иначе) исполнитель
+                // проверяется вручную — в том числе в транслитерации.
+                if (!includeArtist && artist.isNotEmpty() &&
+                    !artistMatches(artist, json.optString("artistName"))
+                ) {
+                    continue
+                }
+                val synced = json.optString("syncedLyrics").ifBlank { null }?.sanitized()
+                val plain = json.optString("plainLyrics").ifBlank { synced }?.sanitized()
+                val file = json.optString("lyricsfile").ifBlank { null }
+                if (synced.isNullOrBlank() && plain.isNullOrBlank() && file.isNullOrBlank()) continue
+                val durationSec = json.optLong("duration", 0L)
+                val diff = if (track.durationMs > 0 && durationSec > 0) {
+                    abs(durationSec * 1000L - track.durationMs)
+                } else {
+                    Long.MAX_VALUE
+                }
+                result += Candidate(
+                    json = json,
+                    hasSynced = !synced.isNullOrBlank() || !file.isNullOrBlank(),
+                    hasWords = json.optBoolean("hasWordSync", false) && !file.isNullOrBlank(),
+                    diffMs = diff,
+                )
+            }
+            return result
         }
-        if (candidates.isEmpty()) return@withContext null
 
-        // Синхронизированный вариант берём только при приемлемом совпадении
-        // длительности (±10 с), иначе легко получить текст другой версии.
-        val withinDuration = candidates.filter { it.diffMs == Long.MAX_VALUE || it.diffMs <= 10_000L }
-        val bestSynced = withinDuration.filter { it.hasSynced }.minByOrNull { it.diffMs }
-        val bestAny = bestSynced
-            ?: withinDuration.minByOrNull { it.diffMs }
-            ?: candidates.minByOrNull { it.diffMs }
-        parseLrclibEntry(bestAny?.json ?: return@withContext null, track)
+        // Синхронизированный (тем более пословный) вариант берём только при приемлемом
+        // совпадении длительности (±8 с), иначе легко получить текст другой версии
+        // или другой песни с тем же названием («Amore» и т. п.).
+        fun pick(candidates: List<Candidate>): Lyrics? {
+            if (candidates.isEmpty()) return null
+            val within = if (track.durationMs > 0) {
+                candidates.filter { it.diffMs != Long.MAX_VALUE && it.diffMs <= 8_000L }
+            } else {
+                candidates
+            }
+            if (within.isEmpty()) return null
+            val bestWords = within.filter { it.hasWords }.minByOrNull { it.diffMs }
+            val bestSynced = within.filter { it.hasSynced }.minByOrNull { it.diffMs }
+            val bestAny = within.minByOrNull { it.diffMs }
+            val chosen = bestWords ?: bestSynced ?: bestAny ?: return null
+            return parseLrclibEntry(chosen.json, track)
+        }
+
+        val exact = query(includeArtist = true)?.let { pick(it) }
+        if (exact?.wordSynced == true) return@withContext exact
+        // Исполнитель в LRCLIB может быть записан иначе (транслитерация и т. п.),
+        // поэтому пробуем ещё и поиск только по названию — с той же проверкой длительности.
+        val byTitle = query(includeArtist = false)?.let { pick(it) }
+        if (byTitle?.wordSynced == true) return@withContext byTitle
+        val synced = listOfNotNull(exact, byTitle).firstOrNull { it.synced && it.lines.isNotEmpty() }
+        if (synced != null) return@withContext synced
+        return@withContext byTitle ?: exact
     }
 
     private suspend fun fromGenius(track: Track): Lyrics? = withContext(Dispatchers.IO) {
@@ -306,4 +565,84 @@ class LyricsRepository(
 
     private fun String.encode(): String =
         java.net.URLEncoder.encode(this, "UTF-8")
+
+    // ── Сверка кандидатов LRCLIB ──────────────────────────────────────
+
+    /** Слова в нижнем регистре, «ё»→«е», любые знаки — границы слов. */
+    private fun String.normalizedWords(): String {
+        val out = StringBuilder(length)
+        var needSpace = false
+        for (raw in this) {
+            val ch = if (raw == 'ё' || raw == 'Ё') 'е' else raw
+            if (ch.isLetterOrDigit()) {
+                if (needSpace && out.isNotEmpty()) out.append(' ')
+                out.append(ch.lowercaseChar())
+                needSpace = false
+            } else {
+                needSpace = true
+            }
+        }
+        return out.toString()
+    }
+
+    /** Кириллица → латиница (простая транслитерация для сверки имён). */
+    private fun String.latinized(): String {
+        val out = StringBuilder(length * 2)
+        for (raw in this) {
+            val add = when (raw.lowercaseChar()) {
+                'а' -> "a"; 'б' -> "b"; 'в' -> "v"; 'г' -> "g"; 'д' -> "d"
+                'е', 'ё' -> "e"; 'ж' -> "zh"; 'з' -> "z"; 'и' -> "i"; 'й' -> "y"
+                'к' -> "k"; 'л' -> "l"; 'м' -> "m"; 'н' -> "n"; 'о' -> "o"
+                'п' -> "p"; 'р' -> "r"; 'с' -> "s"; 'т' -> "t"; 'у' -> "u"
+                'ф' -> "f"; 'х' -> "kh"; 'ц' -> "ts"; 'ч' -> "ch"; 'ш' -> "sh"
+                'щ' -> "shch"; 'ъ' -> ""; 'ы' -> "y"; 'ь' -> ""; 'э' -> "e"
+                'ю' -> "yu"; 'я' -> "ya"; 'і' -> "i"; 'ї' -> "yi"; 'є' -> "ye"
+                'ґ' -> "g"
+                else -> raw.lowercaseChar().toString()
+            }
+            out.append(add)
+        }
+        return out.toString().normalizedWords()
+    }
+
+    /** Транслитерация с унификацией частых вариантов (y/j→i, w→v, ph→f, ck→k). */
+    private fun String.looseLatin(): String = latinized()
+        .replace('y', 'i')
+        .replace('j', 'i')
+        .replace('w', 'v')
+        .replace("ph", "f")
+        .replace("ck", "k")
+        .replace("q", "k")
+        .replace("x", "ks")
+
+    private fun artistMatches(queryArtist: String, candidateArtist: String): Boolean {
+        if (queryArtist.isBlank() || candidateArtist.isBlank()) return false
+        val keyPairs = listOf(
+            queryArtist.normalizedWords() to candidateArtist.normalizedWords(),
+            queryArtist.looseLatin() to candidateArtist.looseLatin(),
+            queryArtist.looseLatin().replace(" ", "") to candidateArtist.looseLatin().replace(" ", ""),
+        )
+        for ((q, c) in keyPairs) {
+            if (q.isNotEmpty() && c.isNotEmpty() && (c.contains(q) || q.contains(c))) return true
+        }
+        return false
+    }
+
+    private val BRACKETS_REGEX = Regex("\\([^)]*\\)|\\[[^\\]]*]")
+    private val FEAT_REGEX = Regex("(?i)\\s+(feat\\.?|ft\\.?|при уч\\.?)\\s+.*$")
+    private val VERSION_TAIL_REGEX =
+        Regex("(?i)\\s+[-–—]\\s+[^-–—]*(remaster\\w*|version|edit|mix|mono|stereo|live|acoustic|single|radio|original|deluxe|bonus)[^-–—]*$")
+
+    /** Ключ названия: без регистра, знаков, скобок, «feat.» и хвостов «- Remastered». */
+    private fun titleKey(title: String): String = title
+        .replace(BRACKETS_REGEX, " ")
+        .replace(FEAT_REGEX, " ")
+        .replace(VERSION_TAIL_REGEX, " ")
+        .normalizedWords()
+
+    /** Название кандидата должно совпадать с искомым, а не просто содержать его. */
+    private fun titleMatches(queryTitle: String, candidateTitle: String): Boolean {
+        val q = titleKey(queryTitle)
+        return q.isNotEmpty() && q == titleKey(candidateTitle)
+    }
 }

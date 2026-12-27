@@ -1,15 +1,23 @@
 package com.ymusicfree.ui.components
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -60,9 +68,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,8 +86,11 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -140,6 +154,14 @@ fun FullscreenPlayer(
         }
     }
 
+    val interaction = remember { MutableInteractionSource() }
+    // Свайп вниз сворачивает плеер: карточка следует за пальцем, при
+    // достаточном смещении/скорости закрывается, иначе плавно возвращается.
+    val dragOffset = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val dismissThreshold = with(density) { 96.dp.toPx() }
+
     // Плеер и экран текста лежат на тёмном размытом фоне обложки, поэтому
     // внутри всегда используем тёмную палитру — иначе в светлой теме белый
     // текст и иконки становятся нечитаемыми.
@@ -147,11 +169,33 @@ fun FullscreenPlayer(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .graphicsLayer { translationY = dragOffset.value }
             .background(MaterialTheme.colorScheme.surface)
-            .clickable {
-                // Клик по фону сворачивает полноэкранный плеер.
+            // Без серой ряби при нажатии в любом месте плеера; клик по фону
+            // по-прежнему сворачивает полноэкранный плеер.
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+            ) {
                 viewModel.closeFullscreen()
-            },
+            }
+            .draggable(
+                orientation = Orientation.Vertical,
+                state = rememberDraggableState { delta ->
+                    val next = (dragOffset.value + delta).coerceAtLeast(0f)
+                    scope.launch { dragOffset.snapTo(next) }
+                },
+                onDragStopped = { velocity ->
+                    if (dragOffset.value > dismissThreshold || velocity > 1400f) {
+                        onClose()
+                    } else {
+                        dragOffset.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                        )
+                    }
+                },
+            ),
     ) {
         BlurredCoverBackground(
             track = track,
@@ -159,7 +203,29 @@ fun FullscreenPlayer(
             fallback = settings.fullscreenBgFallback,
         )
 
-        if (showLyricsFull) {
+        // Экран текста плавно появляется и исчезает (лёгкое масштабирование
+        // и растворение), а не переключается мгновенно.
+        AnimatedContent(
+            targetState = showLyricsFull,
+            transitionSpec = {
+                (
+                    fadeIn(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)) +
+                        scaleIn(
+                            initialScale = 0.94f,
+                            animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                        )
+                    ).togetherWith(
+                    fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                        scaleOut(
+                            targetScale = 1.04f,
+                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                        ),
+                )
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "lyricsFullscreen",
+        ) { lyricsVisible ->
+        if (lyricsVisible) {
             // Текст занимает весь экран поверх размытой обложки: без чёрной
             // панели, без обложки, названия и исполнителя.
             LyricsFullScreen(
@@ -170,6 +236,8 @@ fun FullscreenPlayer(
                 onSeekTo = { viewModel.seekTo(it) },
                 showSource = settings.showLyricsSource,
                 scrollResetDelayMs = settings.lyricsScrollResetMs.toLong(),
+                // Для пословной подсветки позиция нужна чаще, чем тик positionMs.
+                positionProvider = { viewModel.currentPositionNow() },
             )
         } else {
             Column(
@@ -395,18 +463,28 @@ fun FullscreenPlayer(
                                 // Превью текста трека в проигрывателе (вне режима лирики).
                                 // Показываем несколько строк под названием, когда включено
                                 // в настройках. Элементы интерфейса выше, обложка — больше.
-                                if (showLyricsPreview) {
-                                    Spacer(Modifier.height(8.dp))
-                                    val activeLine = lyrics?.activeLine(position) ?: -1
-                                    LyricsBlock(
-                                        lyrics = lyrics,
-                                        activeLine = activeLine,
-                                        lyricsLoading = lyricsLoading,
-                                        showSource = settings.showLyricsSource,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(72.dp),
-                                    )
+                                // Превью текста плавно проявляется и исчезает
+                                // вместе с появлением/сменой текста трека.
+                                AnimatedVisibility(
+                                    visible = showLyricsPreview,
+                                    enter = fadeIn(
+                                        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                                    ),
+                                    exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Spacer(Modifier.height(8.dp))
+                                        val activeLine = lyrics?.activeLine(position) ?: -1
+                                        LyricsBlock(
+                                            lyrics = lyrics,
+                                            activeLine = activeLine,
+                                            lyricsLoading = lyricsLoading,
+                                            showSource = settings.showLyricsSource,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(72.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -534,6 +612,7 @@ fun FullscreenPlayer(
                     }
                 }
             }
+        }
         }
     }
     }
@@ -737,6 +816,8 @@ fun LyricsFullScreen(
     onSeekTo: (Long) -> Unit,
     showSource: Boolean = true,
     scrollResetDelayMs: Long = 3000L,
+    /** Свежая позиция плеера для пословной подсветки (по умолчанию — positionMs). */
+    positionProvider: () -> Long = { positionMs },
 ) {
     // Съедаем клики по пустому месту, чтобы они не закрывали плеер.
     val interaction = remember { MutableInteractionSource() }
@@ -751,33 +832,58 @@ fun LyricsFullScreen(
                 onClick = {},
             ),
     ) {
-        when {
-            lyrics == null && lyricsLoading -> {
-                CircularProgressIndicator(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(32.dp),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    strokeWidth = 3.dp,
+        // Текст появляется и исчезает плавно: при загрузке, смене трека и
+        // переключении между построчным и пословным режимом — с растворением.
+        val contentKey = when {
+            lyrics == null && lyricsLoading -> "loading"
+            lyrics == null -> "empty"
+            lyrics.synced && lyrics.lines.isNotEmpty() -> "synced:${lyrics.trackId}"
+            else -> "plain:${lyrics.trackId}"
+        }
+        AnimatedContent(
+            targetState = contentKey,
+            transitionSpec = {
+                fadeIn(
+                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                ).togetherWith(
+                    fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)),
                 )
-            }
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "lyricsContent",
+        ) { key ->
+            when {
+                key == "loading" -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(32.dp),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            strokeWidth = 3.dp,
+                        )
+                    }
+                }
 
-            lyrics == null -> {
-                // Пусто: экран закроется автоматически, когда загрузка закончится.
-            }
+                key == "empty" -> {
+                    // Пусто: экран закроется автоматически, когда загрузка закончится.
+                    Box(modifier = Modifier.fillMaxSize())
+                }
 
-            lyrics.synced && lyrics.lines.isNotEmpty() -> {
-                SyncedLyricsFullScreen(
-                    lyrics = lyrics,
-                    positionMs = positionMs,
-                    onSeekTo = onSeekTo,
-                    showSource = showSource,
-                    scrollResetDelayMs = scrollResetDelayMs,
-                )
-            }
+                key.startsWith("synced") && lyrics != null -> {
+                    SyncedLyricsFullScreen(
+                        lyrics = lyrics,
+                        positionMs = positionMs,
+                        onSeekTo = onSeekTo,
+                        showSource = showSource,
+                        scrollResetDelayMs = scrollResetDelayMs,
+                        positionProvider = positionProvider,
+                    )
+                }
 
-            else -> {
-                PlainLyricsFullScreen(lyrics = lyrics, showSource = showSource)
+                lyrics != null -> {
+                    PlainLyricsFullScreen(lyrics = lyrics, showSource = showSource)
+                }
+
+                else -> Box(modifier = Modifier.fillMaxSize())
             }
         }
 
@@ -801,6 +907,11 @@ fun LyricsFullScreen(
 private val LyricsFontSize = 26.sp
 private val LyricsLineHeight = 34.sp
 
+/** Длительность плавного «загорания» слова в пословной синхронизации. */
+private const val WordFadeMs = 360f
+/** Прозрачность ещё не спетого слова относительно уже прозвучавшего. */
+private const val WordDimAlpha = 0.42f
+
 @Composable
 private fun SyncedLyricsFullScreen(
     lyrics: Lyrics,
@@ -808,8 +919,23 @@ private fun SyncedLyricsFullScreen(
     onSeekTo: (Long) -> Unit,
     showSource: Boolean = true,
     scrollResetDelayMs: Long = 3000L,
+    positionProvider: () -> Long = { positionMs },
 ) {
     val active = remember(lyrics, positionMs) { lyrics.activeLine(positionMs) }
+    // Быстрая позиция для пословной подсветки: обновляется 20 раз в секунду,
+    // пока открыт текст с пословной синхронизацией. Читается только внутри
+    // активной строки, поэтому остальные строки не перерисовываются.
+    val wordPosition by produceState(
+        initialValue = positionMs,
+        lyrics.trackId,
+        lyrics.wordSynced,
+    ) {
+        if (!lyrics.wordSynced) return@produceState
+        while (true) {
+            value = positionProvider()
+            delay(50L)
+        }
+    }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val listState = rememberLazyListState()
         val density = LocalDensity.current
@@ -914,20 +1040,54 @@ private fun SyncedLyricsFullScreen(
                 // fontSize/weight, слова при анимации переносятся по-другому,
                 // а высота строки скачет — переключение выглядит дёргано.
                 // Активную строку выделяем только плавной прозрачностью.
-                Text(
-                    text = line.text,
-                    color = lineColor,
-                    fontSize = LyricsFontSize,
-                    lineHeight = LyricsLineHeight,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                    style = baseStyle,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .graphicsLayer { this.alpha = alpha }
-                        .clickable { onSeekTo(line.timeMs) }
-                        .padding(vertical = 4.dp),
-                )
+                val lineModifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { this.alpha = alpha }
+                    // Без серой ряби при нажатии на строку текста.
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { onSeekTo(line.timeMs) }
+                    .padding(vertical = 4.dp)
+                if (isActive && line.words.isNotEmpty()) {
+                    // Пословная синхронизация: прозвучавшие слова — яркие,
+                    // ещё не спетые — приглушённые. Каждое слово плавно
+                    // «загорается» до белого за WordFadeMs от своей метки
+                    // времени, а не переключается скачком.
+                    val now = wordPosition
+                    val highlighted = buildAnnotatedString {
+                        line.words.forEach { word ->
+                            val elapsed = (now - word.startMs).toFloat()
+                            val progress = (elapsed / WordFadeMs).coerceIn(0f, 1f)
+                            val eased = FastOutSlowInEasing.transform(progress)
+                            val alpha = WordDimAlpha + (1f - WordDimAlpha) * eased
+                            withStyle(SpanStyle(color = lineColor.copy(alpha = alpha))) {
+                                append(word.text)
+                            }
+                        }
+                    }
+                    Text(
+                        text = highlighted,
+                        color = lineColor,
+                        fontSize = LyricsFontSize,
+                        lineHeight = LyricsLineHeight,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        style = baseStyle,
+                        modifier = lineModifier,
+                    )
+                } else {
+                    Text(
+                        text = line.text,
+                        color = lineColor,
+                        fontSize = LyricsFontSize,
+                        lineHeight = LyricsLineHeight,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        style = baseStyle,
+                        modifier = lineModifier,
+                    )
+                }
             }
             if (showSource) {
                 item(key = "lyrics_source") {

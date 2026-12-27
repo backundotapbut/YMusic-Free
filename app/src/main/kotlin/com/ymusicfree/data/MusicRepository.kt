@@ -2802,6 +2802,12 @@ class MusicRepository(
 
     // ── Тексты песен ───────────────────────────────────────────────────
 
+    /**
+     * Текущая позиция плеера без ожидания очередного тика `positionMs` (он
+     * обновляется раз в ~350 мс). Нужна для плавной пословной подсветки текста.
+     */
+    fun currentPlayerPositionMs(): Long = runCatching { player.currentPosition.coerceAtLeast(0) }.getOrDefault(0L)
+
     fun loadLyrics(track: Track) {
         scope.launch {
             val current = settings.current()
@@ -2821,6 +2827,12 @@ class MusicRepository(
                 // Пока читали кэш/ходили в сеть, пользователь мог переключить
                 // трек — тогда результат для старого трека показывать нельзя.
                 fun stillCurrent(): Boolean = _currentTrack.value?.id == track.id
+                // Старый кэш LRCLIB с построчной синхронизацией пробуем улучшить до
+                // пословной: она появилась позже, а кэш хранится вечно.
+                val canUpgradeToWords = cached != null &&
+                    cached.source == "lrclib" &&
+                    cached.synced &&
+                    !cached.wordSynced
                 if (cacheUsable && cached != null) {
                     if (!stillCurrent()) return@launch
                     _lyrics.value = if (!current.syncLyrics) {
@@ -2829,10 +2841,13 @@ class MusicRepository(
                         cached
                     }
                     _lyricsLoading.value = false
-                    // Синхронизированный кэш окончательный. А вот обычный текст
-                    // (например, старый LRCLIB без меток) пробуем улучшить до
-                    // синхронизированного из другого источника, если есть сеть.
-                    if (cached.synced || _isOffline.value || !current.syncLyrics) return@launch
+                    // Синхронизированный кэш окончательный (кроме случая выше, когда
+                    // ищем пословную версию). А вот обычный текст (например, старый
+                    // LRCLIB без меток) пробуем улучшить до синхронизированного из
+                    // другого источника, если есть сеть.
+                    if ((cached.synced && !canUpgradeToWords) || _isOffline.value || !current.syncLyrics) {
+                        return@launch
+                    }
                 }
                 if (_isOffline.value) return@launch
                 if (!cacheUsable) _lyricsLoading.value = true
@@ -2844,14 +2859,16 @@ class MusicRepository(
                     plain.isNotEmpty() && !plain.equals("null", ignoreCase = true)
                 }
                 if (cleaned != null) {
-                    val shouldReplace = !cacheUsable || cleaned.synced || cached?.synced != true
+                    val hasBetterSync = cleaned.synced && cached?.synced != true
+                    val hasWordsUpgrade = cleaned.wordSynced && cached?.wordSynced != true
+                    val shouldReplace = !cacheUsable || hasBetterSync || hasWordsUpgrade
                     if (shouldReplace) {
                         // Сохраняем в кэш.
                         scope.launch { runCatching { lyricsCache.put(cleaned) } }
                     }
                     // Не перетираем уже показанный синхронизированный текст
                     // обычным, если синхронизации нет.
-                    if ((cleaned.synced || !cacheUsable) && stillCurrent()) {
+                    if ((hasBetterSync || hasWordsUpgrade || !cacheUsable) && stillCurrent()) {
                         _lyrics.value = if (!current.syncLyrics) {
                             cleaned.copy(synced = false, lines = emptyList())
                         } else {

@@ -30,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
@@ -39,9 +40,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,6 +71,7 @@ import kotlinx.coroutines.flow.collectLatest
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ymusicfree.data.ReplacementPrioritySetting
+import com.ymusicfree.data.SearchMatcher
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueKind
@@ -109,6 +114,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     var newPlaylistName by remember { mutableStateOf("") }
     var deleteConfirmPlaylist by remember { mutableStateOf<Playlist?>(null) }
     var replaceTrackId: String? = null
+    var playlistCoverKind: Long? = null
     val context = LocalContext.current
 
     val audioPicker = rememberLauncherForActivityResult(
@@ -134,9 +140,17 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
         ActivityResultContracts.OpenDocument(),
     ) { uri: android.net.Uri? ->
         uri ?: return@rememberLauncherForActivityResult
-        val id = replaceTrackId ?: return@rememberLauncherForActivityResult
+        val playlistKind = playlistCoverKind
+        val id = replaceTrackId
+        if (playlistKind == null && id == null) return@rememberLauncherForActivityResult
         val cache = File(context.cacheDir, "import").apply { mkdirs() }
-        val target = File(cache, "cover_$id.jpg")
+        val fileName = if (playlistKind != null) {
+            val ext = context.contentResolver.getType(uri)?.substringAfter('/', "jpg") ?: "jpg"
+            "playlist_${playlistKind}_cover.${if (ext == "jpeg") "jpg" else ext}"
+        } else {
+            "cover_$id.jpg"
+        }
+        val target = File(cache, fileName)
         val copied = runCatching {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 target.outputStream().use { output -> input.copyTo(output) }
@@ -144,9 +158,14 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             target
         }.getOrNull()
         if (copied != null) {
-            viewModel.replaceTrackCover(id, copied)
+            if (playlistKind != null) {
+                viewModel.uploadPlaylistCover(playlistKind, copied)
+            } else if (id != null) {
+                viewModel.replaceTrackCover(id, copied)
+            }
         }
         replaceTrackId = null
+        playlistCoverKind = null
     }
 
     LaunchedEffect(Unit) { viewModel.loadPlaylists() }
@@ -185,6 +204,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             showSpoofIndicator = settings.censorshipShowIndicator,
             showAlbum = settings.showAlbumNames,
             searchDebounceMs = settings.playlistSearchDebounceMs,
+            searchUnionSeparators = settings.searchUnionSeparators,
+            searchIntersectionSeparators = settings.searchIntersectionSeparators,
             onDownloadAll = { viewModel.downloadPlaylistAll(tracks) },
             onDeleteDownloads = { viewModel.deletePlaylistDownloads(tracks) },
             onDeleteTrackDownload = { viewModel.deleteDownload(it.id) },
@@ -194,6 +215,15 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             },
             onReplaceCover = { track ->
                 replaceTrackId = track.id
+                playlistCoverKind = null
+                coverPicker.launch(arrayOf("image/*"))
+            },
+            onEditPlaylist = { title, description, isPrivate ->
+                viewModel.updatePlaylistDetails(detail.kind, title, description, isPrivate)
+            },
+            onPickPlaylistCover = {
+                replaceTrackId = null
+                playlistCoverKind = detail.kind
                 coverPicker.launch(arrayOf("image/*"))
             },
             viewModel = viewModel,
@@ -272,6 +302,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                     onPlay = { viewModel.playPlaylist(playlist.kind) },
                     onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
                     onDelete = { deleteConfirmPlaylist = playlist },
+                    onShare = { viewModel.sharePlaylist(playlist) },
+                    onCopyLink = { viewModel.copyPlaylistLink(playlist) },
                 )
             }
             if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
@@ -284,6 +316,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                     onPlay = { viewModel.playPlaylist(playlist.kind) },
                     onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
                     onDelete = { deleteConfirmPlaylist = playlist },
+                    onShare = { viewModel.sharePlaylist(playlist) },
+                    onCopyLink = { viewModel.copyPlaylistLink(playlist) },
                 )
             }
             val hasBottomSection = downloadsPlaylist != null || dislikedPlaylist != null
@@ -299,6 +333,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         onPlay = { viewModel.playPlaylist(playlist.kind) },
                         onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
                         onDelete = { deleteConfirmPlaylist = playlist },
+                        onShare = { viewModel.sharePlaylist(playlist) },
+                        onCopyLink = { viewModel.copyPlaylistLink(playlist) },
                     )
                 }
             }
@@ -310,6 +346,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         onPlay = { viewModel.playPlaylist(playlist.kind) },
                         onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
                         onDelete = { deleteConfirmPlaylist = playlist },
+                        onShare = { viewModel.sharePlaylist(playlist) },
+                        onCopyLink = { viewModel.copyPlaylistLink(playlist) },
                     )
                 }
             }
@@ -388,6 +426,8 @@ private fun PlaylistRow(
     onPlay: () -> Unit,
     onWaveFromPlaylist: () -> Unit,
     onDelete: () -> Unit,
+    onShare: () -> Unit = {},
+    onCopyLink: () -> Unit = {},
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Row(
@@ -451,6 +491,22 @@ private fun PlaylistRow(
                 // Волна строится только по реальному плейлисту: у виртуальных
                 // (лайки/дизлайки/скачанные) нет серверного kind.
                 if (!playlist.isVirtual) {
+                    DropdownMenuItem(
+                        text = { Text("Поделиться") },
+                        leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onShare()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Скопировать ссылку") },
+                        leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onCopyLink()
+                        },
+                    )
                     DropdownMenuItem(
                         text = { Text("Моя волна по плейлисту") },
                         leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
@@ -543,16 +599,25 @@ private fun PlaylistDetail(
     onPlayOriginal: (Track) -> Unit,
     showSpoofIndicator: Boolean,
     searchDebounceMs: Int,
+    searchUnionSeparators: String = SearchMatcher.DEFAULT_UNION_SEPARATORS,
+    searchIntersectionSeparators: String = SearchMatcher.DEFAULT_INTERSECTION_SEPARATORS,
     showAlbum: Boolean = false,
     onDownloadAll: () -> Unit,
     onDeleteDownloads: () -> Unit,
     onDeleteTrackDownload: ((Track) -> Unit)? = null,
     onReplaceAudio: ((Track) -> Unit)? = null,
     onReplaceCover: ((Track) -> Unit)? = null,
+    onEditPlaylist: (String, String, Boolean) -> Unit = { _, _, _ -> },
+    onPickPlaylistCover: () -> Unit = {},
     viewModel: PlayerViewModel,
 ) {
     val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
     var confirmDelete by remember { mutableStateOf(false) }
+    val editable = !playlist.isVirtual && playlist.uid != 0L
+    var editOpen by remember(playlist.kind) { mutableStateOf(false) }
+    var editTitle by remember(playlist.kind) { mutableStateOf("") }
+    var editDescription by remember(playlist.kind) { mutableStateOf("") }
+    var editPrivate by remember(playlist.kind) { mutableStateOf(false) }
     // «Все скачаны» имеет смысл только когда загружен весь плейлист:
     // иначе удаление затронуло бы лишь видимую страницу.
     val allDownloaded = !hasMore && tracks.isNotEmpty() && tracks.all { isDownloaded(it.id) }
@@ -570,21 +635,19 @@ private fun PlaylistDetail(
             localSearchQuery = searchInput
         }
     }
-    val filteredTracks = if (localSearchQuery.isBlank()) {
-        emptyList()
-    } else {
-        val q = localSearchQuery.lowercase()
-        val filtered = playlistAllTracks.filter { track ->
-            val matches = track.title.lowercase().contains(q) ||
-                track.artists.joinToString(" ", transform = { it.name.lowercase() }).contains(q) ||
-                track.albums.firstOrNull()?.title?.lowercase()?.contains(q) == true
-            if (matches) {
-                Log.d("PlaylistSearch", "  MATCH: id=${track.id} title='${track.title}' artists='${track.artists.joinToString { it.name }}'")
-            }
-            matches
+    val parsedSearch = remember(localSearchQuery, searchUnionSeparators, searchIntersectionSeparators) {
+        SearchMatcher.parse(localSearchQuery, searchUnionSeparators, searchIntersectionSeparators)
+    }
+    val filteredTracks = remember(playlistAllTracks, parsedSearch) {
+        if (localSearchQuery.isBlank() || parsedSearch.isEmpty) {
+            emptyList()
+        } else {
+            // Ищем по названию, исполнителям и альбомам — и подменённым, и исходным:
+            // один и тот же трек находится и по оригиналу из Яндекс Музыки, и по подмене.
+            val filtered = playlistAllTracks.filter { track -> SearchMatcher.matches(parsedSearch, track) }
+            Log.d("PlaylistSearch", "search results: ${filtered.size} of ${playlistAllTracks.size}")
+            filtered
         }
-        Log.d("PlaylistSearch", "search results: ${filtered.size} of ${playlistAllTracks.size}")
-        filtered
     }
     val displayedTracks = if (localSearchQuery.isBlank()) tracks else filteredTracks
 
@@ -640,6 +703,72 @@ private fun PlaylistDetail(
         )
     }
 
+    // Диалог редактирования пользовательского плейлиста: название,
+    // описание, приватность и обложка.
+    if (editOpen) {
+        AlertDialog(
+            onDismissRequest = { editOpen = false },
+            title = { Text("Изменить плейлист") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editTitle,
+                        onValueChange = { editTitle = it },
+                        singleLine = true,
+                        label = { Text("Название") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = editDescription,
+                        onValueChange = { editDescription = it },
+                        label = { Text("Описание") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Приватный плейлист", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                "Виден только вам",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = editPrivate,
+                            onCheckedChange = { editPrivate = it },
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            editOpen = false
+                            onPickPlaylistCover()
+                        },
+                    ) {
+                        Text("Сменить обложку")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        editOpen = false
+                        if (editTitle.isNotBlank()) {
+                            onEditPlaylist(editTitle.trim(), editDescription, editPrivate)
+                        }
+                    },
+                ) { Text("Сохранить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editOpen = false }) { Text("Отмена") }
+            },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -691,6 +820,19 @@ private fun PlaylistDetail(
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary,
                     )
+                    // Описание показываем только у пользовательских плейлистов:
+                    // у виртуальных («Мне нравится», дизлайки, история) поле
+                    // description хранит служебную подпись и дублировало подзаголовок.
+                    if (!playlist.isVirtual && !playlist.description.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = playlist.description,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
@@ -710,6 +852,33 @@ private fun PlaylistDetail(
                     primary = false,
                     onClick = onShuffle,
                 )
+                if (!playlist.isVirtual) {
+                    DetailActionButton(
+                        label = "Поделиться",
+                        icon = Icons.Filled.Share,
+                        primary = false,
+                        onClick = { viewModel.sharePlaylist(playlist) },
+                    )
+                    DetailActionButton(
+                        label = "Ссылка",
+                        icon = Icons.Filled.Link,
+                        primary = false,
+                        onClick = { viewModel.copyPlaylistLink(playlist) },
+                    )
+                }
+                if (editable) {
+                    DetailActionButton(
+                        label = "Изменить",
+                        icon = Icons.Filled.Edit,
+                        primary = false,
+                        onClick = {
+                            editTitle = playlist.title
+                            editDescription = playlist.description ?: ""
+                            editPrivate = playlist.visibility == "private"
+                            editOpen = true
+                        },
+                    )
+                }
                 if (allDownloaded) {
                     DetailActionButton(
                         label = "Удалить всё",

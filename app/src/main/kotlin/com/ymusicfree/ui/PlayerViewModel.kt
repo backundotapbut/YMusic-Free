@@ -1,6 +1,10 @@
 package com.ymusicfree.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -18,6 +22,7 @@ import com.ymusicfree.data.MusicRepository
 import com.ymusicfree.data.OfflineBehaviour
 import com.ymusicfree.data.QueueEndBehaviour
 import com.ymusicfree.data.ReplacementPrioritySetting
+import com.ymusicfree.data.SearchMatcher
 import com.ymusicfree.data.SettingsStore
 import com.ymusicfree.data.YandexApi
 import com.ymusicfree.data.TokenStore
@@ -30,6 +35,7 @@ import com.ymusicfree.data.model.HistorySession
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
+import com.ymusicfree.data.model.SearchBundle
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.lyrics.Lyrics
 import com.ymusicfree.offline.DownloadedTrack
@@ -1053,20 +1059,129 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return@launch
         }
         Log.d(TAG, "createPlaylist() uid=$uid")
-        val kind = kotlin.runCatching { container.api.playlistCreate(uid, title) }.getOrNull()
+        val created = kotlin.runCatching { container.api.playlistCreate(uid, title) }.getOrNull()
             ?: run { _banner.value = "не удалось создать плейлист"; Log.d(TAG, "createPlaylist() failed"); return@launch }
-        Log.d(TAG, "createPlaylist() kind=$kind")
-        val newPlaylist = Playlist(
-            kind = kind,
-            uid = uid,
-            title = title,
-            description = "",
-            trackCount = 0,
+        Log.d(TAG, "createPlaylist() kind=${created.kind}")
+        val newPlaylist = created.copy(
+            uid = created.uid.takeIf { it != 0L } ?: uid,
+            title = created.title.ifBlank { title },
+            description = created.description ?: "",
+            visibility = created.visibility ?: "public",
         )
-        val updated = _playlists.value.toMutableList() + newPlaylist
+        val updated = _playlists.value.filterNot { it.kind == newPlaylist.kind } + newPlaylist
         _playlists.value = updated
         container.cache.savePlaylists(updated)
-        _banner.value = "плейлист «$title» создан"
+        _banner.value = "плейлист «${newPlaylist.title}» создан"
+    }
+
+    /** Обновляет плейлист в списке, в открытом экране и в кэше. */
+    private suspend fun applyPlaylistUpdate(updated: Playlist, kind: Long) {
+        val merged = _playlists.value.map { current ->
+            if (current.kind != kind) current else current.copy(
+                title = updated.title.ifBlank { current.title },
+                description = updated.description ?: current.description,
+                trackCount = if (updated.trackCount > 0) updated.trackCount else current.trackCount,
+                revision = if (updated.revision > 0) updated.revision else current.revision,
+                visibility = updated.visibility ?: current.visibility,
+                cover = updated.cover ?: current.cover,
+                ogImage = updated.ogImage ?: current.ogImage,
+                image = updated.image ?: current.image,
+                owner = updated.owner ?: current.owner,
+            )
+        }
+        _playlists.value = merged
+        container.cache.savePlaylists(merged)
+        val opened = _openedPlaylist.value
+        if (opened != null && opened.kind == kind) {
+            _openedPlaylist.value = merged.firstOrNull { it.kind == kind } ?: opened
+        }
+    }
+
+    /**
+     * Меняет название, описание и приватность плейлиста.
+     *
+     * Яндекс принимает их тремя отдельными POST-запросами с параметром
+     * `value` в строке запроса (name, description, visibility).
+     */
+    fun updatePlaylistDetails(
+        kind: Long,
+        title: String,
+        description: String,
+        isPrivate: Boolean,
+    ) = viewModelScope.launch {
+        val uid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return@launch
+        }
+        val current = _openedPlaylist.value?.takeIf { it.kind == kind }
+            ?: _playlists.value.firstOrNull { it.kind == kind }
+        val newTitle = title.trim()
+        var last: Playlist? = null
+        if (newTitle.isNotEmpty() && newTitle != current?.title) {
+            val renamed = runCatching { container.api.playlistRename(uid, kind, newTitle) }.getOrNull()
+            if (renamed == null) {
+                _banner.value = "не удалось переименовать плейлист"
+                return@launch
+            }
+            last = renamed
+        }
+        if (description != (current?.description ?: "")) {
+            val described = runCatching { container.api.playlistSetDescription(uid, kind, description) }.getOrNull()
+            if (described == null) {
+                last?.let { applyPlaylistUpdate(it, kind) }
+                _banner.value = "не удалось изменить описание"
+                return@launch
+            }
+            last = described
+        }
+        val wasPrivate = current?.visibility == "private"
+        if (isPrivate != wasPrivate) {
+            val visible = runCatching { container.api.playlistSetVisibility(uid, kind, isPrivate) }.getOrNull()
+            if (visible == null) {
+                last?.let { applyPlaylistUpdate(it, kind) }
+                _banner.value = "не удалось изменить приватность"
+                return@launch
+            }
+            last = visible
+        }
+        if (last != null) {
+            // Последний ответ содержит уже все изменения.
+            val merged = last.copy(
+                title = newTitle.ifBlank { last.title },
+                description = description,
+                visibility = if (isPrivate) "private" else "public",
+                cover = last.cover ?: current?.cover,
+            )
+            applyPlaylistUpdate(merged, kind)
+            _banner.value = "плейлист обновлён"
+        }
+    }
+
+    /** Загружает новую обложку плейлиста из локального файла. */
+    fun uploadPlaylistCover(kind: Long, source: File) = viewModelScope.launch {
+        val uid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return@launch
+        }
+        val bytes = runCatching { source.readBytes() }.getOrNull() ?: run {
+            _banner.value = "не удалось прочитать изображение"
+            return@launch
+        }
+        val name = source.name.ifBlank { "cover.jpg" }
+        val mime = when (name.substringAfterLast('.', "").lowercase()) {
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            else -> "image/jpeg"
+        }
+        val updated = runCatching {
+            container.api.playlistUploadCover(uid, kind, bytes, name, mime)
+        }.getOrNull()
+        if (updated == null) {
+            _banner.value = "не удалось загрузить обложку"
+            return@launch
+        }
+        applyPlaylistUpdate(updated, kind)
+        _banner.value = "обложка плейлиста обновлена"
     }
 
     /** Удаляет плейлист с окном подтверждения (вызывающий код показывает диалог). */
@@ -1378,13 +1493,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         val coverUri = detail.coverUri ?: all.firstNotNullOfOrNull { it.cover }
         updatePlaylistCover(kind, coverUri)
+        val known = _playlists.value.firstOrNull { it.kind == kind }
         _openedPlaylist.value = Playlist(
             kind = detail.kind,
             uid = detail.uid,
             title = detail.title,
             description = detail.description,
             trackCount = detail.trackCount,
-            owner = detail.owner ?: _openedPlaylist.value?.owner,
+            revision = detail.revision,
+            visibility = known?.visibility,
+            owner = detail.owner ?: _openedPlaylist.value?.owner ?: known?.owner,
             cover = coverUri?.let { Cover(uri = it) },
         )
     }
@@ -1672,6 +1790,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun loadLyrics(track: Track) = music.loadLyrics(track)
 
+    /** Свежая позиция плеера (без ожидания тика positionMs) — для пословной подсветки. */
+    fun currentPositionNow(): Long = music.currentPlayerPositionMs()
+
     // ── Поиск ──────────────────────────────────────────────────────────
 
     fun search(text: String) {
@@ -1684,18 +1805,44 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _searchTotals.value = Triple(0, 0, 0)
             return
         }
+        // Знаки объединения (по умолчанию «/») делят запрос на альтернативы:
+        // «кино / цой» — это два запроса к API, результаты которых объединяются.
+        val syntax = settingsState.value
+        val alternatives = SearchMatcher.rawAlternatives(
+            text,
+            SearchMatcher.separatorChars(syntax.searchUnionSeparators),
+        ).ifEmpty { listOf(text) }
+        val multiple = alternatives.size > 1
         searchJob = viewModelScope.launch {
             _searching.value = true
             delay(300)
-            val result = kotlin.runCatching { container.api.searchBundle(text) }.getOrNull()
-            _searchTracks.value = spoofedAll(result?.tracks ?: emptyList())
-            _searchArtists.value = result?.artists ?: emptyList()
-            _searchAlbums.value = result?.albums ?: emptyList()
-            _searchTotals.value = Triple(
-                result?.tracksTotal ?: 0,
-                result?.artistsTotal ?: 0,
-                result?.albumsTotal ?: 0,
-            )
+            val bundles: List<SearchBundle?> = if (!multiple) {
+                listOf(kotlin.runCatching { container.api.searchBundle(alternatives.first()) }.getOrNull())
+            } else {
+                coroutineScope {
+                    alternatives.map { alternative ->
+                        async {
+                            kotlin.runCatching { container.api.searchBundle(alternative) }.getOrNull()
+                        }
+                    }.map { it.await() }
+                }
+            }
+            val trackList = bundles.flatMap { it?.tracks ?: emptyList() }.distinctBy { it.id }
+            val artistList = bundles.flatMap { it?.artists ?: emptyList() }.distinctBy { it.id }
+            val albumList = bundles.flatMap { it?.albums ?: emptyList() }.distinctBy { it.id }
+            _searchTracks.value = spoofedAll(trackList)
+            _searchArtists.value = artistList
+            _searchAlbums.value = albumList
+            val first = bundles.firstOrNull()
+            _searchTotals.value = if (multiple) {
+                Triple(trackList.size, artistList.size, albumList.size)
+            } else {
+                Triple(
+                    first?.tracksTotal ?: 0,
+                    first?.artistsTotal ?: 0,
+                    first?.albumsTotal ?: 0,
+                )
+            }
             _searching.value = false
         }
     }
@@ -1987,7 +2134,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setWaveSize(percent: Int) = updateSettings {
-        it[androidx.datastore.preferences.core.intPreferencesKey("wave_size")] = percent.coerceIn(50, 200)
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_size")] = percent.coerceIn(30, 300)
     }
 
     // ── Волна: окрашивание (в духе Colorize 2) ─────────────────────────
@@ -2048,6 +2195,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setWaveSmoothing(percent: Int) = updateSettings {
         it[androidx.datastore.preferences.core.intPreferencesKey("wave_smoothing")] = percent.coerceIn(0, 90)
+    }
+
+    /** Усиление скорости движения Vibe-волны, 30..300 % (100 % — штатная). */
+    fun setWaveMotionSpeed(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("wave_motion_speed")] = percent.coerceIn(30, 300)
+    }
+
+    fun setWaveFullBleed(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("wave_full_bleed")] = enabled
+    }
+
+    /** Знаки объединения (ИЛИ) в поисковом запросе, слитно, например «/,|». */
+    fun setSearchUnionSeparators(value: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("search_union_separators")] =
+            SearchMatcher.sanitizeSeparators(value).take(32)
+    }
+
+    /** Дополнительные знаки пересечения (И) в поисковом запросе, слитно. */
+    fun setSearchIntersectionSeparators(value: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("search_intersection_separators")] =
+            SearchMatcher.sanitizeSeparators(value).take(32)
     }
 
     fun setWaveFps(fps: Int) = updateSettings {
@@ -2367,8 +2535,103 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addToQueue(track: Track) = viewModelScope.launch { music.addToQueue(track) }
 
+    // ── Поделиться ссылками ───────────────────────────────────────────
+
+    /** Ссылка на страницу трека в Яндекс Музыке; null для UGC/загруженных. */
+    private fun trackShareUrl(track: Track): String? {
+        if (track.isUgc) return null
+        val id = track.id.takeIf { it.toLongOrNull() != null } ?: return null
+        val albumId = track.albumId
+        return if (albumId != null) {
+            "https://music.yandex.ru/album/$albumId/track/$id"
+        } else {
+            "https://music.yandex.ru/track/$id"
+        }
+    }
+
+    /** Ссылка на страницу исполнителя; null для пользовательских артистов. */
+    private fun artistShareUrl(artistId: Long): String? =
+        if (artistId > 0L) "https://music.yandex.ru/artist/$artistId" else null
+
+    /** Ссылка на playlist; null для виртуальных (лайки/дизлайки/скачанные/история). */
+    private fun playlistShareUrl(playlist: Playlist): String? {
+        if (playlist.isVirtual) return null
+        val login = playlist.owner?.login?.takeIf { it.isNotBlank() }
+        val owner = login ?: playlist.uid.takeIf { it != 0L }?.toString() ?: return null
+        return "https://music.yandex.ru/users/$owner/playlists/${playlist.kind}"
+    }
+
+    private fun shareLink(url: String, subject: String) {
+        val app = getApplication<Application>()
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, subject)
+            putExtra(Intent.EXTRA_TEXT, "$subject\n$url")
+        }
+        val chooser = Intent.createChooser(send, "Поделиться").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { app.startActivity(chooser) }
+            .onFailure { _banner.value = "не удалось открыть меню «Поделиться»" }
+    }
+
+    private fun copyLink(url: String) {
+        val app = getApplication<Application>()
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (clipboard == null) {
+            _banner.value = "буфер обмена недоступен"
+            return
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("Яндекс Музыка", url))
+        _banner.value = "ссылка скопирована"
+    }
+
     fun shareTrack(track: Track) {
-        _banner.value = "Поделиться: ${track.title} — ${track.artistNames}"
+        val url = trackShareUrl(track) ?: run {
+            _banner.value = "загруженными треками нельзя поделиться"
+            return
+        }
+        shareLink(url, "${track.title} — ${track.artistNames}")
+    }
+
+    fun copyTrackLink(track: Track) {
+        val url = trackShareUrl(track) ?: run {
+            _banner.value = "у загруженных треков нет ссылки"
+            return
+        }
+        copyLink(url)
+    }
+
+    fun shareArtist(artistId: Long, name: String) {
+        val url = artistShareUrl(artistId) ?: run {
+            _banner.value = "у этого исполнителя нет ссылки"
+            return
+        }
+        shareLink(url, name)
+    }
+
+    fun copyArtistLink(artistId: Long) {
+        val url = artistShareUrl(artistId) ?: run {
+            _banner.value = "у этого исполнителя нет ссылки"
+            return
+        }
+        copyLink(url)
+    }
+
+    fun sharePlaylist(playlist: Playlist) {
+        val url = playlistShareUrl(playlist) ?: run {
+            _banner.value = "этим плейлистом нельзя поделиться"
+            return
+        }
+        shareLink(url, playlist.title)
+    }
+
+    fun copyPlaylistLink(playlist: Playlist) {
+        val url = playlistShareUrl(playlist) ?: run {
+            _banner.value = "у этого плейлиста нет ссылки"
+            return
+        }
+        copyLink(url)
     }
 
     fun showTrackInfo(track: Track) {

@@ -1,5 +1,10 @@
 package com.ymusicfree.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -35,6 +40,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -92,6 +98,7 @@ fun TrackMenuOverlay(
     onDeleteDownload: () -> Unit,
     onRedownload: (() -> Unit)? = null,
     onShare: () -> Unit,
+    onCopyLink: (() -> Unit)? = null,
     onInfo: () -> Unit,
     onOpenAlbum: (() -> Unit)?,
     onOpenArtist: (Artist) -> Unit,
@@ -104,6 +111,8 @@ fun TrackMenuOverlay(
     /** Переключить персональный запрет подмены для трека. */
     onToggleSpoofDisabled: (() -> Unit)? = null,
     bottomPadding: Dp = 0.dp,
+    /** Видимость для плавного выдвижения/скрытия панели; данные остаются, пока идёт анимация. */
+    visible: Boolean = true,
 ) {
     if (track == null) return
     // Те же иконки сердца, что в полноэкранном плеере и уведомлении:
@@ -115,9 +124,24 @@ fun TrackMenuOverlay(
         if (isDisliked) R.drawable.ic_heart_crossed_filled else R.drawable.ic_heart_crossed_outline,
     )
     OverlayScrim(onDismiss = onDismiss) {
-        Column(
+        // Панель выезжает снизу, как очередь в полноэкранном плеере; затемнение
+        // и размытие фона анимируются на уровне MainActivity.
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            ),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+            ),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
+        ) {
+        Column(
+            modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .padding(bottom = bottomPadding)
@@ -226,11 +250,22 @@ fun TrackMenuOverlay(
                     onClick = onDownload,
                 )
             }
-            MenuAction(
-                icon = Icons.Filled.Share,
-                label = "Поделиться",
-                onClick = onShare,
-            )
+            // У загруженных пользователем (UGC) треков нет каталожной страницы —
+            // делиться ими нельзя.
+            if (!track.isUgc) {
+                MenuAction(
+                    icon = Icons.Filled.Share,
+                    label = "Поделиться",
+                    onClick = onShare,
+                )
+                if (onCopyLink != null) {
+                    MenuAction(
+                        icon = Icons.Filled.Link,
+                        label = "Скопировать ссылку",
+                        onClick = onCopyLink,
+                    )
+                }
+            }
             MenuAction(
                 icon = Icons.Filled.Info,
                 label = "Информация о треке",
@@ -314,6 +349,7 @@ fun TrackMenuOverlay(
                 )
             }
         }
+        }
     }
 }
 
@@ -324,12 +360,26 @@ fun PlaylistPickerOverlay(
     onDismiss: () -> Unit,
     onToggle: (Long) -> Unit,
     bottomPadding: Dp = 0.dp,
+    visible: Boolean = true,
 ) {
     val track = state.track ?: return
     OverlayScrim(onDismiss = onDismiss) {
-        Column(
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            ),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+            ),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .fillMaxWidth(),
+        ) {
+        Column(
+            modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 8.dp)
                 .padding(bottom = bottomPadding)
@@ -421,6 +471,7 @@ fun PlaylistPickerOverlay(
                     }
                 }
             }
+        }
         }
     }
 }

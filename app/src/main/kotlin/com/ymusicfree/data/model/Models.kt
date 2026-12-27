@@ -112,6 +112,11 @@ data class Track(
     val error: String? = null,
     val r128: R128? = null,
     @SerialName("derivedColors") val derivedColors: DerivedColors? = null,
+    // Исходные метаданные до подмены (заполняются FckCensorEngine): нужны, чтобы
+    // поиск в плейлистах находил трек и по оригинальному названию, и по подменённому.
+    val sourceTitle: String? = null,
+    val sourceArtistNames: String? = null,
+    val sourceAlbumTitles: String? = null,
 ) {
     val artistNames: String
         get() = artists.joinToString(", ") { it.name }.ifEmpty { "Неизвестный исполнитель" }
@@ -158,6 +163,8 @@ data class Playlist(
     val description: String? = null,
     val trackCount: Int = 0,
     val revision: Int = 0,
+    /** "public" или "private"; null — неизвестно (старый кэш). */
+    val visibility: String? = null,
     val owner: PlaylistOwner? = null,
     val cover: Cover? = null,
     /** Готовая Open Graph-обложка: есть и у плейлистов с автоматической обложкой. */

@@ -1,8 +1,18 @@
 package com.ymusicfree.ui.components
 
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
 import android.opengl.GLES20
-import android.opengl.GLSurfaceView
+import android.os.Handler
+import android.os.HandlerThread
 import android.util.Log
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,7 +25,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
@@ -27,10 +36,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import javax.microedition.khronos.egl.EGLConfig
-import javax.microedition.khronos.opengles.GL10
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.max
@@ -89,6 +98,12 @@ fun VibeWave(
     fps: Int = 30,
     /** Разрешение квадратного GL-буфера (540, 720 или 1080). */
     resolution: Int = 720,
+    /** Лайкнут ли текущий трек: переключение false→true запускает импульс-реакцию слоёв. */
+    liked: Boolean = false,
+    /** Работает ли реальный Visualizer: при тишине это ноль, а не повод включать псевдо-ритм. */
+    realAudio: Boolean = false,
+    /** Множитель скорости движения волны (0.3..3; 1 — штатная скорость). */
+    motionSpeed: Float = 1f,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -119,31 +134,24 @@ fun VibeWave(
             dynamicEnergy = dynamicEnergy,
             smoothDynamics = smoothDynamics,
             smoothing = smoothing,
+            liked = liked,
+            realAudio = realAudio,
+            motionSpeed = motionSpeed,
         )
     }
 
-    val glView = remember(context, safeResolution) {
-        GLSurfaceView(context).apply {
-            setEGLContextClientVersion(2)
-            setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-            // Квадратный буфер выбранного разрешения — волна рисуется в 1:1,
-            // затем масштабируется под размер карточки через параметр size.
-            holder.setFixedSize(safeResolution, safeResolution)
-            // В Compose обычный SurfaceView прячется за окном: поднимаем
-            // GL-слой над окном, иначе волна выглядит чёрным прямоугольником.
-            setZOrderOnTop(true)
-            setRenderer(renderer)
-            // Рисуем по запросу с выбранной частотой. В CONTINUOUSLY
-            // пропущенные кадры на части драйверов показывают чёрный буфер —
-            // именно это выглядело как частое мерцание.
-            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-            setBackgroundColor(resolvedBackground.toArgb())
-        }
-    }
-
-    // Фон GL-вьюхи и шейдера меняется вместе с темой.
+    // Волна рисуется через TextureView в обычном View-дереве (не SurfaceView
+    // с ZOrderOnTop): так она находится на правильной глубине — интерфейс
+    // поверх неё перекрывает волну, размытие фона (RenderEffect) и
+    // слайд-анимации вкладок применяются к ней как к остальному содержимому.
+    // TextureView не поддерживает background drawable (setBackgroundColor
+    // бросает UnsupportedOperationException) — фон задаёт сам GL-рендерер
+    // через glClearColor в update()/background.
+    val glView = remember(context, safeResolution) { VibeTextureView(context) }
+    // Рендерер один на композицию: переживает пересоздание TextureView и
+    // хранит накопленное состояние волны (время, сглаживание спектра).
     SideEffect {
-        glView.setBackgroundColor(resolvedBackground.toArgb())
+        if (glView.renderer !== renderer) glView.renderer = renderer
     }
 
     LaunchedEffect(glView, active, safeFps) {
@@ -156,9 +164,10 @@ fun VibeWave(
     }
 
     DisposableEffect(lifecycleOwner, glView, active) {
-        // SurfaceView с ZOrderOnTop рисуется поверх всего окна, поэтому на
-        // время полноэкранного плеера/меню его нужно именно скрыть, а не
-        // просто перестать обновлять.
+        // Пока волна неактивна (вход в аккаунт, детали, оценка трека), скрываем
+        // её и останавливаем рендер — не тратим кадры и батарею. Под меню и
+        // полноэкранным плеером волна остаётся активной, чтобы не пропадать
+        // во время анимаций открытия/свайпа/закрытия.
         glView.visibility = if (active) View.VISIBLE else View.GONE
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -195,6 +204,243 @@ fun VibeWave(
     )
 }
 
+/**
+ * GL-поверхность волны внутри обычного View-дерева: TextureView + собственный
+ * EGL-контекст на отдельном рендер-потоке.
+ *
+ * Раньше здесь был GLSurfaceView с `setZOrderOnTop(true)`: отдельный слой окна
+ * рисовался поверх всего Compose-интерфейса, не обрезался и не двигался вместе
+ * со слайд-анимацией вкладок (волна «застревала» и исчезала рывком), не
+ * размывался под меню, а в горизонтальной ориентации перекрывал полэкрана.
+ * TextureView рисуется в обычном порядке глубины: элементы интерфейса поверх
+ * волны перекрывают её, а размытие фона (RenderEffect) и анимации применяются
+ * к ней так же, как к остальному содержимому.
+ */
+private class VibeTextureView(context: Context) :
+    TextureView(context), TextureView.SurfaceTextureListener {
+
+    /** Рендерер задаётся из композиции; все GL-вызовы идут на рендер-потоке. */
+    @Volatile
+    var renderer: VibeRenderer? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            // Поверхность и onResume могли появиться раньше, чем композиция
+            // передала рендерер, — пробуем поднять GL ещё раз.
+            if (value != null && resumed && surfaceTexture != null) {
+                handler?.post { setupGl() }
+            }
+        }
+
+    @Volatile private var surfaceTexture: SurfaceTexture? = null
+    @Volatile private var surfaceWidth = 0
+    @Volatile private var surfaceHeight = 0
+    @Volatile private var resumed = false
+    @Volatile private var eglReady = false
+    @Volatile private var pendingFrame = false
+
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    init {
+        surfaceTextureListener = this
+    }
+
+    // ── Жизненный цикл (аналог GLSurfaceView.onResume/onPause) ──────────
+
+    fun onResume() {
+        if (resumed) return
+        resumed = true
+        if (surfaceTexture == null) return
+        startThreadIfNeeded()
+        handler?.post { setupGl() }
+    }
+
+    fun onPause() {
+        if (!resumed) return
+        resumed = false
+        handler?.post { releaseGl() }
+    }
+
+    /** Просит нарисовать кадр; лишние запросы между кадрами схлопываются. */
+    fun requestRender() {
+        if (!resumed) return
+        val h = handler ?: return
+        if (pendingFrame) return
+        pendingFrame = true
+        if (!h.post(frameRunnable)) pendingFrame = false
+    }
+
+    private val frameRunnable = Runnable {
+        pendingFrame = false
+        drawFrame()
+    }
+
+    // ── TextureView.SurfaceTextureListener ─────────────────────────────
+
+    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+        surfaceTexture = st
+        surfaceWidth = width
+        surfaceHeight = height
+        startThreadIfNeeded()
+        if (resumed) handler?.post { setupGl() }
+    }
+
+    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+        surfaceWidth = width
+        surfaceHeight = height
+        handler?.post {
+            if (eglReady) {
+                renderer?.onSurfaceChanged(width.coerceAtLeast(1), height.coerceAtLeast(1))
+            }
+        }
+    }
+
+    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+        // Сначала дожидаемся освобождения EGL на рендер-потоке и только потом
+        // отдаём SurfaceTexture системе: иначе рендер может успеть нарисовать
+        // кадр в уже освобождённую текстуру.
+        surfaceTexture = null
+        val h = handler
+        if (h != null) {
+            val latch = CountDownLatch(1)
+            val posted = h.post {
+                releaseGl()
+                latch.countDown()
+            }
+            if (posted) runCatching { latch.await(500, TimeUnit.MILLISECONDS) }
+        }
+        stopThread()
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+
+    // ── EGL и рендер-поток ─────────────────────────────────────────────
+
+    private fun startThreadIfNeeded() {
+        if (thread != null) return
+        val ht = HandlerThread("VibeWaveGL")
+        ht.start()
+        thread = ht
+        handler = Handler(ht.looper)
+    }
+
+    private fun stopThread() {
+        handler = null
+        thread?.quitSafely()
+        thread = null
+    }
+
+    /** Вызывается на рендер-потоке. */
+    private fun setupGl() {
+        if (eglReady || !resumed) return
+        val st = surfaceTexture ?: return
+        val target = renderer ?: return
+        var nativeWindow: Surface? = null
+        try {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return
+            val version = IntArray(2)
+            if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+                return
+            }
+            val configAttribs = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, 0,
+                EGL14.EGL_STENCIL_SIZE, 0,
+                // EGL_OPENGL_ES2_BIT (0x0004) — в EGL14 нет именованной константы.
+                EGL14.EGL_RENDERABLE_TYPE, 0x0004,
+                EGL14.EGL_NONE,
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            val configOk = EGL14.eglChooseConfig(
+                eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0,
+            )
+            val config = configs[0]
+            if (!configOk || numConfigs[0] <= 0 || config == null) {
+                releaseGl()
+                return
+            }
+            val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0,
+            )
+            if (eglContext == EGL14.EGL_NO_CONTEXT) {
+                releaseGl()
+                return
+            }
+            nativeWindow = Surface(st)
+            eglSurface = EGL14.eglCreateWindowSurface(
+                eglDisplay, config, nativeWindow, intArrayOf(EGL14.EGL_NONE), 0,
+            )
+            if (eglSurface == EGL14.EGL_NO_SURFACE) {
+                releaseGl()
+                return
+            }
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                releaseGl()
+                return
+            }
+            eglReady = true
+            target.onSurfaceCreated(config)
+            target.onSurfaceChanged(
+                surfaceWidth.coerceAtLeast(1),
+                surfaceHeight.coerceAtLeast(1),
+            )
+        } catch (_: Throwable) {
+            releaseGl()
+        } finally {
+            runCatching { nativeWindow?.release() }
+        }
+    }
+
+    /** Вызывается на рендер-потоке. */
+    private fun drawFrame() {
+        if (!eglReady || !resumed) return
+        val target = renderer ?: return
+        try {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
+            target.onDrawFrame()
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        } catch (_: Throwable) {
+            // Кадр пропущен; следующая попытка — по таймеру.
+        }
+    }
+
+    /** Вызывается на рендер-потоке (или синхронно при разрушении поверхности). */
+    private fun releaseGl() {
+        eglReady = false
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(
+                eglDisplay,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_CONTEXT,
+            )
+            if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, eglSurface)
+            }
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(eglDisplay, eglContext)
+            }
+            EGL14.eglReleaseThread()
+            EGL14.eglTerminate(eglDisplay)
+        }
+        eglSurface = EGL14.EGL_NO_SURFACE
+        eglContext = EGL14.EGL_NO_CONTEXT
+        eglDisplay = EGL14.EGL_NO_DISPLAY
+    }
+}
+
 private const val TAG = "VibeWave"
 
 private const val NOISE_SIZE = 360
@@ -228,7 +474,7 @@ private fun initialShaderColors(): FloatArray {
     return out
 }
 
-private class VibeRenderer : GLSurfaceView.Renderer {
+private class VibeRenderer {
     @Volatile private var playing = false
     @Volatile private var sensitivity = 1f
     @Volatile private var reduceMotion = false
@@ -247,6 +493,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     @Volatile private var dynamicEnergy = true
     @Volatile private var smoothDynamics = false
     @Volatile private var smoothing = 0.2f
+    @Volatile private var motionSpeed = 1f
     @Volatile private var bgR = 0f
     @Volatile private var bgG = 0f
     @Volatile private var bgB = 0f
@@ -258,7 +505,15 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     private val pendingColors = FloatArray(18)
     private val blobParams = FloatArray(12)
     private val react = FloatArray(3)
-    private val releaseMs = floatArrayOf(350f, 500f, 220f)
+    private val reactTarget = FloatArray(3)
+    private val attackMs = floatArrayOf(28f, 60f, 190f)
+    private val releaseMs = floatArrayOf(350f, 500f, 360f)
+    @Volatile private var liked = false
+    @Volatile private var realAudio = false
+    private var lastLiked = false
+    private var likeInitialized = false
+    @Volatile private var likeStartNanos = -1L
+    private var motionDrive = 0f
     private val rotations = floatArrayOf(
         -0.3f, 0.3f, 0.2f,
         -0.3f, -0.3f, -0.2f,
@@ -307,8 +562,13 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         dynamicEnergy: Boolean = true,
         smoothDynamics: Boolean = false,
         smoothing: Float = 0.2f,
+        liked: Boolean = false,
+        realAudio: Boolean = false,
+        motionSpeed: Float = 1f,
     ) {
         this.playing = playing
+        this.realAudio = realAudio
+        this.motionSpeed = motionSpeed.coerceIn(0.25f, 3.5f)
         // Три частотных входа приоритетнее старого массива полос. Массив
         // полос копируется только если частотные входы не переданы (старые
         // вызовы) и только в переиспользуемый буфер.
@@ -332,13 +592,24 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         }
         this.externalEnergy = energy.coerceIn(0f, 1f)
         this.energyStrength = energyStrength.coerceIn(0f, 2f)
-        this.sizeMultiplier = size.coerceIn(0.5f, 2f)
+        this.sizeMultiplier = size.coerceIn(0.3f, 3f)
         this.trackId = trackId
         this.trackRngValue = trackRng(trackId)
         this.intensity = intensity.coerceIn(0f, 2.5f)
         this.dynamicEnergy = dynamicEnergy
         this.smoothDynamics = smoothDynamics
         this.smoothing = smoothing.coerceIn(0f, 0.9f)
+        // Импульс только на само действие «лайк» (false→true), а не на каждом
+        // обновлении состояния; предзаполненный лайк при старте не триггерит.
+        if (!likeInitialized) {
+            likeInitialized = true
+            lastLiked = liked
+        } else if (liked && !lastLiked) {
+            likeStartNanos = System.nanoTime()
+            lastLiked = true
+        } else if (!liked) {
+            lastLiked = false
+        }
     }
 
     fun setBackgroundColor(color: Color) {
@@ -351,7 +622,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         hostScale = scale.coerceIn(0.35f, 1f)
     }
 
-    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+    fun onSurfaceCreated(config: EGLConfig?) {
         releaseGl()
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_CULL_FACE)
@@ -391,14 +662,16 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         lastNanos = 0L
     }
 
-    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+    fun onSurfaceChanged(width: Int, height: Int) {
         surfaceWidth = width.coerceAtLeast(1)
         surfaceHeight = height.coerceAtLeast(1)
-        vScale = (0.62f * hostScale * sizeMultiplier).coerceIn(0.3f, 0.8f)
+        // Шейдер сам вписывает волну по меньшей стороне вьюхи, поэтому
+        // hostScale (соотношение сторон) здесь больше не нужен.
+        vScale = (0.72f * sizeMultiplier).coerceIn(0.18f, 2.2f)
         GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
     }
 
-    override fun onDrawFrame(gl: GL10?) {
+    fun onDrawFrame() {
         val now = System.nanoTime()
         if (lastNanos == 0L) lastNanos = now
         val dtMs = ((now - lastNanos) / 1_000_000.0).toFloat()
@@ -409,7 +682,7 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         if (noiseProgram == 0 || sparkProgram == 0 || compositeProgram == 0) return
         val quadBuffer = quad ?: return
 
-        vScale = (0.62f * hostScale * sizeMultiplier).coerceIn(0.3f, 0.8f)
+        vScale = (0.72f * sizeMultiplier).coerceIn(0.18f, 2.2f)
         val w = surfaceWidth.toFloat()
         val h = surfaceHeight.toFloat()
 
@@ -499,21 +772,36 @@ private class VibeRenderer : GLSurfaceView.Renderer {
     /** Тот же расчёт, что `dt.update(t)` в worker.js. Без аллокаций на кадр. */
     private fun advance(dtMs: Float) {
         val dt = dtMs / 1000f
-        val targetEnergy = if (playing) 0.65f else 0.2f
+        val targets = audioTargetsBuf
+        fillAudioTargets(targets)
+
+        // Скорость движения зависит от реального звука: в спокойных местах
+        // волна «дышит» медленно, на басах и киках ускоряется. В паузе она
+        // продолжает заметно двигаться (базовая скорость 0.16, с учётом
+        // «Скорость движения»), но без буста от энергии трека.
+        // Скорость движения зависит только от баса и середины (кики, бас-лайн):
+        // высокие (хэты, тарелки) скорость не разгоняют, они отвечают за лучи.
+        val driveTarget = if (playing) {
+            (targets[0] * 0.75f + targets[1] * 0.25f).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        motionDrive += (driveTarget - motionDrive) * min(1f, dtMs / 450f)
         val motion = if (reduceMotion) 0.35f else 1f
-        // Энергия трека ускоряет анимацию волны: чем энергетичнее трек, тем быстрее он «дышит».
-        val trackBoost = externalEnergy * energyStrength * 0.35f
-        energy += (targetEnergy * motion + trackBoost - energy) * min(1f, dtMs / 250f)
-        time = (time + energy * dt) % 86400f
+        // Энергия трека лишь слегка ускоряет движение и только при игре.
+        val trackBoost = if (playing) externalEnergy * energyStrength * 0.10f else 0f
+        val baseEnergy = if (playing) 0.12f + 0.78f * motionDrive else 0.16f
+        val targetEnergy = baseEnergy * motion + trackBoost
+        energy += (targetEnergy - energy) * min(1f, dtMs / 320f)
+        // motionSpeed — пользовательское усиление скорости движения (настройка
+        // «Скорость движения»); не влияет на громкость/реакцию слоёв.
+        time = (time + energy * dt * motionSpeed) % 86400f
 
         val target = colorTarget
         val colorK = min(1f, dtMs / 300f)
         for (i in 0 until 18) {
             colorCurrent[i] += (target[i] - colorCurrent[i]) * colorK
         }
-
-        val targets = audioTargetsBuf
-        fillAudioTargets(targets)
 
         // Интенсивность — множитель к штатной реакции (1.3 = 100%).
         val intensityGain = (intensity / 1.3f).coerceIn(0f, 2.5f)
@@ -540,7 +828,9 @@ private class VibeRenderer : GLSurfaceView.Renderer {
             for (i in 0..2) {
                 val next = (targets[i] * gain).coerceIn(0f, 1f)
                 audioRaw[i] = if (next >= audioRaw[i]) {
-                    next
+                    // Плавная атака, особенно для ВЧ (хэты/тарелки): резкие
+                    // скачки high заставляли лучи-искры дёргаться каждый кадр.
+                    audioRaw[i] + (next - audioRaw[i]) * (1f - exp(-dtMs / attackMs[i]))
                 } else {
                     max(next, audioRaw[i] - dtMs / releaseMs[i])
                 }
@@ -548,7 +838,28 @@ private class VibeRenderer : GLSurfaceView.Renderer {
         }
         val ratioTarget = if (playing) 1f else 0f
         audioRatio += (ratioTarget - audioRatio) * min(1f, dtMs / 300f)
-        for (i in 0..2) audio[i] = audioRaw[i] * audioRatio
+        // В композитном шейдере лучи-искры — это внешний слой (vAudio[0]),
+        // поэтому туда идёт high, в средний слой — mid, во внутренний — low.
+        // Раньше low/mid попадали в слой лучей и заставляли их дрожать на басе.
+        audio[0] = audioRaw[2] * audioRatio
+        audio[1] = audioRaw[1] * audioRatio
+        audio[2] = audioRaw[0] * audioRatio
+
+        // Реакция на лайк, как в оригинальном likeAnimation(): слои по очереди
+        // вспыхивают через 0/100/150 мс и гаснут через 850/950/1050 мс.
+        val likeNanos = likeStartNanos
+        if (likeNanos >= 0L) {
+            val elapsedMs = (System.nanoTime() - likeNanos) / 1_000_000f
+            reactTarget[0] = if (elapsedMs < 850f) 0.7f else 0f
+            reactTarget[1] = if (elapsedMs >= 100f && elapsedMs < 950f) 0.7f else 0f
+            reactTarget[2] = if (elapsedMs >= 150f && elapsedMs < 1050f) 0.7f else 0f
+            if (elapsedMs >= 1100f) {
+                likeStartNanos = -1L
+                reactTarget.fill(0f)
+            }
+        }
+        val reactK = 1f - exp(-dtMs / 170f)
+        for (i in 0..2) react[i] += (reactTarget[i] - react[i]) * reactK
 
         for (layer in 0..2) {
             val base = layer * 3
@@ -602,6 +913,16 @@ private class VibeRenderer : GLSurfaceView.Renderer {
                 out[2] = (high * 3.0f).coerceIn(0f, 1f)
                 return
             }
+        }
+
+        // Если реальный Visualizer работает, нулевые/почти нулевые значения —
+        // это настоящая тишина (конец трека, пауза в звуке). Псевдо-ритм в этом
+        // случае включать нельзя, иначе волна «бодро» живёт на почти тишине.
+        if (realAudio) {
+            out[0] = 0f
+            out[1] = 0f
+            out[2] = 0f
+            return
         }
 
         // Нет реальных FFT-данных (Visualizer недоступен — нет RECORD_AUDIO).
@@ -857,7 +1178,10 @@ float snoise3(vec3 v) {
 }
 
 vec2 getEffectUv() {
-  vec2 invScreenScale = 1.0 / (vScreenSize * vScale);
+  // Масштаб считаем по меньшей стороне: волна остаётся круглой и не
+  // растягивается, если вьюха шире или выше квадрата; фон заполняет всё.
+  float minDim = min(vScreenSize.x, vScreenSize.y);
+  float invScreenScale = 1.0 / (minDim * vScale);
   return (textureUv * 2.0 - 1.0) * vScreenSize * invScreenScale;
 }
 
@@ -1019,7 +1343,9 @@ float shapeSpark(float rawSpark) {
 }
 
 vec2 getEffectUv() {
-  vec2 invScreenScale = 1.0 / (vScreenSize * vScale);
+  // Как и в noise-шейдере: пропорции по меньшей стороне, без растяжения.
+  float minDim = min(vScreenSize.x, vScreenSize.y);
+  float invScreenScale = 1.0 / (minDim * vScale);
   return (textureUv * 2.0 - 1.0) * vScreenSize * invScreenScale;
 }
 

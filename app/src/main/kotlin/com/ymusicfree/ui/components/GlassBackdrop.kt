@@ -120,7 +120,13 @@ fun GlassBackdrop(
 fun Modifier.glassBackdropBlur(
     enabled: Boolean,
     radius: Dp = 18.dp,
-): Modifier = if (!enabled) {
+): Modifier = glassBackdropBlur(if (enabled) radius else 0.dp)
+
+/**
+ * То же размытие, но с анимируемым радиусом: пока радиус растёт от 0 до 18 dp,
+ * фон под меню размывается постепенно; при 0 эффект не накладывается вовсе.
+ */
+fun Modifier.glassBackdropBlur(radius: Dp): Modifier = if (radius <= 0.dp) {
     this
 } else {
     graphicsLayer {

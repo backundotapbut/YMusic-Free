@@ -2,6 +2,7 @@ package com.ymusicfree.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -127,100 +129,121 @@ fun HomeScreen(
     val colorOptions = settings.toWaveColorOptions()
     val palette = rememberCoverPaletteForTrack(current, context, colorOptions)
 
+    // Волна занимает всю доступную ширину: по умолчанию ширину экрана минус
+    // поля 16 dp, а с настройкой «Волна без отступов» — от края до края.
+    // Высота подстраивается под ширину, но не раздувается на планшетах и в
+    // горизонтальной ориентации: волна рисуется по меньшей стороне и не
+    // растягивается, а фон заполняет весь прямоугольник.
+    val cfg = LocalConfiguration.current
+    val waveSideInset = if (settings.waveFullBleed) 0 else 32
+    val waveWidthDp = (cfg.screenWidthDp - waveSideInset).coerceAtLeast(240)
+    val waveHeightDp = minOf(waveWidthDp.toFloat(), 520f, cfg.screenHeightDp * 0.7f)
+        .coerceAtLeast(220f)
+    val waveInteraction = remember { MutableInteractionSource() }
+    val itemPadding = Modifier.padding(horizontal = 16.dp)
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = 16.dp),
+            .background(MaterialTheme.colorScheme.background),
         contentPadding = bottomInsetPadding(24.dp),
     ) {
         item {
-            Spacer(Modifier.height(16.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Моя волна",
-                    style = MaterialTheme.typography.displaySmall,
-                    modifier = Modifier.weight(1f),
-                )
-                if (offline) {
-                    Icon(
-                        Icons.Filled.CloudOff,
-                        contentDescription = "нет связи",
-                        tint = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-            Text(
-                text = when {
-                    offline -> "нет связи · ${queueLabel(source)}"
-                    current != null -> "сейчас играет · ${queueLabel(source)}"
-                    else -> "запустите волну, чтобы начать"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(12.dp))
-        }
-
-        error?.let { message ->
-            item {
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier
-                        .padding(vertical = 6.dp)
-                        .clickable { viewModel.clearError() },
-                )
-            }
-        }
-
-        val waveSize = settings.waveSize / 100f
-        val waveHeroSize = (380f * waveSize).coerceAtLeast(300f).coerceAtMost(800f).dp
-
-        item {
-            // Волна — большой фоновый слой. Интерфейс не накладывается поверх неё,
-            // иначе настройки волны и диалог входа перекрываются анимацией.
-            Box(
-                modifier = Modifier.fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
+            // Заголовок, волна и настройки волны — один блок, а волна лежит
+            // его фоном на всю высоту: она может заходить под кнопки настроек
+            // и запуска, и сверху под заголовок, без искусственной рамки.
+            Box(modifier = Modifier.fillMaxWidth()) {
                 HomeWaveView(
                     viewModel = viewModel,
                     playing = isPlaying,
                     colors = palette,
                     energy = current?.energy ?: 0.5f,
                     trackId = current?.id ?: "",
+                    liked = current?.id?.let { it in liked } == true,
                     active = waveVisible,
                     settings = settings,
                     modifier = Modifier
-                        .width(waveHeroSize)
-                        .height(waveHeroSize)
-                        .clickable { onOpenFullscreen() },
+                        .matchParentSize()
+                        .padding(horizontal = if (settings.waveFullBleed) 0.dp else 16.dp),
                 )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Spacer(Modifier.height(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Моя волна",
+                            style = MaterialTheme.typography.displaySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (offline) {
+                            Icon(
+                                Icons.Filled.CloudOff,
+                                contentDescription = "нет связи",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = when {
+                            offline -> "нет связи · ${queueLabel(source)}"
+                            current != null -> "сейчас играет · ${queueLabel(source)}"
+                            else -> "запустите волну, чтобы начать"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    error?.let { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier
+                                .padding(vertical = 6.dp)
+                                .clickable { viewModel.clearError() },
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    // Зона волны: нажатие открывает полноэкранный плеер, без
+                    // серой волны-ряби. Сама волна рисуется фоном под ней.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(waveHeightDp.dp)
+                            .clickable(
+                                interactionSource = waveInteraction,
+                                indication = null,
+                                onClick = { onOpenFullscreen() },
+                            ),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    WaveControls(
+                        mood = settings.waveMood,
+                        diversity = settings.waveDiversity,
+                        language = settings.waveLanguage,
+                        loading = loading,
+                        onMood = viewModel::setWaveMood,
+                        onDiversity = viewModel::setWaveDiversity,
+                        onLanguage = viewModel::setWaveLanguage,
+                        onStartWave = viewModel::playWave,
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
             }
-            Spacer(Modifier.height(16.dp))
         }
 
         item {
-            WaveControls(
-                mood = settings.waveMood,
-                diversity = settings.waveDiversity,
-                language = settings.waveLanguage,
-                loading = loading,
-                onMood = viewModel::setWaveMood,
-                onDiversity = viewModel::setWaveDiversity,
-                onLanguage = viewModel::setWaveLanguage,
-                onStartWave = viewModel::playWave,
-            )
-            Spacer(Modifier.height(16.dp))
-        }
-
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(itemPadding),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     "Сейчас в очереди",
                     style = MaterialTheme.typography.titleLarge,
@@ -242,7 +265,8 @@ fun HomeScreen(
                 Text(
                     "Очередь пуста. Запустите волну кнопкой выше.",
                     color = TextSecondary,
-                    modifier = Modifier.padding(vertical = 12.dp),
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                 )
             }
         } else {
@@ -286,6 +310,7 @@ fun HomeScreen(
                         replaceTrackId = track.id
                         coverPicker.launch(arrayOf("image/*"))
                     },
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 )
                 if (index == queue.lastIndex) {
                     Spacer(Modifier.height(8.dp))
@@ -587,6 +612,7 @@ private fun HomeWaveView(
     colors: List<Color>,
     energy: Float,
     trackId: String,
+    liked: Boolean,
     active: Boolean,
     settings: AppSettings,
     modifier: Modifier = Modifier,
@@ -596,6 +622,7 @@ private fun HomeWaveView(
     val low by viewModel.audioLow.collectAsStateWithLifecycle()
     val mid by viewModel.audioMid.collectAsStateWithLifecycle()
     val high by viewModel.audioHigh.collectAsStateWithLifecycle()
+    val realAudio by viewModel.audioEnergyActive.collectAsStateWithLifecycle()
     VibeWave(
         playing = playing,
         colors = colors,
@@ -604,6 +631,8 @@ private fun HomeWaveView(
         low = low,
         mid = mid,
         high = high,
+        realAudio = realAudio,
+        liked = liked,
         sensitivity = settings.waveSensitivity,
         energy = energy,
         energyStrength = settings.waveEnergy,
@@ -615,6 +644,7 @@ private fun HomeWaveView(
         dynamicEnergy = settings.waveDynamicEnergy,
         smoothDynamics = settings.waveSmoothDynamics,
         smoothing = settings.waveSmoothing / 100f,
+        motionSpeed = settings.waveMotionSpeed / 100f,
         fps = settings.waveFps,
         resolution = settings.waveResolution.toIntOrNull() ?: 720,
         modifier = modifier,

@@ -66,7 +66,7 @@ data class AppSettings(
     val waveColorSource: String = "cover",
     val waveSensitivity: Float = 1.0f,
     val waveEnergy: Float = 1.0f,      // сила реакции на энергию трека (0..2)
-    val waveSize: Float = 100f,        // размер волны в процентах (50..200)
+    val waveSize: Float = 100f,        // размер волны в процентах (30..300)
     val waveStyle: WaveStyle = WaveStyle.BOTH,
     val waveMood: String = "active",
     val waveDiversity: String = "favorite",
@@ -121,6 +121,21 @@ data class AppSettings(
     val waveSmoothDynamics: Boolean = false,
     /** Коэффициент сглаживания 0..90 % (больше — плавнее). */
     val waveSmoothing: Int = 20,
+    /** Множитель скорости движения Vibe-волны, 30..300 % (100 % — штатная скорость). */
+    val waveMotionSpeed: Int = 100,
+    /** Волна на главной во всю ширину экрана: без боковых отступов 16 dp. */
+    val waveFullBleed: Boolean = true,
+    /**
+     * Знаки объединения (ИЛИ) в поисковом запросе, слитно, например "/,|".
+     * По умолчанию "/": запрос «a / b» ищет треки, где есть «a» или «b».
+     * Буквы, цифры и пробелы не допускаются.
+     */
+    val searchUnionSeparators: String = "/",
+    /**
+     * Дополнительные знаки пересечения (И), слитно. По умолчанию пусто:
+     * весь запрос и так работает как пересечение (пробел, запятая, дефис и т. д.).
+     */
+    val searchIntersectionSeparators: String = "",
     /** Частота обновления волны, кадров в секунду (15..60). */
     val waveFps: Int = 30,
     /** Разрешение буфера волны: 540, 720 или 1080. */
@@ -213,6 +228,10 @@ class SettingsStore(private val context: Context) {
         val WAVE_DYNAMIC_ENERGY = booleanPreferencesKey("wave_dynamic_energy")
         val WAVE_SMOOTH_DYNAMICS = booleanPreferencesKey("wave_smooth_dynamics")
         val WAVE_SMOOTHING = intPreferencesKey("wave_smoothing")
+        val WAVE_MOTION_SPEED = intPreferencesKey("wave_motion_speed")
+        val WAVE_FULL_BLEED = booleanPreferencesKey("wave_full_bleed")
+        val SEARCH_UNION_SEPARATORS = stringPreferencesKey("search_union_separators")
+        val SEARCH_INTERSECTION_SEPARATORS = stringPreferencesKey("search_intersection_separators")
         val WAVE_FPS = intPreferencesKey("wave_fps")
         val WAVE_RESOLUTION = stringPreferencesKey("wave_resolution")
         val SPOOF_DISABLED_TRACKS = stringPreferencesKey("spoof_disabled_track_ids")
@@ -255,7 +274,7 @@ class SettingsStore(private val context: Context) {
             waveColorSource = str(Keys.WAVE_COLOR_SOURCE, "cover"),
             waveSensitivity = int(Keys.WAVE_SENSITIVITY, 100) / 100f,
             waveEnergy = int(Keys.WAVE_ENERGY, 100).coerceIn(0, 200) / 100f,
-            waveSize = int(Keys.WAVE_SIZE, 100).coerceIn(50, 200).toFloat(),
+            waveSize = int(Keys.WAVE_SIZE, 100).coerceIn(30, 300).toFloat(),
             waveStyle = runCatching {
                 WaveStyle.valueOf(str(Keys.WAVE_STYLE, "BOTH"))
             }.getOrDefault(WaveStyle.BOTH),
@@ -305,6 +324,14 @@ class SettingsStore(private val context: Context) {
             waveDynamicEnergy = bool(Keys.WAVE_DYNAMIC_ENERGY, true),
             waveSmoothDynamics = bool(Keys.WAVE_SMOOTH_DYNAMICS, false),
             waveSmoothing = int(Keys.WAVE_SMOOTHING, 20).coerceIn(0, 90),
+            waveMotionSpeed = int(Keys.WAVE_MOTION_SPEED, 100).coerceIn(30, 300),
+            waveFullBleed = bool(Keys.WAVE_FULL_BLEED, true),
+            searchUnionSeparators = SearchMatcher.sanitizeSeparators(
+                str(Keys.SEARCH_UNION_SEPARATORS, "/"),
+            ),
+            searchIntersectionSeparators = SearchMatcher.sanitizeSeparators(
+                str(Keys.SEARCH_INTERSECTION_SEPARATORS, ""),
+            ),
             waveFps = int(Keys.WAVE_FPS, 30).coerceIn(15, 60),
             waveResolution = str(Keys.WAVE_RESOLUTION, "720"),
             spoofDisabledTrackIds = str(Keys.SPOOF_DISABLED_TRACKS, "")

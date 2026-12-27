@@ -13,12 +13,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -284,6 +290,25 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val backdropActive = glassEnabled && !fullscreen && !overlayOpen && !showLogin
     SideEffect { glassBackdrop.enabled = backdropActive }
 
+    // Последние данные меню/шторки: нужны, чтобы панели доиграли exit-анимацию,
+    // когда ViewModel уже сбросила menuTrack / playlistPickerState в null.
+    var lastMenuTrack by remember { mutableStateOf<Track?>(null) }
+    LaunchedEffect(menuTrack) {
+        if (menuTrack != null) lastMenuTrack = menuTrack
+    }
+    var lastPickerState by remember { mutableStateOf<PlaylistPickerState?>(null) }
+    LaunchedEffect(playlistPickerState) {
+        if (playlistPickerState.track != null) lastPickerState = playlistPickerState
+    }
+
+    // Постепенное размытие фона под открытым меню/шторкой: радиус плавно
+    // растёт 0 → 18 dp при открытии и гаснет 18 → 0 dp при закрытии.
+    val overlayBlur by animateDpAsState(
+        targetValue = if (glassEnabled && overlayOpen) 18.dp else 0.dp,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "overlayBlur",
+    )
+
     LaunchedEffect(banner) {
         if (banner != null) {
             delay(4000)
@@ -352,10 +377,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .glassBackdropBlur(
-                                enabled = glassEnabled && overlayOpen,
-                                radius = 18.dp,
-                            ),
+                            .glassBackdropBlur(radius = overlayBlur),
                     ) {
                         GlassBackdropSource(
                             state = glassBackdrop,
@@ -367,24 +389,66 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                         .fillMaxSize()
                                         .padding(top = topInset),
                                 ) {
-                                    when (tab) {
-                                        Tab.Home -> HomeScreen(
-                                            viewModel = viewModel,
-                                            onOpenFullscreen = viewModel::openFullscreen,
-                                            onOpenPlaylists = { tab = Tab.Playlists },
-                                            // Открытый плейлист живёт только на вкладке «Плейлисты»
-                                            // и не должен скрывать волну на главной. Раньше после
-                                            // запуска трека из плейлиста волна оставалась выключенной
-                                            // до перезапуска приложения.
-                                            waveVisible = !fullscreen &&
-                                                !showLogin &&
-                                                detail.route == null &&
-                                                !overlayOpen &&
-                                                ratingConfirmation == null,
-                                        )
-                                        Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
-                                        Tab.Search -> SearchScreen(viewModel = viewModel)
-                                        Tab.Settings -> SettingsScreen(viewModel = viewModel)
+                                    // Плавное скольжение между разделами: новый экран
+                                    // въезжает с той стороны, куда переместилась вкладка,
+                                    // старый одновременно уезжает в противоположную.
+                                    AnimatedContent(
+                                        targetState = tab,
+                                        transitionSpec = {
+                                            val forward = targetState.ordinal > initialState.ordinal
+                                            val direction = if (forward) 1 else -1
+                                            (
+                                                slideInHorizontally(
+                                                    animationSpec = tween(
+                                                        durationMillis = 280,
+                                                        easing = FastOutSlowInEasing,
+                                                    ),
+                                                ) { width -> direction * width / 4 } +
+                                                    fadeIn(
+                                                        animationSpec = tween(
+                                                            durationMillis = 200,
+                                                            easing = FastOutSlowInEasing,
+                                                        ),
+                                                    )
+                                                ).togetherWith(
+                                                slideOutHorizontally(
+                                                    animationSpec = tween(
+                                                        durationMillis = 240,
+                                                        easing = FastOutSlowInEasing,
+                                                    ),
+                                                ) { width -> -direction * width / 4 } +
+                                                    fadeOut(
+                                                        animationSpec = tween(
+                                                            durationMillis = 180,
+                                                            easing = FastOutSlowInEasing,
+                                                        ),
+                                                    ),
+                                            )
+                                        },
+                                        modifier = Modifier.fillMaxSize(),
+                                        label = "tabSlide",
+                                    ) { currentTab ->
+                                        when (currentTab) {
+                                            Tab.Home -> HomeScreen(
+                                                viewModel = viewModel,
+                                                onOpenFullscreen = viewModel::openFullscreen,
+                                                onOpenPlaylists = { tab = Tab.Playlists },
+                                                // Открытый плейлист живёт только на вкладке «Плейлисты»
+                                                // и не должен скрывать волну на главной. Раньше после
+                                                // запуска трека из плейлиста волна оставалась выключенной
+                                                // до перезапуска приложения.
+                                                // Волна не останавливается под контекстным
+                                                // меню и полноэкранным плеером: при
+                                                // разворачивании/свайпе вниз/сворачивании
+                                                // плеера она уже видна и продолжает двигаться.
+                                                waveVisible = !showLogin &&
+                                                    detail.route == null &&
+                                                    ratingConfirmation == null,
+                                            )
+                                            Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
+                                            Tab.Search -> SearchScreen(viewModel = viewModel)
+                                            Tab.Settings -> SettingsScreen(viewModel = viewModel)
+                                        }
                                     }
                                     if (detail.route != null) {
                                         DetailScreen(
@@ -482,16 +546,21 @@ fun AppRoot(viewModel: PlayerViewModel) {
                         }
                     }
 
+                    // Полноэкранный плеер выезжает снизу вверх, как очередь
+                    // треков внутри него, и плавно уезжает обратно при закрытии.
                     AnimatedVisibility(
                         visible = fullscreen,
-                        enter = fadeIn(animationSpec = tween(durationMillis = 250)),
-                        exit = fadeOut(animationSpec = tween(durationMillis = 250)),
+                        enter = slideInVertically(
+                            initialOffsetY = { it },
+                            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                        ) + fadeIn(animationSpec = tween(durationMillis = 160)),
+                        exit = slideOutVertically(
+                            targetOffsetY = { it },
+                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                        ) + fadeOut(animationSpec = tween(durationMillis = 160)),
                         modifier = Modifier
                             .fillMaxSize()
-                            .glassBackdropBlur(
-                                enabled = glassEnabled && fullscreen && overlayOpen,
-                                radius = 18.dp,
-                            ),
+                            .glassBackdropBlur(radius = if (fullscreen) overlayBlur else 0.dp),
                     ) {
                         FullscreenPlayer(
                             viewModel = viewModel,
@@ -525,8 +594,17 @@ fun AppRoot(viewModel: PlayerViewModel) {
 
                     // Меню и шторки — вне размываемого блока, чтобы сами панели
                     // оставались чёткими поверх размытого фона.
-                    if (showMenu) {
-                        menuTrack?.let { track ->
+                    // Меню открывается плавно: затемнение и размытие фона
+                    // нарастают, панель выезжает снизу; при закрытии всё
+                    // проигрывается в обратном порядке, поэтому последний
+                    // track/state держим до окончания exit-анимации.
+                    val menuTrackShown = menuTrack ?: lastMenuTrack
+                    AnimatedVisibility(
+                        visible = showMenu,
+                        enter = fadeIn(animationSpec = tween(durationMillis = 180)),
+                        exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+                    ) {
+                        menuTrackShown?.let { track ->
                             val isLiked = liked.contains(track.id)
                             val isDisliked = disliked.contains(track.id)
                             val isDownloaded = downloadedIds.contains(track.id)
@@ -539,6 +617,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                 downloadProgress = if (progress > 0f) progress else null,
                                 isSpoofed = viewModel.hasPlayerReplacement(track.id),
                                 bottomPadding = menuBottomPadding,
+                                visible = showMenu,
                                 onDismiss = viewModel::closeTrackMenu,
                                 onPlayNext = { viewModel.playNext(track) },
                                 onAddToQueue = { viewModel.addToQueue(track) },
@@ -549,9 +628,10 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                 onDeleteDownload = { viewModel.deleteDownload(track.id) },
                                 onRedownload = { viewModel.redownload(track) },
                                 onShare = { viewModel.shareTrack(track) },
+                                onCopyLink = { viewModel.copyTrackLink(track) },
                                 onInfo = { viewModel.showTrackInfo(track) },
                                 onOpenAlbum = { viewModel.openAlbumForTrack(track) },
-                                onOpenArtist = { viewModel.openArtistForTrack(track) },
+                                onOpenArtist = { artist -> viewModel.openArtistForTrack(track, artist) },
                                 onPlayOriginal = { viewModel.playTrackOriginal(track) },
                                 onPlayWaveFromTrack = { viewModel.playWaveFromTrack(track.id, track.title, track.cover) },
                                 onOpenReplacements = {
@@ -567,13 +647,21 @@ fun AppRoot(viewModel: PlayerViewModel) {
                             )
                         }
                     }
-                    if (showPicker) {
-                        PlaylistPickerOverlay(
-                            state = playlistPickerState,
-                            onDismiss = viewModel::closePlaylistPicker,
-                            onToggle = viewModel::togglePlaylistMembership,
-                            bottomPadding = menuBottomPadding,
-                        )
+                    val pickerShown = if (showPicker) playlistPickerState else lastPickerState
+                    AnimatedVisibility(
+                        visible = showPicker,
+                        enter = fadeIn(animationSpec = tween(durationMillis = 180)),
+                        exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+                    ) {
+                        pickerShown?.let { state ->
+                            PlaylistPickerOverlay(
+                                state = state,
+                                onDismiss = viewModel::closePlaylistPicker,
+                                onToggle = viewModel::togglePlaylistMembership,
+                                bottomPadding = menuBottomPadding,
+                                visible = showPicker,
+                            )
+                        }
                     }
                     if (showInfo) {
                         infoTrack?.let { track ->
@@ -582,7 +670,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                 isDownloaded = downloadedIds.contains(track.id),
                                 onDismiss = viewModel::dismissTrackInfo,
                                 onOpenAlbum = { viewModel.openAlbumForTrack(track) },
-                                onOpenArtist = { viewModel.openArtistForTrack(track) },
+                                onOpenArtist = { artist -> viewModel.openArtistForTrack(track, artist) },
                             )
                         }
                     }

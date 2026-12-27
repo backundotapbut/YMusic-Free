@@ -11,7 +11,19 @@ import kotlinx.serialization.json.Json
 import java.io.File
 
 @Serializable
-data class CachedLyricLine(val timeMs: Long, val text: String)
+data class CachedLyricWord(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long? = null,
+)
+
+@Serializable
+data class CachedLyricLine(
+    val timeMs: Long,
+    val text: String,
+    val endMs: Long? = null,
+    val words: List<CachedLyricWord> = emptyList(),
+)
 
 @Serializable
 data class CachedLyrics(
@@ -21,6 +33,12 @@ data class CachedLyrics(
     val plain: String,
     val synced: Boolean,
     val lines: List<CachedLyricLine> = emptyList(),
+    /**
+     * Версия правил подбора текста. Старые записи (без поля → 0) могут
+     * содержать текст не от того трека (например, из-за поиска LRCLIB
+     * только по названию «Amore»), поэтому они игнорируются и загружаются заново.
+     */
+    val version: Int = 0,
 )
 
 /** Файловое кэширование текстов песен. Текст не меняется, поэтому можно хранить вечно. */
@@ -35,12 +53,20 @@ class LyricsCache(private val context: Context) {
         if (!file.exists()) return@withContext null
         runCatching {
             val cached = json.decodeFromString<CachedLyrics>(file.readText())
+            if (cached.version < CACHE_VERSION) return@withContext null
             Lyrics(
                 trackId = cached.trackId,
                 source = cached.source,
                 plain = cached.plain,
                 synced = cached.synced,
-                lines = cached.lines.map { LyricLine(it.timeMs, it.text) },
+                lines = cached.lines.map { line ->
+                    LyricLine(
+                        timeMs = line.timeMs,
+                        text = line.text,
+                        endMs = line.endMs,
+                        words = line.words.map { LyricWord(it.text, it.startMs, it.endMs) },
+                    )
+                },
             )
         }.getOrNull()
     }
@@ -51,8 +77,21 @@ class LyricsCache(private val context: Context) {
             source = lyrics.source,
             plain = lyrics.plain,
             synced = lyrics.synced,
-            lines = lyrics.lines.map { CachedLyricLine(it.timeMs, it.text) },
+            lines = lyrics.lines.map { line ->
+                CachedLyricLine(
+                    timeMs = line.timeMs,
+                    text = line.text,
+                    endMs = line.endMs,
+                    words = line.words.map { CachedLyricWord(it.text, it.startMs, it.endMs) },
+                )
+            },
+            version = CACHE_VERSION,
         )
         fileFor(lyrics.trackId).writeText(json.encodeToString(cached))
+    }
+
+    private companion object {
+        /** 2 — исправлен подбор текста LRCLIB (сверка названия, исполнителя и длительности). */
+        const val CACHE_VERSION = 2
     }
 }
