@@ -1,5 +1,5 @@
 # YMusicFree
-[![Поддержать проект на Boosty](https://shields.io/Boosty-Поддержать-F15F2C?style=for-the-badge&logo=boosty&logoColor=white)](https://boosty.to/backundotap/donate)
+[![Поддержать проект на Boosty](https://img.shields.io/badge/Boosty-Поддержать-F15F2C?style=for-the-badge&logo=boosty&logoColor=white)](https://boosty.to/backundotap/donate)
 
 **YMusicFree — это не модификация официального приложения Яндекс Музыки и не её клон. Это самостоятельный альтернативный плеер для Яндекс Музыки.**
 
