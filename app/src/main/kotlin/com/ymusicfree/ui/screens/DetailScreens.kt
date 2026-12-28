@@ -1,5 +1,13 @@
 package com.ymusicfree.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -15,11 +23,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shuffle
@@ -31,27 +44,40 @@ import androidx.compose.material3.Text
 import android.net.Uri
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ymusicfree.data.ReplacementPrioritySetting
+import com.ymusicfree.data.model.Album
+import com.ymusicfree.data.model.Artist
+import com.ymusicfree.data.model.ArtistStats
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.DetailRoute
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.components.AppMenuOverlay
 import com.ymusicfree.ui.components.CoverArt
+import com.ymusicfree.ui.components.MenuAction
+import com.ymusicfree.ui.components.MenuDivider
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.appMenuBottomPadding
 import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
@@ -79,6 +105,8 @@ fun DetailScreen(
     val context = LocalContext.current
 
     var replaceTrackId: String? = null
+    // Меню «⋮» в шапке исполнителя (поделиться / скопировать ссылку).
+    var artistMenuOpen by remember { mutableStateOf(false) }
 
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
         uri ?: return@rememberLauncherForActivityResult
@@ -120,13 +148,108 @@ fun DetailScreen(
         return
     }
 
+    val artistRoute = route as? DetailRoute.Artist
     val sourceKind = when (route) {
         is DetailRoute.Album -> QueueKind.ALBUM
         is DetailRoute.Artist -> QueueKind.ARTIST
     }
+    // Очередь основного списка страницы: альбом или все треки исполнителя.
+    val detailQueueSource = QueueSource(
+        kind = sourceKind,
+        title = detail.title,
+        subtitle = detail.subtitle,
+        coverUri = detail.coverUri,
+        context = if (sourceKind == QueueKind.ALBUM) "album" else "artist",
+        contextItem = when (route) {
+            is DetailRoute.Album -> route.id
+            is DetailRoute.Artist -> route.id
+        }.takeIf { it != 0L }?.toString(),
+        albumId = (route as? DetailRoute.Album)?.id,
+        from = if (sourceKind == QueueKind.ALBUM) {
+            "desktop-album-album-default"
+        } else {
+            "desktop-artist-artist-default"
+        },
+    )
+    // «Знакомое нам» играет отдельной очередью без контекста артиста, чтобы
+    // не искажать метрики прослушиваний.
+    val familiarQueueSource = QueueSource(
+        kind = QueueKind.OTHER,
+        title = "Знакомое нам · ${detail.title}",
+        subtitle = detail.subtitle,
+        coverUri = detail.coverUri,
+    )
+    val trackRowContent: @Composable (Track, List<Track>, Int, QueueSource) -> Unit = { track, queue, index, source ->
+        TrackRow(
+            track = track,
+            playing = track.id == current?.id,
+            downloaded = track.id in downloadedIds,
+            isSpoofed = viewModel.hasPlayerReplacement(track.id),
+            showSpoofIndicator = settings.censorshipShowIndicator,
+            showAlbum = settings.showAlbumNames,
+            downloadProgress = if (downloadsInProgress.contains(track.id)) {
+                downloadProgress[track.id] ?: 0f
+            } else {
+                null
+            },
+            isLiked = liked.contains(track.id),
+            onClick = {
+                if (track.id == current?.id) {
+                    // Клик на текущий трек — пауза/воспроизведение вместо перезапуска.
+                    viewModel.toggle()
+                } else {
+                    viewModel.playTracks(queue, index, source, keepStart = true)
+                }
+            },
+            onDownload = { viewModel.download(track) },
+            onDeleteDownload = { viewModel.deleteDownload(track.id) },
+            onArtistClick = { artist ->
+                viewModel.openArtistForTrack(track, artist)
+            },
+            onAlbumClick = { viewModel.openAlbumForTrack(track) },
+            onLike = { viewModel.toggleLike(track) },
+            onPlayOriginal = { viewModel.playTrackOriginal(track) },
+            onReplaceAudio = {
+                replaceTrackId = track.id
+                audioPicker.launch(arrayOf("audio/*"))
+            },
+            onReplaceCover = {
+                replaceTrackId = track.id
+                coverPicker.launch(arrayOf("image/*"))
+            },
+        )
+    }
+    val listState = rememberLazyListState()
+    // Свёрнутые секции страницы исполнителя. При переходе на другую страницу
+    // все секции снова развёрнуты.
+    var collapsedSections by remember(route) { mutableStateOf(setOf<String>()) }
+    val toggleSection: (String) -> Unit = { id ->
+        collapsedSections = if (id in collapsedSections) collapsedSections - id else collapsedSections + id
+    }
+    // При переходе на другого исполнителя/альбом прокручиваем страницу наверх
+    // и закрываем меню шапки.
+    LaunchedEffect(route) {
+        artistMenuOpen = false
+        listState.scrollToItem(0)
+    }
+
+    // Догрузка треков исполнителя по мере прокрутки: как только «хвост»
+    // секции популярных треков показался на экране, запрашиваем следующую
+    // страницу. Пока грузится одна страница, повторные запросы не идут.
+    val tracksTailVisible by remember {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo.any { it.key == "popular_tracks_tail" }
+        }
+    }
+    LaunchedEffect(tracksTailVisible, detail.route, detail.tracks.size, detail.tracksHasMore) {
+        if (tracksTailVisible && detail.tracksHasMore && !detail.tracksLoadingMore) {
+            viewModel.loadMoreArtistTracks()
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 16.dp),
@@ -146,19 +269,11 @@ fun DetailScreen(
                     )
                     // Поделиться доступно только для каталоговых исполнителей
                     // (id > 0); у загруженных пользователем страницы нет.
-                    val artistRoute = route as? DetailRoute.Artist
                     if (artistRoute != null && artistRoute.id > 0L) {
-                        IconButton(onClick = { viewModel.shareArtist(artistRoute.id, detail.title) }) {
+                        IconButton(onClick = { artistMenuOpen = true }) {
                             Icon(
-                                Icons.Filled.Share,
-                                contentDescription = "Поделиться",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                        IconButton(onClick = { viewModel.copyArtistLink(artistRoute.id) }) {
-                            Icon(
-                                Icons.Filled.Link,
-                                contentDescription = "Скопировать ссылку",
+                                Icons.Filled.MoreVert,
+                                contentDescription = "Ещё",
                                 tint = MaterialTheme.colorScheme.onSurface,
                             )
                         }
@@ -241,66 +356,414 @@ fun DetailScreen(
                 }
             }
 
-            itemsIndexed(detail.tracks, key = { index, track -> "$index:${track.id}" }) { index, track ->
-                TrackRow(
-                    track = track,
-                    playing = track.id == current?.id,
-                    downloaded = track.id in downloadedIds,
-                    isSpoofed = viewModel.hasPlayerReplacement(track.id),
-                    showSpoofIndicator = settings.censorshipShowIndicator,
-                    showAlbum = settings.showAlbumNames,
-                    downloadProgress = if (downloadsInProgress.contains(track.id)) {
-                        downloadProgress[track.id] ?: 0f
-                    } else {
-                        null
-                    },
-                    isLiked = liked.contains(track.id),
-                    onClick = {
-                        if (track.id == current?.id) {
-                            // Клик на текущий трек — пауза/воспроизведение вместо перезапуска.
-                            viewModel.toggle()
-                        } else {
-                            val contextKind = if (sourceKind == QueueKind.ALBUM) "album" else "artist"
-                            val contextId = when (route) {
-                                is DetailRoute.Album -> route.id
-                                is DetailRoute.Artist -> route.id
-                            }.takeIf { it != 0L }
-                            val source = QueueSource(
-                                kind = sourceKind,
-                                title = detail.title,
-                                subtitle = detail.subtitle,
-                                coverUri = detail.coverUri,
-                                context = contextKind,
-                                contextItem = contextId?.toString(),
-                                albumId = (route as? DetailRoute.Album)?.id,
-                                from = if (sourceKind == QueueKind.ALBUM) {
-                                    "desktop-album-album-default"
-                                } else {
-                                    "desktop-artist-artist-default"
-                                },
-                            )
-                            viewModel.playTracks(detail.tracks, index, source, keepStart = true)
+            if (artistRoute == null) {
+                // Страница альбома: обычный список треков.
+                itemsIndexed(detail.tracks, key = { index, track -> "$index:${track.id}" }) { index, track ->
+                    trackRowContent(track, detail.tracks, index, detailQueueSource)
+                }
+            } else {
+                // Страница исполнителя: слушатели, сворачиваемые секции
+                // популярных треков/альбомов, «Знакомое нам» и похожих
+                // исполнителей.
+                if (!detail.loading) {
+                    detail.stats?.takeIf { it.lastMonthListeners > 0 }?.let { stats ->
+                        item(key = "artist_stats") {
+                            ArtistListenersRow(stats)
                         }
+                    }
+                }
+
+                if (detail.tracks.isNotEmpty()) {
+                    item(key = "popular_tracks_header") {
+                        CollapsibleSectionHeader(
+                            title = "Популярные треки",
+                            count = detail.tracksTotal.takeIf { it > detail.tracks.size } ?: detail.tracks.size,
+                            expanded = "tracks" !in collapsedSections,
+                            onToggle = { toggleSection("tracks") },
+                        )
+                    }
+                    // Треки — отдельные ленивые элементы: даже при сотнях
+                    // треков компилируются и рисуются только видимые строки.
+                    if ("tracks" !in collapsedSections) {
+                        itemsIndexed(
+                            detail.tracks,
+                            key = { index, track -> "popular:$index:${track.id}" },
+                        ) { index, track ->
+                            trackRowContent(track, detail.tracks, index, detailQueueSource)
+                        }
+                        if (detail.tracksLoadingMore) {
+                            item(key = "popular_tracks_loading") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = "Загружаем ещё треки…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                        // Невидимый «хвост» секции: когда он появляется в зоне
+                        // видимости, догружаем следующую страницу треков.
+                        if (detail.tracksHasMore) {
+                            item(key = "popular_tracks_tail") {
+                                Spacer(Modifier.height(1.dp))
+                            }
+                        }
+                    }
+                }
+
+                if (detail.albums.isNotEmpty()) {
+                    item(key = "popular_albums") {
+                        CollapsibleSection(
+                            title = "Популярные альбомы",
+                            count = detail.albums.size,
+                            expanded = "albums" !in collapsedSections,
+                            onToggle = { toggleSection("albums") },
+                        ) {
+                            AlbumCardsRow(
+                                albums = detail.albums,
+                                keyPrefix = "album",
+                                onOpen = { album -> viewModel.openAlbum(album.id, album.title) },
+                            )
+                        }
+                    }
+                }
+
+                if (detail.familiarTracks.isNotEmpty() || detail.familiarAlbums.isNotEmpty()) {
+                    item(key = "familiar") {
+                        CollapsibleSection(
+                            title = "Знакомое нам",
+                            count = detail.familiarTracks.size.takeIf { it > 0 }
+                                ?: detail.familiarAlbums.size,
+                            expanded = "familiar" !in collapsedSections,
+                            onToggle = { toggleSection("familiar") },
+                        ) {
+                            Column {
+                                detail.familiarTracks.forEachIndexed { index, track ->
+                                    key("familiar:$index:${track.id}") {
+                                        trackRowContent(
+                                            track,
+                                            detail.familiarTracks,
+                                            index,
+                                            familiarQueueSource,
+                                        )
+                                    }
+                                }
+                                if (detail.familiarAlbums.isNotEmpty()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    AlbumCardsRow(
+                                        albums = detail.familiarAlbums,
+                                        keyPrefix = "familiar_album",
+                                        onOpen = { album -> viewModel.openAlbum(album.id, album.title) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (detail.similarArtists.isNotEmpty()) {
+                    item(key = "similar_artists") {
+                        CollapsibleSection(
+                            title = "Похожие исполнители",
+                            count = detail.similarArtists.size,
+                            expanded = "similar" !in collapsedSections,
+                            onToggle = { toggleSection("similar") },
+                        ) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                contentPadding = PaddingValues(bottom = 4.dp),
+                            ) {
+                                itemsIndexed(
+                                    detail.similarArtists,
+                                    key = { index, artist -> "similar:$index:${artist.id}" },
+                                ) { _, artist ->
+                                    SimilarArtistCard(
+                                        artist = artist,
+                                        onClick = { viewModel.openArtist(artist.id, artist.name) },
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        // «Три точки» в шапке исполнителя: поделиться и скопировать ссылку.
+        AppMenuOverlay(
+            expanded = artistMenuOpen,
+            onDismiss = { artistMenuOpen = false },
+            bottomPadding = appMenuBottomPadding(),
+        ) {
+            val artistId = artistRoute?.id ?: 0L
+            if (artistId > 0L) {
+                MenuAction(
+                    icon = Icons.Filled.Share,
+                    label = "Поделиться",
+                    onClick = {
+                        artistMenuOpen = false
+                        viewModel.shareArtist(artistId, detail.title)
                     },
-                    onDownload = { viewModel.download(track) },
-                    onDeleteDownload = { viewModel.deleteDownload(track.id) },
-                    onArtistClick = { artist ->
-                        viewModel.openArtistForTrack(track, artist)
-                    },
-                    onAlbumClick = { viewModel.openAlbumForTrack(track) },
-                    onLike = { viewModel.toggleLike(track) },
-                    onPlayOriginal = { viewModel.playTrackOriginal(track) },
-                    onReplaceAudio = {
-                        replaceTrackId = track.id
-                        audioPicker.launch(arrayOf("audio/*"))
-                    },
-                    onReplaceCover = {
-                        replaceTrackId = track.id
-                        coverPicker.launch(arrayOf("image/*"))
+                )
+                MenuDivider()
+                MenuAction(
+                    icon = Icons.Filled.Link,
+                    label = "Скопировать ссылку",
+                    onClick = {
+                        artistMenuOpen = false
+                        viewModel.copyArtistLink(artistId)
                     },
                 )
             }
         }
+    }
+}
+
+/** Строка статистики исполнителя: слушатели за месяц и прирост/убыль. */
+@Composable
+private fun ArtistListenersRow(stats: ArtistStats) {
+    val delta = stats.lastMonthListenersDelta
+    val deltaColor = when {
+        delta > 0 -> Color(0xFF4CAF50)
+        delta < 0 -> MaterialTheme.colorScheme.error
+        else -> TextSecondary
+    }
+    val deltaText = when {
+        delta > 0 -> "▲ +${formatCount(delta)} за месяц"
+        delta < 0 -> "▼ −${formatCount(-delta)} за месяц"
+        else -> "без изменений за месяц"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp)
+            .glassSurface(RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Filled.Person,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "${formatCount(stats.lastMonthListeners)} " +
+                    "${plural(stats.lastMonthListeners, "слушатель", "слушателя", "слушателей")} в месяц",
+                style = MaterialTheme.typography.titleMedium,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = deltaText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = deltaColor,
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+/**
+ * Сворачиваемая секция страницы исполнителя: заголовок со стрелкой и
+ * счётчиком, содержимое плавно разворачивается/сворачивается по нажатию.
+ */
+@Composable
+private fun CollapsibleSection(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    count: Int? = null,
+    content: @Composable () -> Unit,
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        CollapsibleSectionHeader(
+            title = title,
+            count = count,
+            expanded = expanded,
+            onToggle = onToggle,
+        )
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(animationSpec = tween(durationMillis = 200)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(animationSpec = tween(durationMillis = 120)),
+        ) {
+            content()
+        }
+    }
+}
+
+/** Заголовок сворачиваемой секции: название, счётчик и вращающаяся стрелка. */
+@Composable
+private fun CollapsibleSectionHeader(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    count: Int? = null,
+) {
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 0f else -90f,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "sectionArrow",
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onToggle)
+            .padding(top = 12.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        if (count != null) {
+            Text(
+                text = count.toString(),
+                style = MaterialTheme.typography.labelLarge,
+                color = TextSecondary,
+                modifier = Modifier.padding(end = 6.dp),
+            )
+        }
+        Icon(
+            imageVector = Icons.Filled.ExpandMore,
+            contentDescription = if (expanded) "Свернуть" else "Развернуть",
+            tint = TextSecondary,
+            modifier = Modifier
+                .size(24.dp)
+                .rotate(arrowRotation),
+        )
+    }
+}
+
+/** Горизонтальный ряд карточек альбомов. */
+@Composable
+private fun AlbumCardsRow(
+    albums: List<Album>,
+    keyPrefix: String,
+    onOpen: (Album) -> Unit,
+) {
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 4.dp),
+    ) {
+        itemsIndexed(albums, key = { index, album -> "$keyPrefix:$index:${album.id}" }) { _, album ->
+            AlbumCard(album = album, onClick = { onOpen(album) })
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun AlbumCard(album: Album, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .width(140.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() },
+    ) {
+        CoverArt(
+            track = Track(id = "album_${album.id}", title = album.title, coverUri = album.cover),
+            boxSize = 140.dp,
+            corner = 12.dp,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = album.title,
+            style = MaterialTheme.typography.titleSmall,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        val meta = listOfNotNull(
+            album.year?.takeIf { it > 0 }?.toString(),
+            albumTypeLabel(album.type),
+        ).joinToString(" · ")
+        if (meta.isNotBlank()) {
+            Text(
+                text = meta,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SimilarArtistCard(artist: Artist, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .width(96.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onClick() },
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CoverArt(
+            track = Track(id = "artist_${artist.id}", title = artist.name, coverUri = artist.coverUri),
+            boxSize = 96.dp,
+            corner = 48.dp,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = artist.name,
+            style = MaterialTheme.typography.titleSmall,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+private fun albumTypeLabel(type: String?): String? = when (type?.lowercase()) {
+    "album" -> "Альбом"
+    "single" -> "Сингл"
+    "ep" -> "EP"
+    "compilation" -> "Сборник"
+    else -> type?.takeIf { it.isNotBlank() }
+}
+
+/** Число с пробелами между разрядами: 356355 → «356 355». */
+private fun formatCount(value: Int): String {
+    val digits = kotlin.math.abs(value.toLong()).toString()
+    val builder = StringBuilder()
+    for ((index, char) in digits.withIndex()) {
+        if (index > 0 && (digits.length - index) % 3 == 0) builder.append('\u00A0')
+        builder.append(char)
+    }
+    return builder.toString()
+}
+
+private fun plural(value: Int, one: String, few: String, many: String): String {
+    val mod100 = kotlin.math.abs(value) % 100
+    val mod10 = mod100 % 10
+    return when {
+        mod100 in 11..14 -> many
+        mod10 == 1 -> one
+        mod10 in 2..4 -> few
+        else -> many
     }
 }
 

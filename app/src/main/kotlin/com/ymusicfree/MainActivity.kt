@@ -87,12 +87,17 @@ import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlaylistPickerItem
 import com.ymusicfree.ui.PlaylistPickerState
 import com.ymusicfree.ui.RatingConfirmationAction
+import com.ymusicfree.ui.components.AppMenuHost
+import com.ymusicfree.ui.components.AppMenuHostOverlay
+import com.ymusicfree.ui.components.CompactLoginBar
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.FullscreenPlayer
 import com.ymusicfree.ui.components.GlassBackdrop
 import com.ymusicfree.ui.components.GlassBackdropSource
 import com.ymusicfree.ui.components.GlassBackdropState
+import com.ymusicfree.ui.components.LocalAppMenuHost
 import com.ymusicfree.ui.components.LocalBottomBarInset
+import com.ymusicfree.ui.components.LocalGlassBackdropState
 import com.ymusicfree.ui.components.LocalTrackMenuOpener
 import com.ymusicfree.ui.components.LoginSheet
 import com.ymusicfree.ui.components.MiniPlayer
@@ -152,6 +157,8 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 fun AppRoot(viewModel: PlayerViewModel) {
     var tab by remember { mutableStateOf(Tab.Home) }
     var loginDismissed by remember { mutableStateOf(false) }
+    // Развёрнуто ли полное окно входа, если включена компактная плашка.
+    var loginExpanded by remember { mutableStateOf(false) }
 
     val fullscreen by viewModel.fullscreen.collectAsStateWithLifecycle()
     val detail by viewModel.detail.collectAsStateWithLifecycle()
@@ -273,6 +280,9 @@ fun AppRoot(viewModel: PlayerViewModel) {
     // выключении прогресса в мини-плеере, поэтому меню нельзя сдвигать фиксированным отступом.
     var bottomBarContentHeightPx by remember { mutableStateOf(0) }
     val glassBackdrop = rememberGlassBackdropState()
+    // Хост контекстных меню экранов (волна, «⋮» плейлиста/исполнителя):
+    // меню рисуются поверх всего приложения, вне размываемого слоя.
+    val appMenuHost = remember { AppMenuHost() }
     val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val bottomBarHeight = with(density) { bottomBarContentHeightPx.toDp() }
     val contentBottomInset = bottomBarHeight + navBarBottom
@@ -281,13 +291,23 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val showMenu = menuTrack != null
     val showPicker = playlistPickerState.track != null
     val showInfo = infoTrack != null
-    val overlayOpen = showMenu || showPicker || showInfo || replacementsOpen
 
-    // Диалог входа (LampSync-токен / OAuth Device Flow) должен перекрывать волну,
-    // поэтому волна скрывается на время его показа.
+    // Окно входа (OAuth Device Flow): пока кода нет — полноразмерная карточка;
+    // когда код уже получен и идёт автоматический вход, при включённой
+    // настройке «Компактное окно входа» показываем небольшую плашку внизу.
+    // Волна при этом продолжает рисоваться — окно входа её больше не скрывает;
+    // карточка входа сама размывает только фон под собой (как мини-плеер), не весь экран.
     val showLogin = auth.deviceCode != null || (!auth.hasToken && !loginDismissed)
+    // Компактная плашка уместна, когда код ещё не запрошен или уже получен и
+    // идёт автоматический вход; при ошибке показываем полное окно с текстом.
+    val canCompactLogin = (auth.deviceCode == null && auth.error == null) ||
+        (auth.deviceCode != null && auth.waiting)
+    val compactLoginActive = showLogin && settings.compactLogin && !loginExpanded && canCompactLogin
+    LaunchedEffect(auth.deviceCode) { loginExpanded = false }
     val glassEnabled = settings.themeGlass
-    val backdropActive = glassEnabled && !fullscreen && !overlayOpen && !showLogin
+    val overlayOpen = showMenu || showPicker || showInfo || replacementsOpen ||
+        appMenuHost.visible
+    val backdropActive = glassEnabled && !fullscreen && !overlayOpen
     SideEffect { glassBackdrop.enabled = backdropActive }
 
     // Последние данные меню/шторки: нужны, чтобы панели доиграли exit-анимацию,
@@ -343,6 +363,17 @@ fun AppRoot(viewModel: PlayerViewModel) {
         }
     }
 
+    // Переход на страницу исполнителя/альбома или в плейлист автоматически
+    // сворачивает открытые контекстные меню и шторки.
+    LaunchedEffect(detail.route, openedPlaylist?.kind) {
+        if (detail.route != null || openedPlaylist != null) {
+            if (menuTrack != null) viewModel.closeTrackMenu()
+            if (playlistPickerState.track != null) viewModel.closePlaylistPicker()
+            if (infoTrack != null) viewModel.dismissTrackInfo()
+            if (replacementsOpen) viewModel.closeReplacements()
+        }
+    }
+
     val activity = context as? ComponentActivity
     DisposableEffect(settings.keepScreenOn) {
         if (settings.keepScreenOn) {
@@ -370,7 +401,11 @@ fun AppRoot(viewModel: PlayerViewModel) {
         CompositionLocalProvider(LocalTrackMenuOpener provides { track ->
             viewModel.openTrackMenu(track)
         }) {
-            CompositionLocalProvider(LocalGlassStyle provides glassStyle) {
+            CompositionLocalProvider(
+                LocalGlassStyle provides glassStyle,
+                LocalAppMenuHost provides appMenuHost,
+                LocalGlassBackdropState provides glassBackdrop,
+            ) {
                 Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
                     // Основной экран: источник размытого фона для стеклянных
                     // панелей. При открытой шторке/меню весь блок размывается.
@@ -441,8 +476,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                                 // меню и полноэкранным плеером: при
                                                 // разворачивании/свайпе вниз/сворачивании
                                                 // плеера она уже видна и продолжает двигаться.
-                                                waveVisible = !showLogin &&
-                                                    detail.route == null &&
+                                                waveVisible = detail.route == null &&
                                                     ratingConfirmation == null,
                                             )
                                             Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
@@ -573,24 +607,41 @@ fun AppRoot(viewModel: PlayerViewModel) {
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(16.dp)
+                                .padding(horizontal = 16.dp)
+                                .padding(bottom = if (compactLoginActive) bottomBarHeight + 8.dp else 16.dp)
                                 .widthIn(max = 520.dp),
                         ) {
-                            LoginSheet(
-                                state = auth,
-                                onStart = viewModel::startLogin,
-                                onToken = viewModel::loginWithToken,
-                                onDismiss = {
-                                    loginDismissed = true
-                                    viewModel.dismissLogin()
-                                },
-                                onCancelWaiting = {
-                                    loginDismissed = false
-                                    viewModel.dismissLogin()
-                                },
-                            )
+                            if (compactLoginActive) {
+                                CompactLoginBar(
+                                    state = auth,
+                                    onExpand = { loginExpanded = true },
+                                    onCancelWaiting = {
+                                        loginDismissed = false
+                                        viewModel.dismissLogin()
+                                    },
+                                )
+                            } else {
+                                LoginSheet(
+                                    state = auth,
+                                    onStart = viewModel::startLogin,
+                                    onToken = viewModel::loginWithToken,
+                                    onDismiss = {
+                                        loginDismissed = true
+                                        viewModel.dismissLogin()
+                                    },
+                                    onCancelWaiting = {
+                                        loginDismissed = false
+                                        viewModel.dismissLogin()
+                                    },
+                                )
+                            }
                         }
                     }
+
+                    // Контекстные меню экранов (волна, «⋮» плейлиста и
+                    // исполнителя), поднятые через AppMenuHost: тоже вне
+                    // размываемого блока, поэтому фон под ними размыт, а панель чёткая.
+                    AppMenuHostOverlay(host = appMenuHost)
 
                     // Меню и шторки — вне размываемого блока, чтобы сами панели
                     // оставались чёткими поверх размытого фона.

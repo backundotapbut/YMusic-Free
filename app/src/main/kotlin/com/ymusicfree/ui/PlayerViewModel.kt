@@ -29,7 +29,10 @@ import com.ymusicfree.data.TokenStore
 import com.ymusicfree.data.WaveStyle
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
+import com.ymusicfree.data.model.ArtistStats
 import com.ymusicfree.data.model.Cover
+import com.ymusicfree.data.model.MusicAccountSettings
+import com.ymusicfree.data.model.WizardGenre
 import com.ymusicfree.data.model.HistoryDay
 import com.ymusicfree.data.model.HistorySession
 import com.ymusicfree.data.model.Playlist
@@ -78,6 +81,9 @@ data class AuthState(
 
 private const val TAG = "PlayerViewModel"
 
+/** Сколько треков исполнителя запрашивать за одну страницу. */
+private const val ARTIST_TRACKS_PAGE_SIZE = 50
+
 /** Куда ведёт переход из списка треков. */
 sealed interface DetailRoute {
     data class Artist(val id: Long, val name: String) : DetailRoute
@@ -95,6 +101,50 @@ data class DetailState(
     val error: String? = null,
     val artist: Artist? = null,
     val album: Album? = null,
+    // ── Только для страницы исполнителя ──
+    /** Слушатели за месяц и их прирост/убыль. */
+    val stats: ArtistStats? = null,
+    /** Популярные альбомы исполнителя. */
+    val albums: List<Album> = emptyList(),
+    /** Похожие исполнители. */
+    val similarArtists: List<Artist> = emptyList(),
+    /** «Знакомое нам»: треки из коллекции и волны. */
+    val familiarTracks: List<Track> = emptyList(),
+    /** «Знакомое нам»: альбомы из коллекции. */
+    val familiarAlbums: List<Album> = emptyList(),
+    /** Всего треков у исполнителя (из pager), 0 — неизвестно. */
+    val tracksTotal: Int = 0,
+    /** Есть ли ещё страницы треков исполнителя. */
+    val tracksHasMore: Boolean = false,
+    /** Идёт ли догрузка следующей страницы треков. */
+    val tracksLoadingMore: Boolean = false,
+    /** Номер последней загруженной страницы треков. */
+    val tracksPage: Int = 0,
+)
+
+/** Настройки аккаунта Яндекс Музыки (раздел «Яндекс Музыка» в настройках). */
+data class YandexSettingsState(
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val saving: Boolean = false,
+    val error: String? = null,
+    val settings: MusicAccountSettings? = null,
+)
+
+/** Мастер «Уточнить предпочтения»: выбор жанра и любимых исполнителей. */
+data class WizardState(
+    val open: Boolean = false,
+    /** 0 — выбор жанра, 1 — выбор исполнителей. */
+    val step: Int = 0,
+    val genres: List<WizardGenre> = emptyList(),
+    val genresLoading: Boolean = false,
+    val genre: String = "all",
+    val artists: List<Artist> = emptyList(),
+    val artistsLoading: Boolean = false,
+    val liked: Set<Long> = emptySet(),
+    val unliked: Set<Long> = emptySet(),
+    val finishing: Boolean = false,
+    val error: String? = null,
 )
 
 /** Состояние экрана истории прослушиваний. */
@@ -250,6 +300,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _detail = MutableStateFlow(DetailState())
     val detail: StateFlow<DetailState> = _detail.asStateFlow()
+
+    private val _yandexSettings = MutableStateFlow(YandexSettingsState())
+    val yandexSettings: StateFlow<YandexSettingsState> = _yandexSettings.asStateFlow()
+
+    private val _wizard = MutableStateFlow(WizardState())
+    val wizard: StateFlow<WizardState> = _wizard.asStateFlow()
 
     /** Текущий трек для контекстного меню (⋮). */
     private val _menuTrack = MutableStateFlow<Track?>(null)
@@ -497,7 +553,187 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _playlists.value = emptyList()
         _likedTracks.value = emptyList()
         _dislikedTracks.value = emptyList()
+        _yandexSettings.value = YandexSettingsState()
+        _wizard.value = WizardState()
         closePlaylist()
+    }
+
+    // ── Настройки Яндекс Музыки ────────────────────────────────────────
+
+    /** Загружает настройки аккаунта Яндекс Музыки (один раз или принудительно). */
+    fun loadYandexSettings(force: Boolean = false) {
+        val state = _yandexSettings.value
+        if (!tokenStore.hasToken) return
+        if (state.loading || state.saving) return
+        if (!force && state.loaded) return
+        _yandexSettings.value = state.copy(loading = true, error = null)
+        viewModelScope.launch {
+            val settings = runCatching { container.api.accountSettings() }.getOrNull()
+            _yandexSettings.value = if (settings != null) {
+                YandexSettingsState(loaded = true, settings = settings)
+            } else {
+                _yandexSettings.value.copy(
+                    loading = false,
+                    error = "Не удалось загрузить настройки Яндекс Музыки",
+                )
+            }
+        }
+    }
+
+    /**
+     * Меняет настройку «Меньше ИИ» или «Детский режим». Значение применяется
+     * сразу, а при ошибке откатывается и показывается баннер.
+     */
+    private fun updateYandexSetting(
+        name: String,
+        value: Boolean,
+        apply: (MusicAccountSettings, Boolean) -> MusicAccountSettings,
+    ) {
+        val current = _yandexSettings.value
+        val settings = current.settings ?: return
+        if (current.saving) return
+        _yandexSettings.value = current.copy(settings = apply(settings, value), saving = true, error = null)
+        viewModelScope.launch {
+            val updated = runCatching { container.api.updateAccountSetting(name, value) }.getOrNull()
+            val now = _yandexSettings.value
+            if (updated != null) {
+                _yandexSettings.value = now.copy(settings = updated, loaded = true, saving = false, error = null)
+            } else {
+                // Откат к состоянию до переключения.
+                _yandexSettings.value = now.copy(settings = apply(now.settings ?: settings, !value), saving = false)
+                _banner.value = "Не удалось сохранить настройку Яндекс Музыки"
+            }
+        }
+    }
+
+    fun setYandexAiReduction(enabled: Boolean) {
+        val current = _yandexSettings.value
+        val settings = current.settings ?: return
+        if (current.saving || settings.aiContentReductionEnabled == enabled) return
+        updateYandexSetting("aiContentReductionEnabled", enabled) { s, value ->
+            s.copy(aiContentReductionEnabled = value)
+        }
+    }
+
+    fun setYandexChildMode(enabled: Boolean) {
+        val current = _yandexSettings.value
+        val settings = current.settings ?: return
+        if (current.saving || settings.childModEnabled == enabled) return
+        updateYandexSetting("childModEnabled", enabled) { s, value -> s.copy(childModEnabled = value) }
+    }
+
+    // ── Мастер «Уточнить предпочтения» ───────────────────────────────
+
+    fun openWizard() {
+        _wizard.value = WizardState(open = true, genresLoading = true)
+        viewModelScope.launch {
+            val genres = runCatching { container.api.wizardGenres() }.getOrDefault(emptyList())
+            val state = _wizard.value
+            if (!state.open) return@launch
+            _wizard.value = state.copy(
+                genres = genres,
+                genresLoading = false,
+                error = if (genres.isEmpty()) "Не удалось загрузить жанры" else null,
+            )
+        }
+    }
+
+    fun closeWizard() {
+        _wizard.value = WizardState()
+    }
+
+    /** Выбирает жанр и сразу подбирает исполнителей этого жанра. */
+    fun selectWizardGenre(genre: String) {
+        _wizard.value = _wizard.value.copy(
+            step = 1,
+            genre = genre,
+            artists = emptyList(),
+            artistsLoading = true,
+            error = null,
+        )
+        loadWizardArtists(append = false)
+    }
+
+    fun wizardBackToGenres() {
+        _wizard.value = _wizard.value.copy(step = 0, error = null)
+    }
+
+    /** Догружает следующую порцию исполнителей («Показать ещё»). */
+    fun loadMoreWizardArtists() {
+        val state = _wizard.value
+        if (state.artistsLoading || state.finishing) return
+        _wizard.value = state.copy(artistsLoading = true, error = null)
+        loadWizardArtists(append = true)
+    }
+
+    private fun loadWizardArtists(append: Boolean) {
+        val request = _wizard.value
+        viewModelScope.launch {
+            val more = runCatching {
+                container.api.wizardArtists(
+                    genre = request.genre,
+                    showed = request.artists.map { it.id },
+                    liked = request.liked.toList(),
+                    unliked = request.unliked.toList(),
+                )
+            }.getOrDefault(emptyList())
+            val state = _wizard.value
+            if (!state.open || state.step != 1 || state.genre != request.genre) return@launch
+            val known = state.artists.map { it.id }.toSet()
+            val merged = if (append) {
+                state.artists + more.filter { it.id !in known }
+            } else {
+                more.distinctBy { it.id }
+            }
+            _wizard.value = state.copy(
+                artists = merged,
+                artistsLoading = false,
+                error = if (merged.isEmpty()) "Не удалось подобрать исполнителей" else null,
+            )
+        }
+    }
+
+    /** Отметка «нравится»: снимает «не нравится» с этого же артиста. */
+    fun toggleWizardLiked(id: Long) {
+        val state = _wizard.value
+        if (state.finishing) return
+        val liked = if (id in state.liked) state.liked - id else state.liked + id
+        _wizard.value = state.copy(liked = liked, unliked = state.unliked - id)
+    }
+
+    /** Отметка «не нравится»: снимает «нравится» с этого же артиста. */
+    fun toggleWizardUnliked(id: Long) {
+        val state = _wizard.value
+        if (state.finishing) return
+        val unliked = if (id in state.unliked) state.unliked - id else state.unliked + id
+        _wizard.value = state.copy(unliked = unliked, liked = state.liked - id)
+    }
+
+    /** Отправляет предпочтения (жанр + любимые/нелюбимые группы) в Яндекс. */
+    fun finishWizard() {
+        val state = _wizard.value
+        if (state.finishing) return
+        _wizard.value = state.copy(finishing = true, error = null)
+        viewModelScope.launch {
+            val ok = runCatching {
+                container.api.wizardFinish(
+                    genre = state.genre,
+                    liked = state.liked.toList(),
+                    unliked = state.unliked.toList(),
+                )
+            }.getOrDefault(false)
+            if (ok) {
+                _wizard.value = WizardState()
+                _banner.value = "предпочтения учтены"
+                // Мастер в Яндексе считается пройденным — обновляем настройки.
+                loadYandexSettings(force = true)
+            } else {
+                _wizard.value = _wizard.value.copy(
+                    finishing = false,
+                    error = "Не удалось отправить предпочтения. Попробуйте ещё раз",
+                )
+            }
+        }
     }
 
     // ── Воспроизведение ────────────────────────────────────────────────
@@ -1889,19 +2125,95 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             loading = true,
         )
         viewModelScope.launch {
-            val artist = kotlin.runCatching { container.api.artistInfo(id) }.getOrNull()
-            val tracks = kotlin.runCatching { container.api.artistTracks(id) }.getOrDefault(emptyList())
+            // Три независимых запроса идут параллельно: шапка со статистикой,
+            // первая страница треков и счётчики «Знакомое нам». Остальные
+            // страницы треков догружаются по мере просмотра — у артистов с
+            // сотнями треков страница открывается сразу.
+            val pageDeferred = async { runCatching { container.api.artistPage(id) }.getOrNull() }
+            val tracksDeferred = async {
+                runCatching { container.api.artistTracksPage(id, page = 0, pageSize = ARTIST_TRACKS_PAGE_SIZE) }
+                    .getOrNull()
+            }
+            val familiarInfoDeferred = async { runCatching { container.api.artistFamiliarInfo(id) }.getOrNull() }
+            val page = pageDeferred.await()
+            val firstSlice = tracksDeferred.await()
+            val familiarInfo = familiarInfoDeferred.await()
+            // Похожие исполнители: из brief-info, а если там пусто — отдельным блоком.
+            val similar = page?.similarArtists.orEmpty().filter { it.id != id }.ifEmpty {
+                runCatching { container.api.similarArtists(id) }.getOrDefault(emptyList()).filter { it.id != id }
+            }
+            // Содержимое «Знакомое нам» грузим, только если счётчики не нулевые.
+            val familiar = if (familiarInfo != null && !familiarInfo.isEmpty) {
+                runCatching { container.api.artistFamiliar(id) }.getOrNull()
+            } else {
+                null
+            }
+            // Пока грузили, пользователь мог уйти на другого исполнителя/альбом.
+            val currentRoute = _detail.value.route as? DetailRoute.Artist
+            if (currentRoute?.id != id) return@launch
+            val artist = page?.artist ?: Artist(id = id, name = name)
+            // Первая страница треков артиста; если она не пришла — популярные
+            // из brief-info (без дальнейшей догрузки).
+            val slice = firstSlice?.takeIf { it.tracks.isNotEmpty() }
+            val tracks = slice?.tracks ?: page?.popularTracks.orEmpty()
+            val total = slice?.total?.takeIf { it > 0 } ?: tracks.size
+            val familiarTracks = spoofedAll(familiar?.tracks.orEmpty())
             _detail.value = DetailState(
                 route = DetailRoute.Artist(id, name),
-                title = artist?.name?.ifBlank { name } ?: name,
-                subtitle = "Исполнитель · ${tracks.size} треков",
-                coverUri = artist?.coverUri ?: tracks.firstOrNull()?.cover,
+                title = artist.name.ifBlank { name },
+                subtitle = artistSubtitle(total),
+                coverUri = artist.coverUri ?: tracks.firstOrNull()?.cover,
                 tracks = spoofedAll(tracks),
                 loading = false,
                 error = if (tracks.isEmpty()) "Не удалось загрузить треки исполнителя" else null,
-                artist = artist ?: Artist(id = id, name = name),
+                artist = artist,
+                stats = page?.stats,
+                albums = page?.albums.orEmpty(),
+                similarArtists = similar,
+                familiarTracks = familiarTracks,
+                familiarAlbums = familiar?.collectionAlbums.orEmpty(),
+                tracksTotal = total,
+                tracksHasMore = slice?.hasMore == true,
             )
         }
+    }
+
+    /** Догружает следующую страницу треков текущего исполнителя. */
+    fun loadMoreArtistTracks() {
+        val state = _detail.value
+        val route = state.route as? DetailRoute.Artist ?: return
+        if (!state.tracksHasMore || state.tracksLoadingMore) return
+        val nextPage = state.tracksPage + 1
+        _detail.value = state.copy(tracksLoadingMore = true)
+        viewModelScope.launch {
+            val slice = runCatching {
+                container.api.artistTracksPage(route.id, page = nextPage, pageSize = ARTIST_TRACKS_PAGE_SIZE)
+            }.getOrNull()
+            val current = _detail.value
+            // Пока грузили, пользователь мог уйти на другого исполнителя/альбом.
+            if (current.route != route) return@launch
+            if (slice == null) {
+                _detail.value = current.copy(tracksLoadingMore = false)
+                return@launch
+            }
+            val existing = current.tracks.mapTo(HashSet()) { it.id }
+            val appended = spoofedAll(slice.tracks.filter { it.id !in existing })
+            val merged = current.tracks + appended
+            val total = if (slice.total > 0) slice.total else current.tracksTotal
+            _detail.value = current.copy(
+                tracks = merged,
+                tracksTotal = total,
+                tracksHasMore = slice.hasMore && slice.tracks.isNotEmpty(),
+                tracksLoadingMore = false,
+                tracksPage = nextPage,
+                subtitle = artistSubtitle(total),
+            )
+        }
+    }
+
+    private fun artistSubtitle(total: Int): String = buildString {
+        append("Исполнитель")
+        if (total > 0) append(" · $total треков")
     }
 
     fun openAlbum(id: Long, title: String) {
@@ -2228,6 +2540,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setShowAlbumNames(enabled: Boolean) = updateSettings {
         it[androidx.datastore.preferences.core.booleanPreferencesKey("show_album_names")] = enabled
+    }
+
+    /** Компактная плашка ожидания входа вместо полноразмерного окна. */
+    fun setCompactLogin(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("compact_login")] = enabled
     }
 
     fun setFullscreenBgFallback(value: String) = updateSettings {

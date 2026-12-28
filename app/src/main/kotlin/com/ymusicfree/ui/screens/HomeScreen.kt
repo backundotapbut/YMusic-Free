@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.DropdownMenu
@@ -35,6 +36,7 @@ import androidx.compose.material3.Text
 import android.net.Uri
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,7 +57,11 @@ import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.components.AppMenuOverlay
+import com.ymusicfree.ui.components.MenuAction
+import com.ymusicfree.ui.components.MenuDivider
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.appMenuBottomPadding
 import com.ymusicfree.ui.components.VibeWave
 import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
@@ -89,6 +95,13 @@ fun HomeScreen(
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val detail by viewModel.detail.collectAsStateWithLifecycle()
+    var waveMenuOpen by remember { mutableStateOf(false) }
+
+    // Переход на страницу исполнителя/альбома закрывает открытое меню волны.
+    LaunchedEffect(detail.route) {
+        if (detail.route != null) waveMenuOpen = false
+    }
 
     var replaceTrackId: String? = null
 
@@ -142,6 +155,7 @@ fun HomeScreen(
     val waveInteraction = remember { MutableInteractionSource() }
     val itemPadding = Modifier.padding(horizontal = 16.dp)
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -223,13 +237,8 @@ fun HomeScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     WaveControls(
-                        mood = settings.waveMood,
-                        diversity = settings.waveDiversity,
-                        language = settings.waveLanguage,
                         loading = loading,
-                        onMood = viewModel::setWaveMood,
-                        onDiversity = viewModel::setWaveDiversity,
-                        onLanguage = viewModel::setWaveLanguage,
+                        onOpenMenu = { waveMenuOpen = true },
                         onStartWave = viewModel::playWave,
                     )
                     Spacer(Modifier.height(16.dp))
@@ -318,6 +327,25 @@ fun HomeScreen(
             }
         }
     }
+
+        AppMenuOverlay(
+            expanded = waveMenuOpen,
+            onDismiss = { waveMenuOpen = false },
+            bottomPadding = appMenuBottomPadding(),
+        ) {
+            WaveMenuContent(
+                mood = settings.waveMood,
+                diversity = settings.waveDiversity,
+                language = settings.waveLanguage,
+                loading = loading,
+                onMood = viewModel::setWaveMood,
+                onDiversity = viewModel::setWaveDiversity,
+                onLanguage = viewModel::setWaveLanguage,
+                onStartWave = viewModel::playWave,
+                onClose = { waveMenuOpen = false },
+            )
+        }
+    }
 }
 
 /** Подпись источника очереди: волна / плейлист / альбом / исполнитель. */
@@ -341,124 +369,38 @@ private fun queueLabel(source: QueueSource): String {
     }
 }
 
-/** Настройки волны в одном выпадающем меню + отдельная кнопка запуска. */
+/** Кнопка открытия меню настроек волны + отдельная кнопка запуска. */
 @Composable
 private fun WaveControls(
-    mood: String,
-    diversity: String,
-    language: String,
     loading: Boolean,
-    onMood: (String) -> Unit,
-    onDiversity: (String) -> Unit,
-    onLanguage: (String) -> Unit,
+    onOpenMenu: () -> Unit,
     onStartWave: () -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<WaveSetting?>(null) }
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(modifier = Modifier.weight(1f)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .glassSurface(strength = 1.3f)
-                    .clickable {
-                        editing = null
-                        menuOpen = true
-                    }
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Настройка волны",
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    Icons.Filled.ArrowDropDown,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = {
-                    menuOpen = false
-                    editing = null
-                },
-                modifier = Modifier.widthIn(min = 280.dp, max = 340.dp),
-            ) {
-                when (editing) {
-                    null -> {
-                        WaveSettingRow(
-                            title = "Настроение",
-                            value = waveLabel(mood, WAVE_MOODS),
-                            onClick = { editing = WaveSetting.MOOD },
-                        )
-                        WaveSettingRow(
-                            title = "Характер",
-                            value = waveLabel(diversity, WAVE_DIVERSITY),
-                            onClick = { editing = WaveSetting.DIVERSITY },
-                        )
-                        WaveSettingRow(
-                            title = "Язык",
-                            value = waveLabel(language, WAVE_LANGUAGES),
-                            onClick = { editing = WaveSetting.LANGUAGE },
-                        )
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
-                        DropdownMenuItem(
-                            text = { Text("Запустить волну") },
-                            leadingIcon = {
-                                Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                            },
-                            onClick = {
-                                menuOpen = false
-                                editing = null
-                                onStartWave()
-                            },
-                        )
-                    }
-
-                    WaveSetting.MOOD -> WaveOptionList(
-                        title = "Настроение",
-                        options = WAVE_MOODS,
-                        selected = mood,
-                        onBack = { editing = null },
-                        onSelect = {
-                            onMood(it)
-                            editing = null
-                        },
-                    )
-
-                    WaveSetting.DIVERSITY -> WaveOptionList(
-                        title = "Характер",
-                        options = WAVE_DIVERSITY,
-                        selected = diversity,
-                        onBack = { editing = null },
-                        onSelect = {
-                            onDiversity(it)
-                            editing = null
-                        },
-                    )
-
-                    WaveSetting.LANGUAGE -> WaveOptionList(
-                        title = "Язык",
-                        options = WAVE_LANGUAGES,
-                        selected = language,
-                        onBack = { editing = null },
-                        onSelect = {
-                            onLanguage(it)
-                            editing = null
-                        },
-                    )
-                }
-            }
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(18.dp))
+                .glassSurface(strength = 1.3f)
+                .clickable(onClick = onOpenMenu)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Настройка волны",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                Icons.Filled.ArrowDropDown,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         Row(
@@ -497,6 +439,89 @@ private fun WaveControls(
     }
 }
 
+/**
+ * Содержимое меню настроек волны: список параметров, выбор значения
+ * и запуск волны. Панель — [AppMenuOverlay] в стиле приложения.
+ */
+@Composable
+private fun WaveMenuContent(
+    mood: String,
+    diversity: String,
+    language: String,
+    loading: Boolean,
+    onMood: (String) -> Unit,
+    onDiversity: (String) -> Unit,
+    onLanguage: (String) -> Unit,
+    onStartWave: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var editing by remember { mutableStateOf<WaveSetting?>(null) }
+
+    when (editing) {
+        null -> {
+            WaveSettingRow(
+                title = "Настроение",
+                value = waveLabel(mood, WAVE_MOODS),
+                onClick = { editing = WaveSetting.MOOD },
+            )
+            WaveSettingRow(
+                title = "Характер",
+                value = waveLabel(diversity, WAVE_DIVERSITY),
+                onClick = { editing = WaveSetting.DIVERSITY },
+            )
+            WaveSettingRow(
+                title = "Язык",
+                value = waveLabel(language, WAVE_LANGUAGES),
+                onClick = { editing = WaveSetting.LANGUAGE },
+            )
+            MenuDivider()
+            MenuAction(
+                icon = Icons.Filled.PlayArrow,
+                label = "Запустить волну",
+                tint = MaterialTheme.colorScheme.primary,
+                enabled = !loading,
+                onClick = {
+                    onClose()
+                    onStartWave()
+                },
+            )
+        }
+
+        WaveSetting.MOOD -> WaveOptionList(
+            title = "Настроение",
+            options = WAVE_MOODS,
+            selected = mood,
+            onBack = { editing = null },
+            onSelect = {
+                onMood(it)
+                editing = null
+            },
+        )
+
+        WaveSetting.DIVERSITY -> WaveOptionList(
+            title = "Характер",
+            options = WAVE_DIVERSITY,
+            selected = diversity,
+            onBack = { editing = null },
+            onSelect = {
+                onDiversity(it)
+                editing = null
+            },
+        )
+
+        WaveSetting.LANGUAGE -> WaveOptionList(
+            title = "Язык",
+            options = WAVE_LANGUAGES,
+            selected = language,
+            onBack = { editing = null },
+            onSelect = {
+                onLanguage(it)
+                editing = null
+            },
+        )
+    }
+}
+
 private enum class WaveSetting { MOOD, DIVERSITY, LANGUAGE }
 
 private val WAVE_MOODS = listOf(
@@ -530,29 +555,30 @@ private fun WaveSettingRow(
     value: String,
     onClick: () -> Unit,
 ) {
-    DropdownMenuItem(
-        text = {
-            Column {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextSecondary,
-                )
-                Text(
-                    text = value,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-        },
-        trailingIcon = {
-            Icon(
-                Icons.Filled.ArrowDropDown,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary,
             )
-        },
-        onClick = onClick,
-    )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.bodyLarge,
+            )
+        }
+        Icon(
+            Icons.Filled.ArrowDropDown,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
 }
 
 @Composable
@@ -563,48 +589,23 @@ private fun WaveOptionList(
     onBack: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    DropdownMenuItem(
-        text = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Назад",
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(title, style = MaterialTheme.typography.titleSmall)
-            }
-        },
+    MenuAction(
+        icon = Icons.AutoMirrored.Filled.ArrowBack,
+        label = title,
         onClick = onBack,
     )
-    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+    MenuDivider()
     options.forEach { (value, label) ->
-        DropdownMenuItem(
-            text = { Text(label) },
-            trailingIcon = if (selected == value) {
-                {
-                    Icon(
-                        Icons.Filled.Check,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            } else {
-                null
-            },
+        MenuAction(
+            icon = if (selected == value) Icons.Filled.Check else Icons.Filled.MusicNote,
+            label = label,
+            tint = if (selected == value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             onClick = { onSelect(value) },
         )
     }
 }
 
-
-/**
- * Изолированный сборщик аудио-потоков для волны.
- *
- * Подписка на level/bands/low/mid/high живёт здесь, а не на уровне всего
- * экрана: каждый кадр Visualizer перерисовывает только эту обёртку, а не
- * список треков и остальные элементы главной.
- */
+/** Волна главного экрана: обёртка над VibeWave с настройками из AppSettings. */
 @Composable
 private fun HomeWaveView(
     viewModel: PlayerViewModel,

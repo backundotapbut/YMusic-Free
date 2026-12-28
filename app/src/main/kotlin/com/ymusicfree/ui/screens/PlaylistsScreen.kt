@@ -78,8 +78,12 @@ import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.components.AppMenuOverlay
 import com.ymusicfree.ui.components.CoverArt
+import com.ymusicfree.ui.components.MenuAction
+import com.ymusicfree.ui.components.MenuDivider
 import com.ymusicfree.ui.components.TrackRow
+import com.ymusicfree.ui.components.appMenuBottomPadding
 import com.ymusicfree.ui.components.bottomInsetPadding
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
@@ -116,6 +120,17 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     var replaceTrackId: String? = null
     var playlistCoverKind: Long? = null
     val context = LocalContext.current
+    // Меню «⋮» плейлиста: единая панель в стиле приложения поверх списка.
+    var menuPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    var lastMenuPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    LaunchedEffect(menuPlaylist) {
+        if (menuPlaylist != null) lastMenuPlaylist = menuPlaylist
+    }
+    val detailRoute by viewModel.detail.collectAsStateWithLifecycle()
+    // Переход в плейлист, к исполнителю/альбому или в историю закрывает меню.
+    LaunchedEffect(opened?.kind, detailRoute.route, historyState.open) {
+        menuPlaylist = null
+    }
 
     val audioPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -231,6 +246,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
         return
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -300,10 +316,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                     playlist = playlist,
                     onOpen = { viewModel.openPlaylist(playlist.kind) },
                     onPlay = { viewModel.playPlaylist(playlist.kind) },
-                    onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
-                    onDelete = { deleteConfirmPlaylist = playlist },
-                    onShare = { viewModel.sharePlaylist(playlist) },
-                    onCopyLink = { viewModel.copyPlaylistLink(playlist) },
+                    onMenu = { menuPlaylist = playlist },
                 )
             }
             if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
@@ -314,10 +327,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                     playlist = playlist,
                     onOpen = { viewModel.openPlaylist(playlist.kind) },
                     onPlay = { viewModel.playPlaylist(playlist.kind) },
-                    onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
-                    onDelete = { deleteConfirmPlaylist = playlist },
-                    onShare = { viewModel.sharePlaylist(playlist) },
-                    onCopyLink = { viewModel.copyPlaylistLink(playlist) },
+                    onMenu = { menuPlaylist = playlist },
                 )
             }
             val hasBottomSection = downloadsPlaylist != null || dislikedPlaylist != null
@@ -331,10 +341,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         playlist = playlist,
                         onOpen = { viewModel.openPlaylist(playlist.kind) },
                         onPlay = { viewModel.playPlaylist(playlist.kind) },
-                        onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
-                        onDelete = { deleteConfirmPlaylist = playlist },
-                        onShare = { viewModel.sharePlaylist(playlist) },
-                        onCopyLink = { viewModel.copyPlaylistLink(playlist) },
+                        onMenu = { menuPlaylist = playlist },
                     )
                 }
             }
@@ -344,12 +351,54 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         playlist = playlist,
                         onOpen = { viewModel.openPlaylist(playlist.kind) },
                         onPlay = { viewModel.playPlaylist(playlist.kind) },
-                        onWaveFromPlaylist = { viewModel.playWaveFromPlaylist(playlist.kind) },
-                        onDelete = { deleteConfirmPlaylist = playlist },
-                        onShare = { viewModel.sharePlaylist(playlist) },
-                        onCopyLink = { viewModel.copyPlaylistLink(playlist) },
+                        onMenu = { menuPlaylist = playlist },
                     )
                 }
+            }
+        }
+    }
+
+        AppMenuOverlay(
+            expanded = menuPlaylist != null,
+            onDismiss = { menuPlaylist = null },
+            bottomPadding = appMenuBottomPadding(),
+        ) {
+            val shown = menuPlaylist ?: lastMenuPlaylist
+            if (shown != null && !shown.isVirtual) {
+                MenuAction(
+                    icon = Icons.Filled.Share,
+                    label = "Поделиться",
+                    onClick = {
+                        menuPlaylist = null
+                        viewModel.sharePlaylist(shown)
+                    },
+                )
+                MenuAction(
+                    icon = Icons.Filled.Link,
+                    label = "Скопировать ссылку",
+                    onClick = {
+                        menuPlaylist = null
+                        viewModel.copyPlaylistLink(shown)
+                    },
+                )
+                MenuAction(
+                    icon = Icons.AutoMirrored.Filled.QueueMusic,
+                    label = "Моя волна по плейлисту",
+                    onClick = {
+                        menuPlaylist = null
+                        viewModel.playWaveFromPlaylist(shown.kind)
+                    },
+                )
+                MenuDivider()
+                MenuAction(
+                    icon = Icons.Filled.Delete,
+                    label = "Удалить плейлист",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = {
+                        menuPlaylist = null
+                        deleteConfirmPlaylist = shown
+                    },
+                )
             }
         }
     }
@@ -424,12 +473,8 @@ private fun PlaylistRow(
     playlist: Playlist,
     onOpen: () -> Unit,
     onPlay: () -> Unit,
-    onWaveFromPlaylist: () -> Unit,
-    onDelete: () -> Unit,
-    onShare: () -> Unit = {},
-    onCopyLink: () -> Unit = {},
+    onMenu: () -> Unit,
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -476,54 +521,15 @@ private fun PlaylistRow(
                     )
                 }
             }
-            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(44.dp)) {
-                Icon(
-                    Icons.Default.MoreVert,
-                    contentDescription = "Ещё",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            DropdownMenu(
-                expanded = menuOpen,
-                onDismissRequest = { menuOpen = false },
-            ) {
-                // Волна строится только по реальному плейлисту: у виртуальных
-                // (лайки/дизлайки/скачанные) нет серверного kind.
-                if (!playlist.isVirtual) {
-                    DropdownMenuItem(
-                        text = { Text("Поделиться") },
-                        leadingIcon = { Icon(Icons.Filled.Share, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onShare()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Скопировать ссылку") },
-                        leadingIcon = { Icon(Icons.Filled.Link, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onCopyLink()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Моя волна по плейлисту") },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onWaveFromPlaylist()
-                        },
-                    )
-                }
-                if (!playlist.isVirtual) {
-                    DropdownMenuItem(
-                        text = { Text("Удалить плейлист", color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Icon(Icons.Filled.Delete, contentDescription = null) },
-                        onClick = {
-                            menuOpen = false
-                            onDelete()
-                        },
+            // У виртуальных плейлистов (лайки/дизлайки/скачанные) нет действий
+            // меню, поэтому кнопка «⋮» показывается только у своих плейлистов.
+            if (!playlist.isVirtual) {
+                IconButton(onClick = onMenu, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = "Ещё",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
                     )
                 }
             }

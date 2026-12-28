@@ -60,6 +60,73 @@ data class ArtistCounts(
     val alsoTracks: Int = 0,
 )
 
+/** Статистика исполнителя из /artists/{id}/brief-info → stats. */
+@Serializable
+data class ArtistStats(
+    /** Слушателей за последний месяц. */
+    val lastMonthListeners: Int = 0,
+    /** Прирост (+) или убыль (−) слушателей за месяц. */
+    val lastMonthListenersDelta: Int = 0,
+)
+
+/**
+ * Расширенная страница исполнителя из одного запроса brief-info:
+ * сам исполнитель, статистика, популярные треки/альбомы и похожие артисты.
+ */
+data class ArtistPage(
+    val artist: Artist,
+    val stats: ArtistStats? = null,
+    val popularTracks: List<Track> = emptyList(),
+    val albums: List<Album> = emptyList(),
+    val similarArtists: List<Artist> = emptyList(),
+)
+
+/** Одна страница треков исполнителя (/artists/{id}/tracks). */
+data class ArtistTracksSlice(
+    val tracks: List<Track> = emptyList(),
+    val total: Int = 0,
+    val hasMore: Boolean = false,
+)
+
+/** Счётчики блока «Знакомое нам» (familiar-you/info). */
+data class ArtistFamiliarInfo(
+    val waveTracks: Int = 0,
+    val collectionTracks: Int = 0,
+    val collectionAlbums: Int = 0,
+) {
+    val isEmpty: Boolean
+        get() = waveTracks <= 0 && collectionTracks <= 0 && collectionAlbums <= 0
+}
+
+/** Содержимое блока «Знакомое нам» (familiar-you). */
+data class ArtistFamiliar(
+    val waveTracks: List<Track> = emptyList(),
+    val collectionTracks: List<Track> = emptyList(),
+    val collectionAlbums: List<Album> = emptyList(),
+) {
+    /** Все треки блока без дублей: сначала из коллекции, затем из волны. */
+    val tracks: List<Track>
+        get() = (collectionTracks + waveTracks).distinctBy { it.id }
+}
+
+/** Настройки аккаунта Яндекс Музыки (/account/settings). */
+@Serializable
+data class MusicAccountSettings(
+    /** «Меньше ИИ»: меньше сгенерированного ИИ контента в рекомендациях. */
+    val aiContentReductionEnabled: Boolean = false,
+    /** Детский режим. */
+    val childModEnabled: Boolean = false,
+    /** Пройден ли мастер «Уточнить предпочтения». */
+    val wizardIsPassed: Boolean = false,
+)
+
+/** Жанр из мастера «Уточнить предпочтения» (wizard2-new/get-genres). */
+@Serializable
+data class WizardGenre(
+    val id: String = "",
+    val title: String = "",
+)
+
 @Serializable
 data class Cover(val uri: String = "", val type: String? = null)
 

@@ -55,6 +55,9 @@ fun rememberGlassBackdropState(): GlassBackdropState {
     return remember(layer) { GlassBackdropState(layer) }
 }
 
+/** Текущее состояние захваченного фона (задаётся в MainActivity). */
+val LocalGlassBackdropState = staticCompositionLocalOf<GlassBackdropState?> { null }
+
 /**
  * Рисует [content] и одновременно записывает его в графический слой,
  * который затем используется стеклянными панелями для размытия фона.

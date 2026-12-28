@@ -100,6 +100,12 @@ data class AppSettings(
     val confirmLikeDislike: Boolean = false,
     /** Показывать название альбома в строках треков (по умолчанию скрыто). */
     val showAlbumNames: Boolean = false,
+    /**
+     * Компактное окно входа: когда код уже получен и идёт только ожидание
+     * автоматического входа, показывать небольшую плашку внизу вместо
+     * полноразмерной карточки. По умолчанию включено.
+     */
+    val compactLogin: Boolean = true,
     /** Через сколько мс после ручной прокрутки текста вернуть автопрокрутку (0 — сразу). */
     val lyricsScrollResetMs: Int = 3000,
     /** Режим окрашивания волны: multi — палитра обложки, single — один доминирующий цвет, rainbow — радуга. */
@@ -213,6 +219,7 @@ class SettingsStore(private val context: Context) {
         val SHOW_TRACK_TEXT_IN_PLAYER = booleanPreferencesKey("show_track_text_in_player")
         val CONFIRM_LIKE_DISLIKE = booleanPreferencesKey("confirm_like_dislike")
         val SHOW_ALBUM_NAMES = booleanPreferencesKey("show_album_names")
+        val COMPACT_LOGIN = booleanPreferencesKey("compact_login")
         val LYRICS_SCROLL_RESET_MS = intPreferencesKey("lyrics_scroll_reset_ms")
         val WAVE_COLOR_MODE = stringPreferencesKey("wave_color_mode")
         val WAVE_COLOR_BRIGHTNESS = intPreferencesKey("wave_color_brightness")
@@ -309,6 +316,7 @@ class SettingsStore(private val context: Context) {
             showTrackTextInPlayer = bool(Keys.SHOW_TRACK_TEXT_IN_PLAYER, false),
             confirmLikeDislike = bool(Keys.CONFIRM_LIKE_DISLIKE, false),
             showAlbumNames = bool(Keys.SHOW_ALBUM_NAMES, false),
+            compactLogin = bool(Keys.COMPACT_LOGIN, true),
             lyricsScrollResetMs = int(Keys.LYRICS_SCROLL_RESET_MS, 3000).coerceIn(0, 15000),
             waveColorMode = str(Keys.WAVE_COLOR_MODE, "multi"),
             waveColorBrightness = int(Keys.WAVE_COLOR_BRIGHTNESS, 100).coerceIn(0, 200),

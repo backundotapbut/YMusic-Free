@@ -136,22 +136,11 @@ fun TrackMenuOverlay(
                 targetOffsetY = { it },
                 animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
             ),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
+            modifier = Modifier.fillMaxSize(),
         ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .padding(bottom = bottomPadding)
-                .navigationBarsPadding()
-                .statusBarsPadding()
-                .glassSurface(strength = 2.2f)
-                .consumeClicks()
-                .heightIn(max = 620.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(vertical = 10.dp),
+        AppMenuPanel(
+            onDismiss = onDismiss,
+            bottomPadding = bottomPadding,
         ) {
             Row(
                 modifier = Modifier
@@ -374,20 +363,11 @@ fun PlaylistPickerOverlay(
                 targetOffsetY = { it },
                 animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
             ),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
+            modifier = Modifier.fillMaxSize(),
         ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .padding(bottom = bottomPadding)
-                .navigationBarsPadding()
-                .statusBarsPadding()
-                .glassSurface(strength = 2.2f)
-                .consumeClicks()
-                .padding(vertical = 10.dp),
+        AppMenuPanel(
+            onDismiss = onDismiss,
+            bottomPadding = bottomPadding,
         ) {
             Row(
                 modifier = Modifier

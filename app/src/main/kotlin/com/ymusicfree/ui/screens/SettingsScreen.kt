@@ -20,23 +20,33 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -61,14 +71,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import com.ymusicfree.data.OfflineBehaviour
 import com.ymusicfree.data.QueueEndBehaviour
 import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.WaveStyle
+import com.ymusicfree.data.model.Artist
+import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.WizardState
+import com.ymusicfree.ui.YandexSettingsState
+import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.LocalBottomBarInset
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
@@ -83,7 +101,27 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
     val downloadsSize by viewModel.downloadsSize.collectAsStateWithLifecycle()
     val current by viewModel.currentTrack.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
+    val yandexSettings by viewModel.yandexSettings.collectAsStateWithLifecycle()
+    val wizard by viewModel.wizard.collectAsStateWithLifecycle()
     val context = LocalContext.current
+
+    // Настройки Яндекс Музыки подтягиваются при входе в раздел (если есть токен).
+    LaunchedEffect(auth.hasToken) {
+        if (auth.hasToken) viewModel.loadYandexSettings()
+    }
+
+    if (wizard.open) {
+        WizardDialog(
+            state = wizard,
+            onClose = viewModel::closeWizard,
+            onSelectGenre = viewModel::selectWizardGenre,
+            onBackToGenres = viewModel::wizardBackToGenres,
+            onLoadMore = viewModel::loadMoreWizardArtists,
+            onLike = viewModel::toggleWizardLiked,
+            onUnlike = viewModel::toggleWizardUnliked,
+            onFinish = viewModel::finishWizard,
+        )
+    }
 
     val desktopRulesPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -162,6 +200,28 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                     }
                 }
             }
+            SwitchRow(
+                title = "Компактное окно входа",
+                subtitle = "Показывать вход небольшой плашкой внизу вместо полноразмерного окна: когда код уже получен и идёт автоматический вход, она не мешает приложению. Тап по плашке разворачивает полное окно",
+                checked = settings.compactLogin,
+                onChange = viewModel::setCompactLogin,
+            )
+        }
+
+        SettingsSection(
+            title = "Яндекс Музыка",
+            id = "yandex",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
+            YandexMusicSettingsContent(
+                hasToken = auth.hasToken,
+                state = yandexSettings,
+                onRetry = { viewModel.loadYandexSettings(force = true) },
+                onAiReduction = viewModel::setYandexAiReduction,
+                onChildMode = viewModel::setYandexChildMode,
+                onOpenWizard = viewModel::openWizard,
+            )
         }
 
         SettingsSection(
@@ -1083,6 +1143,345 @@ private fun <T> OptionRow(
                     label = { Text(label) },
                 )
             }
+        }
+    }
+}
+// ── Настройки Яндекс Музыки ────────────────────────────────────────────
+
+/** Содержимое раздела «Яндекс Музыка»: тумблеры аккаунта и вход в мастер предпочтений. */
+@Composable
+private fun YandexMusicSettingsContent(
+    hasToken: Boolean,
+    state: YandexSettingsState,
+    onRetry: () -> Unit,
+    onAiReduction: (Boolean) -> Unit,
+    onChildMode: (Boolean) -> Unit,
+    onOpenWizard: () -> Unit,
+) {
+    if (!hasToken) {
+        Text(
+            text = "Войдите в аккаунт, чтобы менять настройки Яндекс Музыки: «Меньше ИИ», детский режим и предпочтения.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = TextSecondary,
+        )
+        return
+    }
+    val accountSettings = state.settings
+    if (accountSettings == null) {
+        if (state.loading) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = "Загружаем настройки…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary,
+                )
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = state.error ?: "Настройки не загружены",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onRetry) { Text("Повторить") }
+            }
+        }
+        return
+    }
+    SwitchRow(
+        title = "Меньше ИИ",
+        subtitle = "Меньше сгенерированных ИИ треков и рекомендаций в Яндекс Музыке",
+        checked = accountSettings.aiContentReductionEnabled,
+        onChange = onAiReduction,
+    )
+    SwitchRow(
+        title = "Детский режим",
+        subtitle = "Включает детский режим Яндекс Музыки для этого аккаунта",
+        checked = accountSettings.childModEnabled,
+        onChange = onChildMode,
+    )
+    Spacer(Modifier.height(4.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onOpenWizard() }
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Уточнить предпочтения", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "Выбрать жанр и отметить любимых и нелюбимых исполнителей — рекомендации станут точнее",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
+            )
+        }
+        Icon(
+            imageVector = Icons.Filled.Tune,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+        )
+    }
+    if (state.saving) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Сохраняем…",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+            )
+        }
+    } else {
+        Text(
+            text = "Применяется к аккаунту Яндекс Музыки и синхронизируется с другими устройствами",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+        )
+    }
+}
+
+/**
+ * Полноэкранный мастер «Уточнить предпочтения»: выбор жанра, затем разметка
+ * исполнителей «нравится» / «не нравится» и отправка в Яндекс.
+ */
+@Composable
+private fun WizardDialog(
+    state: WizardState,
+    onClose: () -> Unit,
+    onSelectGenre: (String) -> Unit,
+    onBackToGenres: () -> Unit,
+    onLoadMore: () -> Unit,
+    onLike: (Long) -> Unit,
+    onUnlike: (Long) -> Unit,
+    onFinish: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = { if (!state.finishing) onClose() },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .systemBarsPadding()
+                .padding(horizontal = 16.dp),
+        ) {
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { if (state.step == 1) onBackToGenres() else onClose() },
+                    enabled = !state.finishing,
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = if (state.step == 1) "К выбору жанра" else "Закрыть",
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Уточнить предпочтения", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = if (state.step == 0) {
+                            "Шаг 1 из 2 · выберите жанр"
+                        } else {
+                            "Шаг 2 из 2 · отметьте исполнителей"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                    )
+                }
+                IconButton(onClick = onClose, enabled = !state.finishing) {
+                    Icon(Icons.Filled.Close, contentDescription = "Закрыть")
+                }
+            }
+
+            if (state.step == 0) {
+                when {
+                    state.genresLoading -> Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                    }
+
+                    state.genres.isEmpty() -> Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
+                        Text(
+                            text = state.error ?: "Жанры не загрузились",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = onClose) { Text("Закрыть") }
+                    }
+
+                    else -> LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                    ) {
+                        items(state.genres, key = { it.id }) { genre ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onSelectGenre(genre.id) }
+                                    .padding(horizontal = 4.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = genre.title.ifBlank { genre.id },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.ExpandMore,
+                                    contentDescription = null,
+                                    tint = TextSecondary,
+                                    modifier = Modifier.rotate(-90f),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                val genreTitle = state.genres.firstOrNull { it.id == state.genre }?.title
+                    ?: "Микс"
+                Text(
+                    text = "Жанр: $genreTitle",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                )
+                Text(
+                    text = "Лайк — нравится, дизлайк — не нравится. Отмеченные исполнители " +
+                        "попадут в рекомендации, остальные можно пропустить.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                state.error?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
+                }
+                when {
+                    state.artists.isEmpty() && state.artistsLoading -> Box(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                    }
+
+                    state.artists.isEmpty() -> Spacer(Modifier.weight(1f))
+
+                    else -> LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        items(state.artists, key = { it.id }) { artist ->
+                            WizardArtistRow(
+                                artist = artist,
+                                liked = artist.id in state.liked,
+                                unliked = artist.id in state.unliked,
+                                enabled = !state.finishing,
+                                onLike = { onLike(artist.id) },
+                                onUnlike = { onUnlike(artist.id) },
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onLoadMore,
+                        enabled = !state.artistsLoading && !state.finishing,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (state.artistsLoading) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Показать ещё")
+                        }
+                    }
+                    Button(
+                        onClick = onFinish,
+                        enabled = !state.finishing && !state.artistsLoading,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        if (state.finishing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                        } else {
+                            Text("Готово")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WizardArtistRow(
+    artist: Artist,
+    liked: Boolean,
+    unliked: Boolean,
+    enabled: Boolean,
+    onLike: () -> Unit,
+    onUnlike: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CoverArt(
+            track = Track(id = "wizard_${artist.id}", title = artist.name, coverUri = artist.coverUri),
+            boxSize = 48.dp,
+            corner = 24.dp,
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = artist.name,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onLike, enabled = enabled) {
+            Icon(
+                imageVector = Icons.Filled.ThumbUp,
+                contentDescription = "Нравится",
+                tint = if (liked) MaterialTheme.colorScheme.primary else TextSecondary,
+            )
+        }
+        IconButton(onClick = onUnlike, enabled = enabled) {
+            Icon(
+                imageVector = Icons.Filled.ThumbDown,
+                contentDescription = "Не нравится",
+                tint = if (unliked) MaterialTheme.colorScheme.error else TextSecondary,
+            )
         }
     }
 }

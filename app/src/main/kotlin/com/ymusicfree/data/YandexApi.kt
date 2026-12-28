@@ -4,7 +4,14 @@ import android.util.Base64
 import android.util.Log
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.data.model.Artist
+import com.ymusicfree.data.model.ArtistFamiliar
+import com.ymusicfree.data.model.ArtistFamiliarInfo
+import com.ymusicfree.data.model.ArtistPage
+import com.ymusicfree.data.model.ArtistStats
+import com.ymusicfree.data.model.ArtistTracksSlice
 import com.ymusicfree.data.model.Cover
+import com.ymusicfree.data.model.MusicAccountSettings
+import com.ymusicfree.data.model.WizardGenre
 import com.ymusicfree.data.model.HistoryDay
 import com.ymusicfree.data.model.HistorySession
 import com.ymusicfree.data.model.HistoryTrackRef
@@ -404,6 +411,86 @@ class YandexApi(
     }
 
     suspend fun accountUid(): Long? = accountInfo()?.uid
+
+    // ── Настройки Яндекс Музыки ───────────────────────────────────────
+
+    /** Читает настройки аккаунта (/account/settings). */
+    suspend fun accountSettings(): MusicAccountSettings? {
+        val result = get("/account/settings")
+        if (result != null) return parseAccountSettings(result)
+        // Если GET не поддерживается — читаем тем же POST без параметров.
+        val text = post("/account/settings", noBody = true) ?: return null
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        return parseAccountSettings(unwrapResult(obj))
+    }
+
+    /**
+     * Меняет одну настройку аккаунта. Яндекс принимает её query-параметром
+     * POST /account/settings?name=value с пустым телом и возвращает все настройки.
+     */
+    suspend fun updateAccountSetting(name: String, value: Boolean): MusicAccountSettings? {
+        val text = post(
+            "/account/settings",
+            params = mapOf(name to value.toString()),
+            noBody = true,
+        ) ?: return null
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        return parseAccountSettings(unwrapResult(obj))
+    }
+
+    private fun parseAccountSettings(obj: JSONObject): MusicAccountSettings = MusicAccountSettings(
+        aiContentReductionEnabled = obj.optBoolean("aiContentReductionEnabled", false),
+        childModEnabled = obj.optBoolean("childModEnabled", false),
+        wizardIsPassed = obj.optBoolean("wizardIsPassed", true),
+    )
+
+    // ── Мастер «Уточнить предпочтения» (wizard2-new) ─────────────────
+
+    /** Жанры мастера предпочтений. */
+    suspend fun wizardGenres(): List<WizardGenre> {
+        val result = get("/feed/wizard2-new/get-genres") ?: return emptyList()
+        val array = result.optJSONArray("genres") ?: return emptyList()
+        return decodeArray(array) { decode(it, WizardGenre.serializer()) }
+            .filter { it.id.isNotBlank() }
+    }
+
+    /**
+     * Подбирает исполнителей выбранного жанра с учётом уже показанных и
+     * отмеченных («нравится» / «не нравится»).
+     */
+    suspend fun wizardArtists(
+        genre: String,
+        showed: List<Long>,
+        liked: List<Long>,
+        unliked: List<Long>,
+        count: Int = 60,
+    ): List<Artist> {
+        val body = JSONObject()
+            .put("genre", genre)
+            .put("showedArtists", JSONArray(showed))
+            .put("likedArtists", JSONArray(liked))
+            .put("unlikedArtists", JSONArray(unliked))
+            .put("countOfNewArtists", count)
+        val text = post("/feed/wizard2-new/get-artists-by-genre", rawJson = body.toString()) ?: return emptyList()
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
+        val array = unwrapResult(obj).optJSONArray("artists") ?: return emptyList()
+        return decodeArray(array) { decode(it, Artist.serializer()) }
+    }
+
+    /** Отправляет выбранные предпочтения (жанр, любимые и нелюбимые группы). */
+    suspend fun wizardFinish(genre: String, liked: List<Long>, unliked: List<Long>): Boolean {
+        val body = JSONObject()
+            .put("genre", genre)
+            .put("likedArtists", JSONArray(liked))
+            .put("unlikedArtists", JSONArray(unliked))
+        val text = post("/feed/wizard2-new/finish", rawJson = body.toString()) ?: return false
+        return true
+    }
+
+    private fun unwrapResult(obj: JSONObject): JSONObject {
+        if (!obj.has("result")) return obj
+        return obj.optJSONObject("result") ?: if (obj.isNull("result")) obj else JSONObject()
+    }
 
     /** Проверка реального соединения с Яндексом. */
     suspend fun checkConnection(): Boolean = runCatching {
@@ -1876,29 +1963,117 @@ class YandexApi(
 
     // ── Исполнители и альбомы ─────────────────────────────────────────
 
-    suspend fun artistTracks(artistId: Long): List<Track> {
-        val all = mutableListOf<Track>()
-        var page = 0
-        val pageSize = 50
-        while (true) {
-            val result = get(
-                "/artists/$artistId/tracks",
-                mapOf("page" to page.toString(), "page-size" to pageSize.toString()),
-            ) ?: return all
-            val array = result.optJSONArray("tracks") ?: return all
-            val fetched = (0 until array.length()).mapNotNull { index ->
-                decode(array.getJSONObject(index), Track.serializer())
-            }
-            all.addAll(fetched)
-            if (fetched.size < pageSize) return all
-            page++
+    /**
+     * Одна страница треков исполнителя. Страницы грузятся по мере просмотра,
+     * чтобы у артистов с сотнями треков страница открывалась быстро.
+     */
+    suspend fun artistTracksPage(
+        artistId: Long,
+        page: Int,
+        pageSize: Int = 50,
+    ): ArtistTracksSlice? {
+        val result = get(
+            "/artists/$artistId/tracks",
+            mapOf("page" to page.toString(), "page-size" to pageSize.toString()),
+        ) ?: return null
+        val array = result.optJSONArray("tracks") ?: return null
+        val fetched = (0 until array.length()).mapNotNull { index ->
+            decode(array.getJSONObject(index), Track.serializer())
         }
+        val total = result.optJSONObject("pager")?.optInt("total", 0) ?: 0
+        val hasMore = fetched.size >= pageSize && (total <= 0 || (page + 1) * pageSize < total)
+        return ArtistTracksSlice(tracks = fetched, total = total, hasMore = hasMore)
     }
 
     suspend fun artistInfo(artistId: Long): Artist? {
         val result = get("/artists/$artistId/brief-info") ?: return null
         val artist = result.optJSONObject("artist") ?: return null
         return decode(artist, Artist.serializer())
+    }
+
+    /**
+     * Вся шапка страницы исполнителя одним запросом brief-info: сам артист,
+     * статистика слушателей, популярные треки, альбомы и похожие исполнители.
+     */
+    suspend fun artistPage(artistId: Long): ArtistPage? {
+        val result = get("/artists/$artistId/brief-info") ?: return null
+        val artistObj = result.optJSONObject("artist") ?: return null
+        val artist = decode(artistObj, Artist.serializer()) ?: return null
+        val stats = result.optJSONObject("stats")?.let { decode(it, ArtistStats.serializer()) }
+        val popularTracks = result.optJSONArray("tracks")
+            ?.let { array -> decodeArray(array) { decode(it, Track.serializer()) } }
+            ?: result.optJSONArray("popularTracks")
+                ?.let { array -> decodeArray(array) { decode(it, Track.serializer()) } }
+            ?: emptyList()
+        val albums = result.optJSONArray("albums")
+            ?.let { array -> decodeArray(array) { decode(it, Album.serializer()) } }
+            ?: emptyList()
+        val similar = result.optJSONArray("similarArtists")
+            ?.let { array -> decodeArray(array) { decode(it, Artist.serializer()) } }
+            ?: emptyList()
+        return ArtistPage(
+            artist = artist,
+            stats = stats,
+            popularTracks = popularTracks,
+            albums = albums,
+            similarArtists = similar,
+        )
+    }
+
+    /** Счётчики блока «Знакомое нам»: сколько треков в волне и в коллекции. */
+    suspend fun artistFamiliarInfo(artistId: Long): ArtistFamiliarInfo? {
+        val result = get(
+            "/artists/$artistId/familiar-you/info",
+            mapOf("withWaveInfo" to "true", "withCollectionInfo" to "true"),
+        ) ?: return null
+        val wave = result.optJSONObject("wave")
+        val collection = result.optJSONObject("collection")
+        return ArtistFamiliarInfo(
+            waveTracks = wave?.optInt("trackCount", 0) ?: 0,
+            collectionTracks = collection?.optInt("trackCount", 0) ?: 0,
+            collectionAlbums = collection?.optInt("albumCount", 0) ?: 0,
+        )
+    }
+
+    /** Треки и альбомы блока «Знакомое нам» (волна + коллекция). */
+    suspend fun artistFamiliar(artistId: Long): ArtistFamiliar? {
+        val result = get(
+            "/artists/$artistId/familiar-you",
+            mapOf(
+                "waveTracksLimit" to "100",
+                "collectionTracksLimit" to "100",
+                "collectionAlbumsLimit" to "20",
+            ),
+        ) ?: return null
+        val wave = result.optJSONObject("wave")
+        val collection = result.optJSONObject("collection")
+        val waveTracks = wave?.optJSONArray("tracks")
+            ?.let { array -> decodeArray(array) { decode(it, Track.serializer()) } }
+            ?: emptyList()
+        val collectionTracks = collection?.optJSONArray("tracks")
+            ?.let { array -> decodeArray(array) { decode(it, Track.serializer()) } }
+            ?: emptyList()
+        val collectionAlbums = collection?.optJSONArray("albums")
+            ?.let { array -> decodeArray(array) { decode(it, Album.serializer()) } }
+            ?: emptyList()
+        return ArtistFamiliar(
+            waveTracks = waveTracks,
+            collectionTracks = collectionTracks,
+            collectionAlbums = collectionAlbums,
+        )
+    }
+
+    /** Похожие исполнители (запасной эндпоинт, если их нет в brief-info). */
+    suspend fun similarArtists(artistId: Long): List<Artist> {
+        val result = get("/artists/$artistId/blocks/similar-artists") ?: return emptyList()
+        val items = result.optJSONArray("items") ?: return emptyList()
+        return buildList {
+            for (index in 0 until items.length()) {
+                val item = items.optJSONObject(index) ?: continue
+                val artist = item.optJSONObject("data")?.optJSONObject("artist") ?: continue
+                decode(artist, Artist.serializer())?.let { add(it) }
+            }
+        }
     }
 
     suspend fun albumWithTracks(albumId: Long): AlbumWithTracks? {
@@ -1974,6 +2149,15 @@ class YandexApi(
 
     private fun <T> decode(obj: JSONObject, serializer: kotlinx.serialization.KSerializer<T>): T? =
         runCatching { json.decodeFromString(serializer, obj.toString()) }.getOrNull()
+
+    /** Разбирает JSON-массив, молча пропуская элементы, которые не удалось декодировать. */
+    private inline fun <T> decodeArray(array: JSONArray, decode: (JSONObject) -> T?): List<T> =
+        buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                decode(item)?.let { add(it) }
+            }
+        }
 
     private fun JSONObject.optStringOrNull(key: String): String? =
         if (isNull(key)) null else optString(key).takeIf { it.isNotBlank() }

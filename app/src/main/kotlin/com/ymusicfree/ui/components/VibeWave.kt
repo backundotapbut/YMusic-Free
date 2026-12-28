@@ -777,7 +777,7 @@ private class VibeRenderer {
 
         // Скорость движения зависит от реального звука: в спокойных местах
         // волна «дышит» медленно, на басах и киках ускоряется. В паузе она
-        // продолжает заметно двигаться (базовая скорость 0.16, с учётом
+        // продолжает заметно двигаться (базовая скорость 0.21, с учётом
         // «Скорость движения»), но без буста от энергии трека.
         // Скорость движения зависит только от баса и середины (кики, бас-лайн):
         // высокие (хэты, тарелки) скорость не разгоняют, они отвечают за лучи.
@@ -790,7 +790,7 @@ private class VibeRenderer {
         val motion = if (reduceMotion) 0.35f else 1f
         // Энергия трека лишь слегка ускоряет движение и только при игре.
         val trackBoost = if (playing) externalEnergy * energyStrength * 0.10f else 0f
-        val baseEnergy = if (playing) 0.12f + 0.78f * motionDrive else 0.16f
+        val baseEnergy = if (playing) 0.12f + 0.78f * motionDrive else 0.21f
         val targetEnergy = baseEnergy * motion + trackBoost
         energy += (targetEnergy - energy) * min(1f, dtMs / 320f)
         // motionSpeed — пользовательское усиление скорости движения (настройка
