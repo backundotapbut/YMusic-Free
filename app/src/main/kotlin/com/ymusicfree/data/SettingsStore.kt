@@ -106,8 +106,15 @@ data class AppSettings(
      * полноразмерной карточки. По умолчанию включено.
      */
     val compactLogin: Boolean = true,
+    /** Показывать вкладку «Тренды» (коллекция) в нижней навигации. По умолчанию включена. */
+    val showTrendsTab: Boolean = true,
     /** Через сколько мс после ручной прокрутки текста вернуть автопрокрутку (0 — сразу). */
     val lyricsScrollResetMs: Int = 3000,
+    /**
+     * Задержка текста при выводе звука на Bluetooth (мс): компенсирует задержку
+     * соединения. 0 — выключено. Действует только при активном Bluetooth-выходе.
+     */
+    val lyricsBluetoothDelayMs: Int = 0,
     /** Режим окрашивания волны: multi — палитра обложки, single — один доминирующий цвет, rainbow — радуга. */
     val waveColorMode: String = "multi",
     val waveColorBrightness: Int = 100,       // 0..200 %
@@ -220,7 +227,9 @@ class SettingsStore(private val context: Context) {
         val CONFIRM_LIKE_DISLIKE = booleanPreferencesKey("confirm_like_dislike")
         val SHOW_ALBUM_NAMES = booleanPreferencesKey("show_album_names")
         val COMPACT_LOGIN = booleanPreferencesKey("compact_login")
+        val SHOW_TRENDS_TAB = booleanPreferencesKey("show_trends_tab")
         val LYRICS_SCROLL_RESET_MS = intPreferencesKey("lyrics_scroll_reset_ms")
+        val LYRICS_BLUETOOTH_DELAY_MS = intPreferencesKey("lyrics_bluetooth_delay_ms")
         val WAVE_COLOR_MODE = stringPreferencesKey("wave_color_mode")
         val WAVE_COLOR_BRIGHTNESS = intPreferencesKey("wave_color_brightness")
         val WAVE_COLOR_CONTRAST = intPreferencesKey("wave_color_contrast")
@@ -317,7 +326,9 @@ class SettingsStore(private val context: Context) {
             confirmLikeDislike = bool(Keys.CONFIRM_LIKE_DISLIKE, false),
             showAlbumNames = bool(Keys.SHOW_ALBUM_NAMES, false),
             compactLogin = bool(Keys.COMPACT_LOGIN, true),
+            showTrendsTab = bool(Keys.SHOW_TRENDS_TAB, true),
             lyricsScrollResetMs = int(Keys.LYRICS_SCROLL_RESET_MS, 3000).coerceIn(0, 15000),
+            lyricsBluetoothDelayMs = int(Keys.LYRICS_BLUETOOTH_DELAY_MS, 0).coerceIn(0, 2000),
             waveColorMode = str(Keys.WAVE_COLOR_MODE, "multi"),
             waveColorBrightness = int(Keys.WAVE_COLOR_BRIGHTNESS, 100).coerceIn(0, 200),
             waveColorContrast = int(Keys.WAVE_COLOR_CONTRAST, 100).coerceIn(50, 200),

@@ -15,6 +15,14 @@ import com.ymusicfree.data.model.WizardGenre
 import com.ymusicfree.data.model.HistoryDay
 import com.ymusicfree.data.model.HistorySession
 import com.ymusicfree.data.model.HistoryTrackRef
+import com.ymusicfree.data.model.InStyleGroup
+import com.ymusicfree.data.model.LandingBlockRef
+import com.ymusicfree.data.model.LandingCard
+import com.ymusicfree.data.model.LandingCardKind
+import com.ymusicfree.data.model.LandingCategory
+import com.ymusicfree.data.model.LandingSection
+import com.ymusicfree.data.model.LandingSectionStyle
+import com.ymusicfree.data.model.LandingTab
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.PlaylistOwner
 import com.ymusicfree.data.model.QueueKind
@@ -24,6 +32,9 @@ import com.ymusicfree.data.model.SearchBundle
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.data.model.FlexibleTrackIdSerializer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -2145,6 +2156,399 @@ class YandexApi(
         }
     }
 
+    // ── Коллекция (landing) ────────────────────────────────────────────
+
+    /** Вкладки и блоки страницы коллекции (/landing/skeleton/main). */
+    suspend fun landingMain(): List<LandingTab> {
+        val result = get("/landing/skeleton/main", params = mapOf("showWizard" to "false")) ?: return emptyList()
+        val tabs = result.optJSONArray("blocks").objectList()
+            .firstOrNull { it.optString("type") == "TABS" }
+            ?.optJSONObject("data")
+            ?.optJSONArray("tabs")
+            .objectList()
+        return tabs.mapNotNull { tab ->
+            val id = tab.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val blocks = tab.optJSONArray("blocks").objectList().mapNotNull { block ->
+                val data = block.optJSONObject("data") ?: JSONObject()
+                LandingBlockRef(
+                    id = block.optString("id"),
+                    type = block.optString("type"),
+                    title = data.optString("title"),
+                    description = data.optStringOrNull("description"),
+                    sourceUri = data.optJSONObject("source")?.optStringOrNull("uri"),
+                    playlistType = data.optStringOrNull("playlistType"),
+                )
+            }
+            LandingTab(id = id, title = tab.optString("title"), blocks = blocks)
+        }
+    }
+
+    /** Загружает поддерживаемые блоки коллекции (не более 6 запросов одновременно). */
+    suspend fun landingSections(refs: List<LandingBlockRef>): List<LandingSection> {
+        val useful = refs.filter { ref ->
+            !ref.sourceUri.isNullOrBlank() && ref.type !in IGNORED_LANDING_TYPES
+        }
+        if (useful.isEmpty()) return emptyList()
+        val sections = ArrayList<LandingSection>(useful.size)
+        for (chunk in useful.chunked(6)) {
+            val loaded = coroutineScope {
+                chunk.map { ref ->
+                    async {
+                        runCatching { landingSection(ref) }.getOrNull()
+                    }
+                }.awaitAll()
+            }
+            loaded.filterNotNull().let(sections::addAll)
+        }
+        return sections
+    }
+
+    /** Категория «Новые релизы»: полная лента альбомов (до 100 штук). */
+    suspend fun landingNewReleases(): LandingSection? {
+        val payload = get(
+            "/landing/block/NEWRELEASES/entities",
+            params = mapOf("page" to "0", "pageSize" to "100"),
+        ) ?: return null
+        val cards = payload.optJSONArray("items").objectList().mapNotNull { item ->
+            val data = item.optJSONObject("data") ?: item
+            parseLandingAlbumCard(data.optJSONObject("album"), data.optJSONArray("artists"))
+        }
+        if (cards.isEmpty()) return null
+        return LandingSection(
+            id = LandingCategory.NEW_RELEASES,
+            type = "NEW_RELEASES",
+            title = payload.optString("title").ifBlank { "Новые релизы" },
+            style = LandingSectionStyle.GRID,
+            cards = cards,
+        )
+    }
+
+    /** Категория «В стиле {авторы}»: группы по артистам с альбомами. */
+    suspend fun landingInStyle(): LandingSection? {
+        val payload = get("/landing-blocks/in-style") ?: return null
+        val groups = parseLandingInStyle(payload)
+        if (groups.isEmpty()) return null
+        return LandingSection(
+            id = LandingCategory.IN_STYLE,
+            type = "IN_STYLE",
+            title = "В стиле",
+            style = LandingSectionStyle.IN_STYLE,
+            groups = groups,
+        )
+    }
+
+    /** Категория «Премьера»: плейлист новых треков для пользователя. */
+    suspend fun landingPremiere(): LandingSection? {
+        val payload = get("/landing/block/premiere/smart-open-playlist/RECENT_TRACKS") ?: return null
+        val ref = LandingBlockRef(
+            id = LandingCategory.PREMIERE,
+            type = "SMART_OPEN_PLAYLIST",
+            title = "Премьера",
+            description = "Лучшие новые треки для вас",
+        )
+        return parseLandingPlaylistSection(ref, payload)
+    }
+
+    /** Категория «Настроили для вас»: персональные плейлисты. */
+    suspend fun landingPersonalPlaylists(): LandingSection? {
+        val payload = get("/landing-blocks/personal-playlists") ?: return null
+        val cards = parseLandingCardItems(payload.optJSONArray("items"))
+        if (cards.isEmpty()) return null
+        return LandingSection(
+            id = LandingCategory.PERSONAL,
+            type = "PERSONAL_PLAYLISTS",
+            title = "Настроили для вас",
+            cards = cards,
+        )
+    }
+
+    private suspend fun landingSection(ref: LandingBlockRef): LandingSection? {
+        val uri = ref.sourceUri?.takeIf { it.isNotBlank() } ?: return null
+        val payload = get(uri) ?: return null
+        return parseLandingSection(ref, payload)
+    }
+
+    private fun parseLandingSection(ref: LandingBlockRef, payload: JSONObject): LandingSection? {
+        val title = ref.title.ifBlank { payload.optString("title") }
+        val description = ref.description ?: payload.optStringOrNull("description")
+        return when (ref.type) {
+            "NEW_RELEASES", "EDITORIAL_NEW_RELEASES" -> {
+                val cards = parseLandingNewReleases(payload.optJSONArray("newReleases"))
+                if (cards.isEmpty()) null else LandingSection(
+                    id = ref.id,
+                    type = ref.type,
+                    title = title,
+                    description = description,
+                    cards = cards,
+                )
+            }
+            "IN_STYLE" -> {
+                val groups = parseLandingInStyle(payload)
+                if (groups.isEmpty()) null else LandingSection(
+                    id = ref.id,
+                    type = ref.type,
+                    title = title.ifBlank { "В стиле" },
+                    description = description,
+                    style = LandingSectionStyle.IN_STYLE,
+                    groups = groups,
+                )
+            }
+            "SMART_OPEN_PLAYLIST", "OPEN_PLAYLIST" -> parseLandingPlaylistSection(ref, payload)
+            "ALBUM_PROMO", "SIMPLE_ALBUM_PROMO" -> {
+                val cards = payload.optJSONArray("albumBanners").objectList().mapNotNull { banner ->
+                    parseLandingAlbumCard(banner.optJSONObject("album"), banner.optJSONArray("artists"))
+                }
+                if (cards.isEmpty()) null else LandingSection(
+                    id = ref.id,
+                    type = ref.type,
+                    title = title,
+                    description = description,
+                    cards = cards,
+                )
+            }
+            "RECOMMENDED_PLAYLISTS", "PERSONAL_PLAYLISTS" -> {
+                val cards = parseLandingCardItems(payload.optJSONArray("items"))
+                if (cards.isEmpty()) null else LandingSection(
+                    id = ref.id,
+                    type = ref.type,
+                    title = title,
+                    description = description,
+                    cards = cards,
+                )
+            }
+            "CHART_TRACKS" -> {
+                val tracks = parseLandingTracks(payload.optJSONArray("tracks"))
+                if (tracks.isEmpty()) null else LandingSection(
+                    id = ref.id,
+                    type = ref.type,
+                    title = title,
+                    description = description,
+                    style = LandingSectionStyle.TRACKS,
+                    tracks = tracks,
+                )
+            }
+            else -> parseLandingGenericSection(ref, payload, title, description)
+        }
+    }
+
+    /** Универсальный разбор редакционных подборок: items с playlist/album/artist. */
+    private fun parseLandingGenericSection(
+        ref: LandingBlockRef,
+        payload: JSONObject,
+        title: String,
+        description: String?,
+    ): LandingSection? {
+        val cards = ArrayList<LandingCard>()
+        cards.addAll(parseLandingCardItems(payload.optJSONArray("items")))
+        if (cards.isEmpty()) {
+            payload.optJSONArray("playlists").objectList().forEach { obj ->
+                parseLandingPlaylistCard(obj)?.let(cards::add)
+            }
+            payload.optJSONArray("newPlaylists").objectList().forEach { obj ->
+                parseLandingPlaylistCard(obj.optJSONObject("playlist") ?: obj)?.let(cards::add)
+            }
+            payload.optJSONArray("albums").objectList().forEach { obj ->
+                parseLandingAlbumCard(obj.optJSONObject("album") ?: obj, obj.optJSONArray("artists"))?.let(cards::add)
+            }
+            payload.optJSONArray("newReleases").objectList().forEach { obj ->
+                parseLandingAlbumCard(obj.optJSONObject("album"), obj.optJSONArray("artists"))?.let(cards::add)
+            }
+            payload.optJSONArray("artists").objectList().forEach { obj ->
+                parseLandingArtistCard(obj.optJSONObject("artist") ?: obj)?.let(cards::add)
+            }
+        }
+        if (cards.isNotEmpty()) {
+            return LandingSection(
+                id = ref.id,
+                type = ref.type,
+                title = title,
+                description = description,
+                cards = cards.distinctBy { "${it.kind}:${it.id}" },
+            )
+        }
+        val tracks = parseLandingTracks(payload.optJSONArray("tracks"))
+        if (tracks.isEmpty()) return null
+        return LandingSection(
+            id = ref.id,
+            type = ref.type,
+            title = title,
+            description = description,
+            style = LandingSectionStyle.TRACKS,
+            tracks = tracks,
+        )
+    }
+
+    private fun parseLandingCardItems(items: JSONArray?): List<LandingCard> =
+        items.objectList().mapNotNull { item ->
+            val data = item.optJSONObject("data") ?: item
+            val type = item.optString("type")
+            when {
+                data.has("playlist") -> parseLandingPlaylistCard(data)
+                data.has("album") -> parseLandingAlbumCard(data.optJSONObject("album"), data.optJSONArray("artists"))
+                data.has("artist") -> parseLandingArtistCard(data.optJSONObject("artist"))
+                type.startsWith("playlist") -> parseLandingPlaylistCard(data)
+                type.startsWith("album") || type.startsWith("new_release") ->
+                    parseLandingAlbumCard(data, data.optJSONArray("artists"))
+                type.startsWith("artist") -> parseLandingArtistCard(data)
+                data.has("kind") -> parseLandingPlaylistCard(data)
+                data.has("title") && (data.has("cover") || data.has("coverUri")) && data.has("artists") ->
+                    parseLandingAlbumCard(data, data.optJSONArray("artists"))
+                else -> null
+            }
+        }.distinctBy { "${it.kind}:${it.id}" }
+
+    private fun parseLandingNewReleases(array: JSONArray?): List<LandingCard> =
+        array.objectList().mapNotNull { item ->
+            parseLandingAlbumCard(item.optJSONObject("album"), item.optJSONArray("artists"))
+                ?: parseLandingAlbumCard(item, item.optJSONArray("artists"))
+        }.distinctBy { it.id }
+
+    private fun parseLandingPlaylistSection(ref: LandingBlockRef, payload: JSONObject): LandingSection? {
+        val pObj = payload.optJSONObject("playlist") ?: return null
+        val uid = pObj.optLong("uid")
+        val kind = pObj.optLong("kind")
+        val coverUri = payload.optJSONObject("cover")?.optStringOrNull("uri")
+            ?: pObj.optJSONObject("cover")?.optStringOrNull("uri")
+            ?: pObj.optStringOrNull("ogImage")
+        val tracks = parseLandingTracks(payload.optJSONArray("tracks")).distinctBy { it.id }
+        if (tracks.isEmpty() && kind == 0L) return null
+        val title = pObj.optString("title").ifBlank { ref.title.ifBlank { "Плейлист" } }
+        val playlist = Playlist(
+            kind = kind,
+            uid = uid,
+            title = title,
+            description = ref.description ?: pObj.optStringOrNull("description"),
+            trackCount = tracks.size.takeIf { it > 0 } ?: pObj.optInt("trackCount", 0),
+            cover = coverUri?.let { Cover(uri = it) },
+        )
+        return LandingSection(
+            id = ref.id,
+            type = ref.type,
+            title = ref.title.ifBlank { title },
+            description = ref.description ?: pObj.optStringOrNull("description"),
+            style = LandingSectionStyle.PLAYLIST,
+            tracks = tracks,
+            playlist = playlist,
+            coverUri = coverUri,
+        )
+    }
+
+    private fun parseLandingInStyle(payload: JSONObject): List<InStyleGroup> =
+        payload.optJSONArray("inStyleTabs").objectList().mapNotNull { tab ->
+            val name = tab.optString("title")
+            val artist = Artist(
+                id = tab.optLong("id"),
+                name = name,
+                cover = tab.optJSONObject("cover")?.optStringOrNull("uri")?.let { Cover(uri = it) },
+            )
+            val albums = tab.optJSONArray("items").objectList().mapNotNull { item ->
+                parseLandingAlbumCard(item.optJSONObject("album") ?: item, item.optJSONArray("artists"))
+            }.distinctBy { it.id }
+            if (albums.isEmpty()) return@mapNotNull null
+            InStyleGroup(artist = artist, albums = albums)
+        }
+
+    private fun parseLandingPlaylistCard(data: JSONObject): LandingCard? {
+        val p = data.optJSONObject("playlist") ?: data.takeIf { it.has("kind") } ?: return null
+        val kind = p.optLong("kind")
+        if (kind == 0L) return null
+        val uid = p.optLong("uid")
+        val title = p.optString("title")
+        val coverUri = p.optJSONObject("cover")?.optStringOrNull("uri")
+            ?: p.optStringOrNull("coverUri")
+            ?: data.optJSONObject("cover")?.optStringOrNull("uri")
+        val desc = data.optStringOrNull("description") ?: p.optStringOrNull("description")
+        val trackCount = p.optInt("trackCount", 0).takeIf { it > 0 } ?: data.optInt("trackCount", 0)
+        val likes = data.optLong("likesCount", 0)
+        val subtitle = desc?.takeIf { it.isNotBlank() } ?: listOfNotNull(
+            trackCount.takeIf { it > 0 }?.let { "$it треков" },
+            likes.takeIf { it > 0 }?.let { "$it лайков" },
+        ).joinToString(" · ")
+        val playlist = Playlist(
+            kind = kind,
+            uid = uid,
+            title = title,
+            description = desc,
+            trackCount = trackCount,
+            cover = coverUri?.let { Cover(uri = it) },
+        )
+        return LandingCard(
+            kind = LandingCardKind.PLAYLIST,
+            id = "$uid:$kind",
+            title = title,
+            subtitle = subtitle,
+            coverUri = coverUri,
+            playlist = playlist,
+        )
+    }
+
+    private fun parseLandingAlbumCard(albumObj: JSONObject?, artistsArr: JSONArray?): LandingCard? {
+        val a = albumObj ?: return null
+        val id = a.optLong("id")
+        if (id == 0L) return null
+        val title = a.optString("title")
+        val coverUri = a.optJSONObject("cover")?.optStringOrNull("uri")
+            ?: a.optStringOrNull("coverUri")
+            ?: a.optStringOrNull("ogImage")
+        val artists = parseLandingArtists(artistsArr ?: a.optJSONArray("artists"))
+        val year = a.optInt("year", 0).takeIf { it > 0 }
+            ?: a.optStringOrNull("releaseDate")?.take(4)?.toIntOrNull()
+        val album = Album(
+            id = id,
+            title = title,
+            year = year,
+            coverUri = coverUri,
+            type = a.optStringOrNull("albumType") ?: a.optStringOrNull("type"),
+            trackCount = a.optInt("trackCount", 0),
+            artists = artists,
+        )
+        val subtitle = artists.joinToString(", ") { it.name }.ifBlank { year?.toString().orEmpty() }
+        return LandingCard(
+            kind = LandingCardKind.ALBUM,
+            id = id.toString(),
+            title = title,
+            subtitle = subtitle,
+            coverUri = coverUri,
+            album = album,
+        )
+    }
+
+    private fun parseLandingArtistCard(obj: JSONObject?): LandingCard? {
+        val a = obj ?: return null
+        val id = a.optLong("id")
+        if (id == 0L) return null
+        val name = a.optString("name").ifBlank { a.optString("title") }
+        val coverUri = a.optJSONObject("cover")?.optStringOrNull("uri")
+            ?: a.optStringOrNull("coverUri")
+            ?: a.optStringOrNull("ogImage")
+        val artist = Artist(id = id, name = name, cover = coverUri?.let { Cover(uri = it) })
+        return LandingCard(
+            kind = LandingCardKind.ARTIST,
+            id = id.toString(),
+            title = name,
+            subtitle = "Исполнитель",
+            coverUri = coverUri,
+            artist = artist,
+        )
+    }
+
+    private fun parseLandingArtists(array: JSONArray?): List<Artist> =
+        array.objectList().mapNotNull { obj ->
+            val id = obj.optLong("id")
+            val name = obj.optString("name").ifBlank { obj.optString("title") }
+            if (id == 0L && name.isBlank()) return@mapNotNull null
+            val coverUri = obj.optJSONObject("cover")?.optStringOrNull("uri")
+                ?: obj.optStringOrNull("coverUri")
+                ?: obj.optStringOrNull("ogImage")
+            Artist(id = id, name = name, cover = coverUri?.let { Cover(uri = it) })
+        }
+
+    private fun parseLandingTracks(array: JSONArray?): List<Track> =
+        array.objectList().mapNotNull { item ->
+            val obj = item.optJSONObject("track") ?: item
+            decode(obj, Track.serializer()) ?: lenientTrack(obj)
+        }
+
     // ── Утилиты ───────────────────────────────────────────────────────
 
     private fun <T> decode(obj: JSONObject, serializer: kotlinx.serialization.KSerializer<T>): T? =
@@ -2306,6 +2710,13 @@ class YandexApi(
                 "(KHTML, like Gecko) YandexMusic/5.130.1 Chrome/140.0.7339.133 " +
                 "Electron/38.2.2 Safari/537.36"
         private const val TRANSPORT = "raw"
+
+        /** Типы блоков коллекции, которые приложение пока не отображает. */
+        private val IGNORED_LANDING_TYPES = setOf(
+            "SPECIAL", "DYNAMIC_BANNER", "MIXES_MUSIC", "DONATIONS",
+            "CONCERTS_PERSONAL", "CONCERTS_TOP", "NEUROMUSIC",
+            "LIKES_AND_HISTORY", "WAVES", "SETS_BY_WAVES",
+        )
 
         /** Полный список кодеков, который шлёт десктоп для UGC-потока. */
         private val UGC_CODECS = listOf(

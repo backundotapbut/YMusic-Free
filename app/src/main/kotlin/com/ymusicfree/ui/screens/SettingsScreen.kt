@@ -280,6 +280,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 checked = settings.showAlbumNames,
                 onChange = viewModel::setShowAlbumNames,
             )
+            SwitchRow(
+                title = "Вкладка «Тренды»",
+                subtitle = "Показывать вкладку «Тренды» (коллекция: «Для вас», «Тренды», «Новые релизы», «В стиле …», «Премьера», «Настроили для вас») между «Плейлистами» и «Поиском». По умолчанию включена",
+                checked = settings.showTrendsTab,
+                onChange = viewModel::setShowTrendsTab,
+            )
             OptionRow(
                 title = "Фон плеера без аппаратного размытия",
                 options = listOf(
@@ -828,6 +834,28 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 defaultValue = 3000f,
                 onChange = { viewModel.setLyricsScrollResetMs(it.roundToInt()) },
                 onReset = { viewModel.setLyricsScrollResetMs(3000) },
+            )
+            SliderRow(
+                title = "Задержка текста по Bluetooth",
+                valueText = if (settings.lyricsBluetoothDelayMs == 0) {
+                    "выкл"
+                } else {
+                    "${settings.lyricsBluetoothDelayMs} мс"
+                },
+                value = settings.lyricsBluetoothDelayMs.toFloat(),
+                range = 0f..2000f,
+                steps = 39,
+                defaultValue = 0f,
+                onChange = { viewModel.setLyricsBluetoothDelayMs(it.roundToInt()) },
+                onReset = { viewModel.setLyricsBluetoothDelayMs(0) },
+            )
+            Text(
+                "Компенсирует задержку звука при выводе на Bluetooth-наушники или колонку: " +
+                    "текст и подсветка строк/слов сдвигаются вперёд на выбранное время (шаг 50 мс). " +
+                    "Действует только пока активен Bluetooth-выход; на динамике и проводных наушниках " +
+                    "задержка не применяется.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary,
             )
         }
 

@@ -37,6 +37,7 @@ import coil.request.ImageRequest
 import com.ymusicfree.data.AppSettings
 import com.ymusicfree.data.YandexApi
 import com.ymusicfree.data.model.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -157,15 +158,29 @@ object CoverColors {
         _palettes.value[key]?.let { return it }
         if (key in failed || !inFlight.add(key)) return null
         return try {
+            var networkError = false
             val colors = withContext(Dispatchers.IO) {
-                if (options.mode == "rainbow") {
-                    rainbowPalette(options)
-                } else {
-                    loadBitmap(url, context)?.let { extractVibeColors(it, options) }
+                try {
+                    if (options.mode == "rainbow") {
+                        rainbowPalette(options)
+                    } else {
+                        loadBitmap(url, context)?.let { extractVibeColors(it, options) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    // Отмена корутины (уход с экрана) — не ошибка загрузки.
+                    throw cancelled
+                } catch (error: Throwable) {
+                    // Нет сети / таймаут / обрыв соединения (например, в лифте):
+                    // палитра не критична, поэтому тихо откатываемся на запасные
+                    // цвета, иначе исключение в LaunchedEffect роняет приложение.
+                    networkError = true
+                    null
                 }
             }
             if (colors.isNullOrEmpty()) {
-                failed.add(key)
+                // Неудачную загрузку из-за сети не запоминаем навсегда:
+                // при следующем появлении обложки попробуем снова.
+                if (!networkError) failed.add(key)
                 null
             } else {
                 put(url, colors, options)
@@ -215,8 +230,13 @@ object CoverColors {
                     connectTimeout = 15_000
                     readTimeout = 15_000
                 }
-                connection.inputStream.use { input ->
-                    BitmapFactory.decodeStream(input)
+                try {
+                    if (connection.responseCode !in 200..299) return null
+                    connection.inputStream.use { input ->
+                        BitmapFactory.decodeStream(input)
+                    }
+                } finally {
+                    connection.disconnect()
                 }
             }
         }

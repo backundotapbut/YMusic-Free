@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -114,6 +115,7 @@ import com.ymusicfree.ui.screens.HomeScreen
 import com.ymusicfree.ui.screens.PlaylistsScreen
 import com.ymusicfree.ui.screens.SearchScreen
 import com.ymusicfree.ui.screens.SettingsScreen
+import com.ymusicfree.ui.screens.TrendsScreen
 import com.ymusicfree.ui.theme.GlassStyle
 import com.ymusicfree.ui.theme.LocalGlassStyle
 import com.ymusicfree.ui.theme.TextSecondary
@@ -148,6 +150,7 @@ class MainActivity : ComponentActivity() {
 private enum class Tab(val label: String, val icon: ImageVector) {
     Home("Главная", Icons.Filled.Home),
     Playlists("Плейлисты", Icons.AutoMirrored.Filled.QueueMusic),
+    Trends("Тренды", Icons.Filled.TrendingUp),
     Search("Поиск", Icons.Filled.Search),
     Settings("Настройки", Icons.Filled.Settings),
 }
@@ -304,6 +307,13 @@ fun AppRoot(viewModel: PlayerViewModel) {
         (auth.deviceCode != null && auth.waiting)
     val compactLoginActive = showLogin && settings.compactLogin && !loginExpanded && canCompactLogin
     LaunchedEffect(auth.deviceCode) { loginExpanded = false }
+    // Вкладка «Тренды» отключается в настройках (по умолчанию включена).
+    val visibleTabs = remember(settings.showTrendsTab) {
+        Tab.entries.filter { it != Tab.Trends || settings.showTrendsTab }
+    }
+    LaunchedEffect(settings.showTrendsTab) {
+        if (!settings.showTrendsTab && tab == Tab.Trends) tab = Tab.Home
+    }
     val glassEnabled = settings.themeGlass
     val overlayOpen = showMenu || showPicker || showInfo || replacementsOpen ||
         appMenuHost.visible
@@ -480,6 +490,12 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                                     ratingConfirmation == null,
                                             )
                                             Tab.Playlists -> PlaylistsScreen(viewModel = viewModel)
+                                            Tab.Trends -> TrendsScreen(
+                                                viewModel = viewModel,
+                                                // Плейлист из коллекции открывается на вкладке
+                                                // «Плейлисты»: там живёт экран плейлиста.
+                                                onOpenPlaylist = { tab = Tab.Playlists },
+                                            )
                                             Tab.Search -> SearchScreen(viewModel = viewModel)
                                             Tab.Settings -> SettingsScreen(viewModel = viewModel)
                                         }
@@ -533,6 +549,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     }
                                     GlassNavBar(
                                         current = tab,
+                                        tabs = visibleTabs,
                                         backdrop = glassBackdrop,
                                         onSelect = {
                                             viewModel.closeDetail()
@@ -814,6 +831,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
 @Composable
 private fun GlassNavBar(
     current: Tab,
+    tabs: List<Tab>,
     backdrop: GlassBackdropState?,
     onSelect: (Tab) -> Unit,
 ) {
@@ -837,7 +855,7 @@ private fun GlassNavBar(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Tab.entries.forEach { entry ->
+            tabs.forEach { entry ->
                 val selected = entry == current
                 Column(
                     modifier = Modifier

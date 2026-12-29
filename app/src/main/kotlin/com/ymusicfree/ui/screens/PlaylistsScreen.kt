@@ -49,6 +49,14 @@ import androidx.compose.material.icons.filled.Share
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -123,6 +131,9 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     // Меню «⋮» плейлиста: единая панель в стиле приложения поверх списка.
     var menuPlaylist by remember { mutableStateOf<Playlist?>(null) }
     var lastMenuPlaylist by remember { mutableStateOf<Playlist?>(null) }
+    // Снимок открытого плейлиста: closePlaylist() сразу очищает треки,
+    // а анимации закрытия нужно чем-то их дорисовать.
+    var lastDetailSnapshot by remember { mutableStateOf<PlaylistDetailSnapshot?>(null) }
     LaunchedEffect(menuPlaylist) {
         if (menuPlaylist != null) lastMenuPlaylist = menuPlaylist
     }
@@ -185,68 +196,120 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
 
     LaunchedEffect(Unit) { viewModel.loadPlaylists() }
 
-    if (historyState.open) {
-        HistoryScreen(viewModel)
-        return
-    }
-
     val detail = opened
+    // Плейлист из коллекции («Тренды») не входит в список своих плейлистов:
+    // для него воспроизведение идёт по uid владельца, а правка недоступна.
+    val detailOwned = detail != null && playlists.any { it.kind == detail.kind }
     if (detail != null) {
-        PlaylistDetail(
+        lastDetailSnapshot = PlaylistDetailSnapshot(
             playlist = detail,
             tracks = tracks,
-            playlistAllTracks = playlistAllTracks,
+            allTracks = playlistAllTracks,
             loading = playlistLoading,
             hasMore = playlistHasMore,
             loadingMore = playlistLoadingMore,
-            currentTrackId = current?.id,
-            liked = liked,
-            downloadsInProgress = downloadsInProgress,
-            downloadProgress = downloadProgress,
-            onBack = viewModel::closePlaylist,
-            onPlay = { viewModel.playPlaylist(detail.kind) },
-            onShuffle = { viewModel.playPlaylistShuffled(detail.kind) },
-            onDownload = { viewModel.download(it) },
-            onArtist = { artist ->
-                viewModel.openArtist(artist.id, artist.name)
-            },
-            onAlbum = { viewModel.openAlbumForTrack(it) },
-            onLike = { viewModel.toggleLike(it) },
-            isDownloaded = { id -> id in downloadedIds },
-            onLoadMore = viewModel::loadMorePlaylistTracks,
-            isSpoofed = { id -> viewModel.hasPlayerReplacement(id) },
-            onPlayOriginal = { viewModel.playTrackOriginal(it) },
-            showSpoofIndicator = settings.censorshipShowIndicator,
-            showAlbum = settings.showAlbumNames,
-            searchDebounceMs = settings.playlistSearchDebounceMs,
-            searchUnionSeparators = settings.searchUnionSeparators,
-            searchIntersectionSeparators = settings.searchIntersectionSeparators,
-            onDownloadAll = { viewModel.downloadPlaylistAll(tracks) },
-            onDeleteDownloads = { viewModel.deletePlaylistDownloads(tracks) },
-            onDeleteTrackDownload = { viewModel.deleteDownload(it.id) },
-            onReplaceAudio = { track ->
-                replaceTrackId = track.id
-                audioPicker.launch(arrayOf("audio/*"))
-            },
-            onReplaceCover = { track ->
-                replaceTrackId = track.id
-                playlistCoverKind = null
-                coverPicker.launch(arrayOf("image/*"))
-            },
-            onEditPlaylist = { title, description, isPrivate ->
-                viewModel.updatePlaylistDetails(detail.kind, title, description, isPrivate)
-            },
-            onPickPlaylistCover = {
-                replaceTrackId = null
-                playlistCoverKind = detail.kind
-                coverPicker.launch(arrayOf("image/*"))
-            },
-            viewModel = viewModel,
+            owned = detailOwned,
         )
-        return
+    }
+    val currentSnapshot = lastDetailSnapshot
+    val pane: PlaylistPane = when {
+        historyState.open -> PlaylistPane.History
+        detail != null -> PlaylistPane.Detail(detail.kind)
+        else -> PlaylistPane.List
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    // Плавный переход между списком, историей и плейлистом: вперёд — новый
+    // экран выезжает справа, назад — уходит вправо, список мягко сдвигается.
+    AnimatedContent(
+        targetState = pane,
+        transitionSpec = {
+            val forward = targetState.depth > initialState.depth
+            val duration = 300
+            if (forward) {
+                (slideInHorizontally(tween(duration)) { it } + fadeIn(tween(duration * 2 / 3))) togetherWith
+                    (slideOutHorizontally(tween(duration)) { -it / 3 } + fadeOut(tween(duration / 2)))
+            } else {
+                (slideInHorizontally(tween(duration)) { -it / 3 } + fadeIn(tween(duration * 2 / 3))) togetherWith
+                    (slideOutHorizontally(tween(duration)) { it } + fadeOut(tween(duration / 2)))
+            }.using(SizeTransform(clip = false))
+        },
+        label = "playlistPane",
+    ) { state ->
+        when (state) {
+            PlaylistPane.History -> HistoryScreen(viewModel)
+            is PlaylistPane.Detail -> {
+                val snap = currentSnapshot
+                val active = detail != null && detail.kind == state.kind
+                if (snap != null && (active || snap.playlist.kind == state.kind)) {
+                    PlaylistDetail(
+                        playlist = snap.playlist,
+                        tracks = snap.tracks,
+                        playlistAllTracks = snap.allTracks,
+                        loading = if (active) snap.loading else false,
+                        hasMore = if (active) snap.hasMore else false,
+                        loadingMore = if (active) snap.loadingMore else false,
+                        owned = snap.owned,
+                        currentTrackId = current?.id,
+                        liked = liked,
+                        downloadsInProgress = downloadsInProgress,
+                        downloadProgress = downloadProgress,
+                        onBack = viewModel::closePlaylist,
+                        onPlay = {
+                            if (snap.owned) {
+                                viewModel.playPlaylist(snap.playlist.kind)
+                            } else {
+                                viewModel.playCollectionPlaylist(snap.playlist.uid, snap.playlist.kind)
+                            }
+                        },
+                        onShuffle = {
+                            if (snap.owned) {
+                                viewModel.playPlaylistShuffled(snap.playlist.kind)
+                            } else {
+                                viewModel.playCollectionPlaylistShuffled(snap.playlist.uid, snap.playlist.kind)
+                            }
+                        },
+                        onDownload = { viewModel.download(it) },
+                        onArtist = { artist ->
+                            viewModel.openArtist(artist.id, artist.name)
+                        },
+                        onAlbum = { viewModel.openAlbumForTrack(it) },
+                        onLike = { viewModel.toggleLike(it) },
+                        isDownloaded = { id -> id in downloadedIds },
+                        onLoadMore = {
+                            if (active) viewModel.loadMorePlaylistTracks()
+                        },
+                        isSpoofed = { id -> viewModel.hasPlayerReplacement(id) },
+                        onPlayOriginal = { viewModel.playTrackOriginal(it) },
+                        showSpoofIndicator = settings.censorshipShowIndicator,
+                        showAlbum = settings.showAlbumNames,
+                        searchDebounceMs = settings.playlistSearchDebounceMs,
+                        searchUnionSeparators = settings.searchUnionSeparators,
+                        searchIntersectionSeparators = settings.searchIntersectionSeparators,
+                        onDownloadAll = { viewModel.downloadPlaylistAll(snap.tracks) },
+                        onDeleteDownloads = { viewModel.deletePlaylistDownloads(snap.tracks) },
+                        onDeleteTrackDownload = { viewModel.deleteDownload(it.id) },
+                        onReplaceAudio = { track ->
+                            replaceTrackId = track.id
+                            audioPicker.launch(arrayOf("audio/*"))
+                        },
+                        onReplaceCover = { track ->
+                            replaceTrackId = track.id
+                            playlistCoverKind = null
+                            coverPicker.launch(arrayOf("image/*"))
+                        },
+                        onEditPlaylist = { title, description, isPrivate ->
+                            viewModel.updatePlaylistDetails(snap.playlist.kind, title, description, isPrivate)
+                        },
+                        onPickPlaylistCover = {
+                            replaceTrackId = null
+                            playlistCoverKind = snap.playlist.kind
+                            coverPicker.launch(arrayOf("image/*"))
+                        },
+                        viewModel = viewModel,
+                    )
+                }
+            }
+            PlaylistPane.List -> Box(modifier = Modifier.fillMaxSize()) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -399,6 +462,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         deleteConfirmPlaylist = shown
                     },
                 )
+            }
+        }
             }
         }
     }
@@ -578,6 +643,34 @@ private fun playlistSubtitle(playlist: Playlist): String {
     }
 }
 
+/** Панели экрана плейлистов для анимации перехода. */
+private sealed interface PlaylistPane {
+    val depth: Int
+
+    data object List : PlaylistPane {
+        override val depth: Int = 0
+    }
+
+    data object History : PlaylistPane {
+        override val depth: Int = 1
+    }
+
+    data class Detail(val kind: Long) : PlaylistPane {
+        override val depth: Int = 1
+    }
+}
+
+/** Снимок открытого плейлиста (трек-лист, загрузка) для exit-анимации. */
+private data class PlaylistDetailSnapshot(
+    val playlist: Playlist,
+    val tracks: List<Track>,
+    val allTracks: List<Track>,
+    val loading: Boolean,
+    val hasMore: Boolean,
+    val loadingMore: Boolean,
+    val owned: Boolean,
+)
+
 /** Внутренний экран плейлиста: шапка + треки. */
 @UnstableApi
 @Composable
@@ -588,6 +681,7 @@ private fun PlaylistDetail(
     loading: Boolean,
     hasMore: Boolean,
     loadingMore: Boolean,
+    owned: Boolean = true,
     currentTrackId: String?,
     liked: Set<String>,
     downloadsInProgress: Set<String>,
@@ -619,7 +713,7 @@ private fun PlaylistDetail(
 ) {
     val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
     var confirmDelete by remember { mutableStateOf(false) }
-    val editable = !playlist.isVirtual && playlist.uid != 0L
+    val editable = owned && !playlist.isVirtual && playlist.uid != 0L
     var editOpen by remember(playlist.kind) { mutableStateOf(false) }
     var editTitle by remember(playlist.kind) { mutableStateOf("") }
     var editDescription by remember(playlist.kind) { mutableStateOf("") }

@@ -35,6 +35,10 @@ import com.ymusicfree.data.model.MusicAccountSettings
 import com.ymusicfree.data.model.WizardGenre
 import com.ymusicfree.data.model.HistoryDay
 import com.ymusicfree.data.model.HistorySession
+import com.ymusicfree.data.model.LandingCategory
+import com.ymusicfree.data.model.LandingSection
+import com.ymusicfree.data.model.LandingSectionStyle
+import com.ymusicfree.data.model.LandingTab
 import com.ymusicfree.data.model.Playlist
 import com.ymusicfree.data.model.QueueKind
 import com.ymusicfree.data.model.QueueSource
@@ -156,6 +160,20 @@ data class HistoryState(
     /** Дата, для которой сейчас догружаются треки. */
     val resolvingDate: String? = null,
     val error: String? = null,
+)
+
+/** Состояние одной категории страницы «Коллекция» (вкладка «Тренды»). */
+data class CollectionCategoryState(
+    val sections: List<LandingSection> = emptyList(),
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+)
+
+/** Состояние коллекции: категории и подпись «В стиле {авторы}». */
+data class TrendsState(
+    val categories: Map<String, CollectionCategoryState> = emptyMap(),
+    val inStyleLabel: String = "В стиле",
 )
 
 /** Строка в центре подмен: трек и какие именно замены у него есть. */
@@ -306,6 +324,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _wizard = MutableStateFlow(WizardState())
     val wizard: StateFlow<WizardState> = _wizard.asStateFlow()
+
+    private val _trends = MutableStateFlow(TrendsState())
+    val trends: StateFlow<TrendsState> = _trends.asStateFlow()
+
+    /** Кэш вкладок /landing/skeleton/main на время жизни ViewModel. */
+    private var trendsMainTabs: List<LandingTab>? = null
 
     /** Текущий трек для контекстного меню (⋮). */
     private val _menuTrack = MutableStateFlow<Track?>(null)
@@ -734,6 +758,180 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
         }
+    }
+
+    // ── Коллекция (вкладка «Тренды») ───────────────────────────────────
+
+    /** Загружает категорию коллекции, если она ещё не загружена. */
+    fun ensureTrendsCategory(category: String) {
+        val current = _trends.value.categories[category]
+        if (current?.loaded == true || current?.loading == true) return
+        updateTrendsCategory(category) { CollectionCategoryState(loading = true) }
+        viewModelScope.launch {
+            try {
+                if (isOffline.value) {
+                    updateTrendsCategory(category) {
+                        CollectionCategoryState(error = "Нет подключения к интернету")
+                    }
+                    return@launch
+                }
+                val sections = loadTrendsCategory(category)
+                if (sections.isEmpty()) {
+                    updateTrendsCategory(category) {
+                        CollectionCategoryState(error = "Не удалось загрузить раздел")
+                    }
+                } else {
+                    updateTrendsCategory(category) {
+                        CollectionCategoryState(sections = sections, loaded = true)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "trends($category) failed: ${error.message}")
+                updateTrendsCategory(category) {
+                    CollectionCategoryState(error = "Не удалось загрузить раздел")
+                }
+            }
+        }
+    }
+
+    /** Повторная загрузка категории после ошибки. */
+    fun retryTrendsCategory(category: String) {
+        updateTrendsCategory(category) { CollectionCategoryState() }
+        ensureTrendsCategory(category)
+    }
+
+    private fun updateTrendsCategory(
+        category: String,
+        transform: (CollectionCategoryState?) -> CollectionCategoryState,
+    ) {
+        val state = _trends.value
+        val next = state.categories.toMutableMap()
+        next[category] = transform(next[category])
+        _trends.value = state.copy(categories = next)
+    }
+
+    private suspend fun trendsTabs(): List<LandingTab> {
+        trendsMainTabs?.let { return it }
+        val tabs = runCatching { container.api.landingMain() }.getOrNull().orEmpty()
+        if (tabs.isNotEmpty()) trendsMainTabs = tabs
+        return tabs
+    }
+
+    private suspend fun loadTrendsCategory(category: String): List<LandingSection> {
+        return when (category) {
+            LandingCategory.FOR_YOU, LandingCategory.TRENDS -> {
+                val tab = trendsTabs().firstOrNull { it.id == category } ?: return emptyList()
+                val sections = container.api.landingSections(tab.blocks)
+                sections.firstOrNull { it.style == LandingSectionStyle.IN_STYLE }?.let(::updateInStyleLabel)
+                sections
+            }
+            LandingCategory.NEW_RELEASES -> listOfNotNull(container.api.landingNewReleases())
+            LandingCategory.IN_STYLE -> {
+                val section = container.api.landingInStyle() ?: return emptyList()
+                updateInStyleLabel(section)
+                listOf(section)
+            }
+            LandingCategory.PREMIERE -> listOfNotNull(container.api.landingPremiere())
+            LandingCategory.PERSONAL -> listOfNotNull(container.api.landingPersonalPlaylists())
+            else -> emptyList()
+        }
+    }
+
+    /** Подпись кнопки «В стиле …»: первые два автора из блока in-style. */
+    private fun updateInStyleLabel(section: LandingSection) {
+        val authors = section.groups.map { it.artist.name }.filter { it.isNotBlank() }
+        if (authors.isEmpty()) return
+        val label = "В стиле " + authors.take(2).joinToString(", ")
+        if (_trends.value.inStyleLabel != label) {
+            _trends.value = _trends.value.copy(inStyleLabel = label)
+        }
+    }
+
+    /**
+     * Открывает плейлист из коллекции: он может принадлежать другому
+     * пользователю, поэтому треки запрашиваются по uid владельца.
+     */
+    fun openCollectionPlaylist(playlist: Playlist) {
+        _fullscreen.value = false
+        _playlistTracks.value = emptyList()
+        _playlistAllTracksFlow.value = emptyList()
+        _playlistHasMore.value = false
+        _playlistLoadingMore.value = false
+        playlistAllTracks = emptyList()
+        likedIdsOrdered = emptyList()
+        likedLoadedCount = 0
+        dislikedIdsOrdered = emptyList()
+        dislikedLoadedCount = 0
+        allTracksLoaded = false
+        allTracksLoading = false
+        _openedPlaylist.value = playlist
+        _playlistLoading.value = true
+        viewModelScope.launch {
+            val ownerUid = playlist.uid.takeIf { it != 0L } ?: accountUid() ?: 0L
+            val detail = loadPlaylistDetail(ownerUid, playlist.kind)
+            val stillOpen = _openedPlaylist.value
+            if (stillOpen == null || stillOpen.kind != playlist.kind) {
+                if (stillOpen == null) _playlistLoading.value = false
+                return@launch
+            }
+            if (detail == null) {
+                _playlistLoading.value = false
+                _banner.value = "не удалось загрузить плейлист"
+                return@launch
+            }
+            val all = spoofedAll(detail.tracks.mapNotNull { it.track }.distinctBy { it.id })
+            playlistAllTracks = all
+            _playlistAllTracksFlow.value = all
+            _playlistTracks.value = all.take(50)
+            _playlistHasMore.value = all.size > 50
+            val coverUri = detail.coverUri ?: playlist.coverUri ?: all.firstNotNullOfOrNull { it.cover }
+            _openedPlaylist.value = playlist.copy(
+                uid = detail.owner?.uid?.takeIf { it != 0L } ?: ownerUid.takeIf { it != 0L } ?: playlist.uid,
+                title = detail.title.ifBlank { playlist.title },
+                description = detail.description ?: playlist.description,
+                trackCount = detail.trackCount.takeIf { it > 0 } ?: all.size,
+                owner = detail.owner ?: playlist.owner,
+                cover = coverUri?.let { Cover(uri = it) } ?: playlist.cover,
+            )
+            _playlistLoading.value = false
+        }
+    }
+
+    /** Воспроизведение плейлиста из коллекции по uid владельца. */
+    fun playCollectionPlaylist(uid: Long, kind: Long) = viewModelScope.launch {
+        music.playPlaylist(uid, kind)
+    }
+
+    fun playCollectionPlaylistShuffled(uid: Long, kind: Long) = viewModelScope.launch {
+        music.setShuffle(true, reorder = false)
+        music.playPlaylist(uid, kind)
+    }
+
+    /** Воспроизведение треков секции коллекции (премьера, чарт и т.п.). */
+    fun playLandingTracks(
+        tracks: List<Track>,
+        startIndex: Int = 0,
+        title: String,
+        coverUri: String? = null,
+        playlist: Playlist? = null,
+    ) = viewModelScope.launch {
+        if (tracks.isEmpty()) return@launch
+        val uid = playlist?.uid ?: 0L
+        val kind = playlist?.kind ?: 0L
+        val context = if (kind != 0L) "playlist" else null
+        val source = QueueSource(
+            kind = if (kind != 0L) QueueKind.PLAYLIST else QueueKind.OTHER,
+            title = title.ifBlank { "Коллекция" },
+            subtitle = "${tracks.size} треков",
+            coverUri = coverUri ?: tracks.firstOrNull()?.cover,
+            context = context,
+            contextItem = if (kind != 0L) "$uid:$kind" else null,
+            playlistId = if (kind != 0L) "$uid:$kind" else null,
+            from = if (kind != 0L) "desktop-playlist-playlist-default" else null,
+        )
+        music.playTracks(tracks = tracks, startIndex = startIndex, source = source)
     }
 
     // ── Воспроизведение ────────────────────────────────────────────────
@@ -1895,6 +2093,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _playlistAllTracksFlow.value = emptyList()
         _playlistHasMore.value = false
         _playlistLoadingMore.value = false
+        _playlistLoading.value = false
         playlistAllTracks = emptyList()
         likedIdsOrdered = emptyList()
         likedLoadedCount = 0
@@ -2547,6 +2746,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         it[androidx.datastore.preferences.core.booleanPreferencesKey("compact_login")] = enabled
     }
 
+    fun setShowTrendsTab(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("show_trends_tab")] = enabled
+    }
+
     fun setFullscreenBgFallback(value: String) = updateSettings {
         it[androidx.datastore.preferences.core.stringPreferencesKey("fullscreen_bg_fallback")] =
             if (value == "cover") "cover" else "color"
@@ -2565,6 +2768,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun setLyricsScrollResetMs(millis: Int) = updateSettings {
         it[androidx.datastore.preferences.core.intPreferencesKey("lyrics_scroll_reset_ms")] =
             millis.coerceIn(0, 15000)
+    }
+
+    fun setLyricsBluetoothDelayMs(millis: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("lyrics_bluetooth_delay_ms")] =
+            millis.coerceIn(0, 2000)
     }
 
     fun setWaveMood(value: String) = viewModelScope.launch {

@@ -141,6 +141,14 @@ fun FullscreenPlayer(
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val loading by viewModel.isLoading.collectAsStateWithLifecycle()
     val lyricsLoading by viewModel.lyricsLoading.collectAsStateWithLifecycle()
+    // Компенсация задержки звука на Bluetooth: текст идёт за слышимым звуком,
+    // то есть с отставанием от позиции плеера на выбранное в настройках время.
+    val bluetoothAudioActive = rememberBluetoothAudioActive()
+    val lyricsDelayMs = if (bluetoothAudioActive) settings.lyricsBluetoothDelayMs.toLong() else 0L
+    // Позиция для подсветки текста: никогда не уходит в минус на начале трека.
+    fun lyricPositionAt(playerPositionMs: Long): Long =
+        (playerPositionMs - lyricsDelayMs).coerceAtLeast(0L)
+    val lyricPosition = lyricPositionAt(position)
 
     var showQueue by remember { mutableStateOf(false) }
     var showLyricsFull by remember { mutableStateOf(false) }
@@ -231,13 +239,15 @@ fun FullscreenPlayer(
             LyricsFullScreen(
                 lyrics = lyrics,
                 lyricsLoading = lyricsLoading,
-                positionMs = position,
+                positionMs = lyricPosition,
                 onClose = { showLyricsFull = false },
-                onSeekTo = { viewModel.seekTo(it) },
+                // Переход к строке тоже с поправкой: на Bluetooth нужный момент
+                // прозвучит позже, поэтому плеер уходит вперёд на задержку.
+                onSeekTo = { viewModel.seekTo(it + lyricsDelayMs) },
                 showSource = settings.showLyricsSource,
                 scrollResetDelayMs = settings.lyricsScrollResetMs.toLong(),
                 // Для пословной подсветки позиция нужна чаще, чем тик positionMs.
-                positionProvider = { viewModel.currentPositionNow() },
+                positionProvider = { lyricPositionAt(viewModel.currentPositionNow()) },
             )
         } else {
             Column(
@@ -474,7 +484,7 @@ fun FullscreenPlayer(
                                 ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                         Spacer(Modifier.height(8.dp))
-                                        val activeLine = lyrics?.activeLine(position) ?: -1
+                                        val activeLine = lyrics?.activeLine(lyricPosition) ?: -1
                                         LyricsBlock(
                                             lyrics = lyrics,
                                             activeLine = activeLine,
