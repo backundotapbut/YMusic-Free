@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Error
@@ -36,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +45,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Track
+
+/** Показывать ли облачко «в кэше» в слоте слева от «трёх точек». */
+val LocalShowCacheState = staticCompositionLocalOf { false }
+
+/** Показывать ли значок загрузки (Скачать/Скачано) слева от «трёх точек». */
+val LocalShowDownloadIcon = staticCompositionLocalOf { false }
 
 /**
  * Строка трека. Используется на главной, в плейлистах, поиске и на страницах
@@ -56,6 +64,7 @@ fun TrackRow(
     track: Track,
     playing: Boolean,
     downloaded: Boolean,
+    cached: Boolean = false,
     isSpoofed: Boolean = false,
     showSpoofIndicator: Boolean = true,
     /** Показывать ли название альбома рядом с исполнителем (по умолчанию скрыто). */
@@ -142,6 +151,8 @@ fun TrackRow(
             }
         }
 
+        val showCacheState = LocalShowCacheState.current
+        val showDownloadIcon = LocalShowDownloadIcon.current
         if (downloadProgress != null) {
             Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
@@ -150,7 +161,29 @@ fun TrackRow(
                     strokeWidth = 2.dp,
                 )
             }
-        } else if (onDownload != null) {
+        } else if (showCacheState && cached && !downloaded) {
+            // Облачко кэша — на месте кнопки загрузки (слева от «трёх точек»),
+            // приглушённым цветом, чтобы не спорить с акцентными элементами.
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .then(
+                        if (onDownload != null) {
+                            Modifier.clickable(onClick = onDownload)
+                        } else {
+                            Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.CloudDone,
+                    contentDescription = if (onDownload != null) "В кэше — скачать в память" else "В кэше",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        } else if (showDownloadIcon && onDownload != null) {
             IconButton(onClick = onDownload, modifier = Modifier.size(40.dp)) {
                 Icon(
                     imageVector = if (downloaded) Icons.Filled.DownloadDone else Icons.Filled.Download,
@@ -285,6 +318,8 @@ fun ArtistRow(
     coverUri: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    isSpoofed: Boolean = false,
+    onCoverClick: (() -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -301,6 +336,7 @@ fun ArtistRow(
             ),
             boxSize = 48.dp,
             corner = 24.dp,
+            onClick = onCoverClick,
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -320,6 +356,14 @@ fun ArtistRow(
                 )
             }
         }
+        if (isSpoofed) {
+            Icon(
+                imageVector = Icons.Filled.Sync,
+                contentDescription = "Подмена аудио",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
+        }
     }
 }
 
@@ -331,6 +375,8 @@ fun AlbumRow(
     coverUri: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    isSpoofed: Boolean = false,
+    onCoverClick: (() -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -347,6 +393,7 @@ fun AlbumRow(
             ),
             boxSize = 48.dp,
             corner = 10.dp,
+            onClick = onCoverClick,
         )
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -365,6 +412,14 @@ fun AlbumRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+        if (isSpoofed) {
+            Icon(
+                imageVector = Icons.Filled.Sync,
+                contentDescription = "Подмена аудио",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

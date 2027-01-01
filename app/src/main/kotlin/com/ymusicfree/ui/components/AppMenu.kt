@@ -4,6 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -53,6 +55,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import com.ymusicfree.ui.theme.LocalReduceMotion
 
 /**
  * Нижний отступ для контекстных меню, открываемых поверх экранов вкладок.
@@ -129,6 +132,7 @@ fun AppMenuPanel(
     contentPadding: PaddingValues = PaddingValues(top = 2.dp, bottom = 10.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val scrollState = rememberScrollState()
     val dragOffset = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
@@ -165,13 +169,13 @@ fun AppMenuPanel(
                     if (dragOffset.value > dismissDistance || available.y > dismissVelocity) {
                         dragOffset.animateTo(
                             targetValue = dragOffset.value + 2600f,
-                            animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+                            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150, easing = FastOutSlowInEasing),
                         )
                         currentOnDismiss()
                     } else {
                         dragOffset.animateTo(
                             targetValue = 0f,
-                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220, easing = FastOutSlowInEasing),
                         )
                     }
                 }
@@ -274,14 +278,22 @@ fun AppMenuOverlay(
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = slideInVertically(
-                initialOffsetY = { it },
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-            ),
-            exit = slideOutVertically(
-                targetOffsetY = { it },
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-            ),
+            enter = if (LocalReduceMotion.current) {
+                fadeIn(tween(0))
+            } else {
+                slideInVertically(
+                    initialOffsetY = { it },
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                )
+            },
+            exit = if (LocalReduceMotion.current) {
+                fadeOut(tween(0))
+            } else {
+                slideOutVertically(
+                    targetOffsetY = { it },
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                )
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .align(Alignment.Center),
@@ -322,14 +334,22 @@ fun AppMenuHostOverlay(
         }
         AnimatedVisibility(
             visible = host.visible,
-            enter = slideInVertically(
-                initialOffsetY = { it },
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-            ),
-            exit = slideOutVertically(
-                targetOffsetY = { it },
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-            ),
+            enter = if (LocalReduceMotion.current) {
+                fadeIn(tween(0))
+            } else {
+                slideInVertically(
+                    initialOffsetY = { it },
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                )
+            },
+            exit = if (LocalReduceMotion.current) {
+                fadeOut(tween(0))
+            } else {
+                slideOutVertically(
+                    targetOffsetY = { it },
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                )
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
             AppMenuPanel(

@@ -3,6 +3,8 @@ package com.ymusicfree.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -29,11 +31,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -46,6 +50,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
@@ -70,6 +75,7 @@ import com.ymusicfree.data.model.Artist
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.PlaylistPickerItem
 import com.ymusicfree.ui.PlaylistPickerState
+import com.ymusicfree.ui.theme.LocalReduceMotion
 
 /** Позволяет любой строке трека открыть общее меню, размещённое в MainActivity. */
 val LocalTrackMenuOpener = compositionLocalOf<((Track) -> Unit)?> { null }
@@ -106,6 +112,17 @@ fun TrackMenuOverlay(
     onPlayWaveFromTrack: (() -> Unit)?,
     onOpenReplacements: (() -> Unit)? = null,
     onSaveCover: (() -> Unit)? = null,
+    /** Загрузить трек в дисковый кэш (не скачивать навсегда). */
+    onDownloadToCache: (() -> Unit)? = null,
+    /** Трек уже в дисковом кэше (иконка «в кэше» показана в строке). */
+    isCached: Boolean = false,
+    /** Информация об онлайн-подмене (если есть). */
+    onlineSpoofInfo: com.ymusicfree.spoof.FckCensorEngine.OnlineSpoofInfo? = null,
+    /** Показать пункт «Информация об онлайн-подмене». */
+    onShowOnlineSpoofInfo: (() -> Unit)? = null,
+    /** Показать пункт «Сообщить о цензуре». */
+    canReportCensor: Boolean = false,
+    onReportCensor: (() -> Unit)? = null,
     /** Принудительно ли отключена любая подмена для трека. */
     isSpoofDisabled: Boolean = false,
     /** Переключить персональный запрет подмены для трека. */
@@ -123,19 +140,28 @@ fun TrackMenuOverlay(
     val dislikeIcon = ImageVector.vectorResource(
         if (isDisliked) R.drawable.ic_heart_crossed_filled else R.drawable.ic_heart_crossed_outline,
     )
+    val reduceMotion = LocalReduceMotion.current
     OverlayScrim(onDismiss = onDismiss) {
         // Панель выезжает снизу, как очередь в полноэкранном плеере; затемнение
         // и размытие фона анимируются на уровне MainActivity.
         AnimatedVisibility(
             visible = visible,
-            enter = slideInVertically(
-                initialOffsetY = { it },
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-            ),
-            exit = slideOutVertically(
-                targetOffsetY = { it },
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-            ),
+            enter = if (reduceMotion) {
+                fadeIn(tween(0))
+            } else {
+                slideInVertically(
+                    initialOffsetY = { it },
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                )
+            },
+            exit = if (reduceMotion) {
+                fadeOut(tween(0))
+            } else {
+                slideOutVertically(
+                    targetOffsetY = { it },
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                )
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
         AppMenuPanel(
@@ -239,6 +265,15 @@ fun TrackMenuOverlay(
                     onClick = onDownload,
                 )
             }
+            // Загрузка в дисковый кэш (не навсегда) для треков, которые ещё не скачаны и не в кэше.
+            if (!isDownloaded && !isCached && onDownloadToCache != null) {
+                MenuAction(
+                    icon = Icons.Filled.CloudDone,
+                    label = "Загрузить в кэш",
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                    onClick = onDownloadToCache,
+                )
+            }
             // У загруженных пользователем (UGC) треков нет каталожной страницы —
             // делиться ими нельзя.
             if (!track.isUgc) {
@@ -325,6 +360,14 @@ fun TrackMenuOverlay(
                     onClick = it,
                 )
             }
+            onlineSpoofInfo?.takeIf { it.hasAny }?.let { info ->
+                MenuAction(
+                    icon = Icons.Filled.Info,
+                    label = "Информация об онлайн-подмене",
+                    tint = MaterialTheme.colorScheme.primary,
+                    onClick = { onShowOnlineSpoofInfo?.invoke() },
+                )
+            }
             onOpenReplacements?.let {
                 MenuAction(
                     icon = Icons.Filled.Tune,
@@ -335,6 +378,15 @@ fun TrackMenuOverlay(
                         MaterialTheme.colorScheme.onSurface
                     },
                     onClick = it,
+                )
+            }
+            if (canReportCensor && onReportCensor != null) {
+                MenuDivider()
+                MenuAction(
+                    icon = Icons.Filled.Report,
+                    label = "Сообщить о цензуре",
+                    tint = MaterialTheme.colorScheme.error,
+                    onClick = onReportCensor,
                 )
             }
         }
@@ -352,17 +404,26 @@ fun PlaylistPickerOverlay(
     visible: Boolean = true,
 ) {
     val track = state.track ?: return
+    val reduceMotion = LocalReduceMotion.current
     OverlayScrim(onDismiss = onDismiss) {
         AnimatedVisibility(
             visible = visible,
-            enter = slideInVertically(
-                initialOffsetY = { it },
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-            ),
-            exit = slideOutVertically(
-                targetOffsetY = { it },
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-            ),
+            enter = if (reduceMotion) {
+                fadeIn(tween(0))
+            } else {
+                slideInVertically(
+                    initialOffsetY = { it },
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                )
+            },
+            exit = if (reduceMotion) {
+                fadeOut(tween(0))
+            } else {
+                slideOutVertically(
+                    targetOffsetY = { it },
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                )
+            },
             modifier = Modifier.fillMaxSize(),
         ) {
         AppMenuPanel(
@@ -520,7 +581,7 @@ private fun PlaylistPickerRow(
     }
 }
 
-/** Карточка с подробной информацией о треке. */
+/** Карточка с подробной информацией о треке (стеклянная панель, как меню). */
 @Composable
 fun TrackInfoOverlay(
     track: Track?,
@@ -528,89 +589,120 @@ fun TrackInfoOverlay(
     onDismiss: () -> Unit,
     onOpenAlbum: (() -> Unit)?,
     onOpenArtist: (Artist) -> Unit,
+    onBack: (() -> Unit)? = null,
 ) {
     if (track == null) return
     OverlayScrim(onDismiss = onDismiss) {
-        Column(
-            modifier = Modifier
-                .align(Alignment.Center)
-                .widthIn(max = 460.dp)
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp)
-                .glassSurface(strength = 2.4f)
-                .consumeClicks()
-                .heightIn(max = 640.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
+        AppMenuPanel(
+            onDismiss = onDismiss,
+            maxHeight = 640.dp,
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 2.dp, bottom = 10.dp),
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Информация о треке",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Filled.Close, contentDescription = "Закрыть", tint = MaterialTheme.colorScheme.onSurface)
+                if (onBack != null) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Назад в меню",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                } else {
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Закрыть",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
-            }
-            Spacer(Modifier.height(4.dp))
-            CoverArt(track = track, boxSize = 132.dp, corner = 20.dp)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = track.title,
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = track.artistNames,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(14.dp))
-            MenuDivider()
-            InfoRow("Длительность", formatTime(track.durationMs))
-            track.albumTitle?.let { album ->
-                InfoRow(
-                    label = "Альбом",
-                    value = album,
-                    onClick = if (track.isUgc) null else onOpenAlbum,
-                )
-            }
-            InfoRow("Скачан", if (isDownloaded) "Да" else "Нет")
-            InfoRow("Доступен", if (track.available) "Да" else "Нет")
-            track.trackSource?.takeIf { it.isNotBlank() }?.let { source ->
-                InfoRow("Источник", source)
-            }
-            InfoRow("ID трека", track.id.toString())
-            track.albumId?.let { InfoRow("ID альбома", it.toString()) }
-            if (track.artists.isNotEmpty()) {
-                Spacer(Modifier.height(4.dp))
-                MenuDivider()
-                track.artists.forEach { artist ->
-                    InfoRow(
-                        label = "Исполнитель",
-                        value = artist.name,
-                        onClick = if (track.isUgc) null else ({ onOpenArtist(artist) }),
+                Spacer(Modifier.width(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Информация о треке",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = track.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            track.error?.takeIf { it.isNotBlank() }?.let { message ->
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
+            MenuDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+            ) {
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CoverArt(track = track, boxSize = 96.dp, corner = 16.dp)
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = track.artistNames,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                MenuDivider()
+                InfoRow("Длительность", formatTime(track.durationMs))
+                track.albumTitle?.let { album ->
+                    InfoRow(
+                        label = "Альбом",
+                        value = album,
+                        onClick = if (track.isUgc) null else onOpenAlbum,
+                    )
+                }
+                InfoRow("Скачан", if (isDownloaded) "Да" else "Нет")
+                InfoRow("Доступен", if (track.available) "Да" else "Нет")
+                track.trackSource?.takeIf { it.isNotBlank() }?.let { source ->
+                    InfoRow("Источник", source)
+                }
+                InfoRow("ID трека", track.id.toString())
+                track.albumId?.let { InfoRow("ID альбома", it.toString()) }
+                if (track.artists.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    MenuDivider()
+                    track.artists.forEach { artist ->
+                        InfoRow(
+                            label = "Исполнитель",
+                            value = artist.name,
+                            onClick = if (track.isUgc) null else ({ onOpenArtist(artist) }),
+                        )
+                    }
+                }
+                track.error?.takeIf { it.isNotBlank() }?.let { message ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }

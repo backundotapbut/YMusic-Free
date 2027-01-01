@@ -771,6 +771,31 @@ private class VibeRenderer {
 
     /** Тот же расчёт, что `dt.update(t)` в worker.js. Без аллокаций на кадр. */
     private fun advance(dtMs: Float) {
+        if (reduceMotion) {
+            // «Снижение движения»: волна замирает — время и реакция на звук
+            // не меняются, параметры формы остаются на текущем кадре.
+            audioRaw.fill(0f)
+            audio.fill(0f)
+            react.fill(0f)
+            reactTarget.fill(0f)
+            likeStartNanos = -1L
+            energy = 0.2f
+            for (layer in 0..2) {
+                val base = layer * 3
+                val spin = time * rotations[base + 2]
+                val sinSpin = sin(spin)
+                val cosSpin = cos(spin)
+                val phase = 1.57f * layer
+                val out = layer * 4
+                blobParams[out] = rotations[base] * cosSpin - rotations[base + 1] * sinSpin
+                blobParams[out + 1] = rotations[base] * sinSpin + rotations[base + 1] * cosSpin
+                blobParams[out + 2] = sin(time + phase) + 1f
+                blobParams[out + 3] = -0.5f * sin(2f * time + 0.5f * phase)
+            }
+            val k = min(1f, dtMs / 300f)
+            for (i in 0 until 18) colorCurrent[i] += (colorTarget[i] - colorCurrent[i]) * k
+            return
+        }
         val dt = dtMs / 1000f
         val targets = audioTargetsBuf
         fillAudioTargets(targets)

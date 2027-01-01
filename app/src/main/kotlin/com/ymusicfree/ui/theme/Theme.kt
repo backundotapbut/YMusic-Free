@@ -29,8 +29,6 @@ import androidx.core.view.WindowCompat
 val YandexYellow = Color(0xFFFFDB4D)
 val YandexYellowDark = Color(0xFFF2C33D)
 val Accent = Color(0xFFFFC900)
-val VioletAccent = Color(0xFF9E8CFF)
-val VioletAccentDark = Color(0xFF6A52D6)
 
 /**
  * Фоны тёмной темы: от абсолютного чёрного до едва заметных слоёв.
@@ -61,11 +59,14 @@ val ErrorRed = Color(0xFFFF5C5C)
 /** Стиль «liquid glass», настраиваемый в приложении. */
 data class GlassStyle(
     val enabled: Boolean = true,
-    val alpha: Float = 0.10f,
+    val alpha: Float = 0.02f,
     val corner: Dp = 18.dp,
 )
 
 val LocalGlassStyle = staticCompositionLocalOf { GlassStyle() }
+
+/** Режим «Снижение движения»: отключает переходы, появление и бесконечные анимации. */
+val LocalReduceMotion = staticCompositionLocalOf { false }
 
 /** Тёмные ли сейчас иконки системных баров (false — тёмные на светлом фоне). */
 private val LocalSystemBarsDark = staticCompositionLocalOf { true }
@@ -75,11 +76,11 @@ private val DarkScheme = darkColorScheme(
     onPrimary = Color(0xFF141414),
     primaryContainer = Surface4,
     onPrimaryContainer = YandexYellow,
-    secondary = VioletAccent,
+    secondary = YandexYellow,
     onSecondary = Color(0xFF141414),
     secondaryContainer = Surface4,
-    onSecondaryContainer = VioletAccent,
-    tertiary = VioletAccent,
+    onSecondaryContainer = YandexYellow,
+    tertiary = YandexYellow,
     onTertiary = Color(0xFF141414),
     background = Surface1,
     onBackground = DarkTextPrimary,
@@ -114,11 +115,11 @@ private val LightScheme = lightColorScheme(
     onPrimary = Color(0xFF1B1B1B),
     primaryContainer = Color(0xFFFFF0B8),
     onPrimaryContainer = Color(0xFF2E1F00),
-    secondary = VioletAccentDark,
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFE6E0FF),
-    onSecondaryContainer = Color(0xFF231A5C),
-    tertiary = VioletAccentDark,
+    secondary = YandexYellowDark,
+    onSecondary = Color(0xFF1B1B1B),
+    secondaryContainer = Color(0xFFFFF0B8),
+    onSecondaryContainer = Color(0xFF2E1F00),
+    tertiary = YandexYellowDark,
     onTertiary = Color.White,
     background = Color(0xFFF5F5F7),
     onBackground = Color(0xFF1B1B1F),

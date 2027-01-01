@@ -1,5 +1,14 @@
 package com.ymusicfree.ui.screens
 
+import com.ymusicfree.ui.theme.LocalReduceMotion
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -94,6 +103,8 @@ fun HomeScreen(
     val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
+    val cacheIds by viewModel.cachedIds.collectAsStateWithLifecycle()
+    val waveRooms by viewModel.waveRooms.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val detail by viewModel.detail.collectAsStateWithLifecycle()
     var waveMenuOpen by remember { mutableStateOf(false) }
@@ -101,6 +112,10 @@ fun HomeScreen(
     // Переход на страницу исполнителя/альбома закрывает открытое меню волны.
     LaunchedEffect(detail.route) {
         if (detail.route != null) waveMenuOpen = false
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.loadWaveRooms()
     }
 
     var replaceTrackId: String? = null
@@ -285,6 +300,7 @@ fun HomeScreen(
                     track = track,
                     playing = track.id == current?.id,
                     downloaded = track.id in downloadedIds,
+                    cached = track.id in cacheIds,
                     showAlbum = settings.showAlbumNames,
                     isSpoofed = viewModel.hasPlayerReplacement(track.id),
                     showSpoofIndicator = settings.censorshipShowIndicator,
@@ -343,6 +359,11 @@ fun HomeScreen(
                 onLanguage = viewModel::setWaveLanguage,
                 onStartWave = viewModel::playWave,
                 onClose = { waveMenuOpen = false },
+                rooms = waveRooms,
+                onPlayRoom = { room ->
+                    waveMenuOpen = false
+                    viewModel.playWaveRoom(room)
+                },
             )
         }
     }
@@ -454,37 +475,84 @@ private fun WaveMenuContent(
     onLanguage: (String) -> Unit,
     onStartWave: () -> Unit,
     onClose: () -> Unit,
+    rooms: List<com.ymusicfree.data.YandexApi.WaveRoom>,
+    onPlayRoom: (com.ymusicfree.data.YandexApi.WaveRoom) -> Unit,
 ) {
+    val reduceMotion = LocalReduceMotion.current
     var editing by remember { mutableStateOf<WaveSetting?>(null) }
 
-    when (editing) {
+    // Плавный переход между основным списком настроек и подменю (в т. ч.
+    // «Волны на двоих»): вперёд — подменю выезжает справа, назад — вправо.
+    AnimatedContent(
+        targetState = editing,
+        transitionSpec = {
+            if (reduceMotion) {
+                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+            } else {
+            val forward = initialState == null && targetState != null
+            val backward = initialState != null && targetState == null
+            if (forward) {
+                (
+                    slideInHorizontally(tween(240)) { it } +
+                        fadeIn(tween(180))
+                    ) togetherWith (
+                    slideOutHorizontally(tween(240)) { -it / 3 } +
+                        fadeOut(tween(140))
+                    )
+            } else if (backward) {
+                (
+                    slideInHorizontally(tween(240)) { -it / 3 } +
+                        fadeIn(tween(180))
+                    ) togetherWith (
+                    slideOutHorizontally(tween(240)) { it } +
+                        fadeOut(tween(140))
+                    )
+            } else {
+                fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+            }.using(SizeTransform(clip = false))
+            }
+        },
+        label = "waveMenuContent",
+    ) { current ->
+    when (current) {
         null -> {
-            WaveSettingRow(
-                title = "Настроение",
-                value = waveLabel(mood, WAVE_MOODS),
-                onClick = { editing = WaveSetting.MOOD },
-            )
-            WaveSettingRow(
-                title = "Характер",
-                value = waveLabel(diversity, WAVE_DIVERSITY),
-                onClick = { editing = WaveSetting.DIVERSITY },
-            )
-            WaveSettingRow(
-                title = "Язык",
-                value = waveLabel(language, WAVE_LANGUAGES),
-                onClick = { editing = WaveSetting.LANGUAGE },
-            )
-            MenuDivider()
-            MenuAction(
-                icon = Icons.Filled.PlayArrow,
-                label = "Запустить волну",
-                tint = MaterialTheme.colorScheme.primary,
-                enabled = !loading,
-                onClick = {
-                    onClose()
-                    onStartWave()
-                },
-            )
+            // AnimatedContent кладёт содержимое в Box, поэтому элементы
+            // списка обязательно собираем в Column — иначе они накладываются.
+            Column(modifier = Modifier.fillMaxWidth()) {
+                WaveSettingRow(
+                    title = "Настроение",
+                    value = waveLabel(mood, WAVE_MOODS),
+                    onClick = { editing = WaveSetting.MOOD },
+                )
+                WaveSettingRow(
+                    title = "Характер",
+                    value = waveLabel(diversity, WAVE_DIVERSITY),
+                    onClick = { editing = WaveSetting.DIVERSITY },
+                )
+                WaveSettingRow(
+                    title = "Язык",
+                    value = waveLabel(language, WAVE_LANGUAGES),
+                    onClick = { editing = WaveSetting.LANGUAGE },
+                )
+                if (rooms.isNotEmpty()) {
+                    WaveSettingRow(
+                        title = "Волны на двоих",
+                        value = rooms.first().name + if (rooms.size > 1) " и ещё ${rooms.size - 1}" else "",
+                        onClick = { editing = WaveSetting.ROOMS },
+                    )
+                }
+                MenuDivider()
+                MenuAction(
+                    icon = Icons.Filled.PlayArrow,
+                    label = "Запустить волну",
+                    tint = MaterialTheme.colorScheme.primary,
+                    enabled = !loading,
+                    onClick = {
+                        onClose()
+                        onStartWave()
+                    },
+                )
+            }
         }
 
         WaveSetting.MOOD -> WaveOptionList(
@@ -519,10 +587,30 @@ private fun WaveMenuContent(
                 editing = null
             },
         )
+
+        WaveSetting.ROOMS -> {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                MenuAction(
+                    icon = Icons.AutoMirrored.Filled.ArrowBack,
+                    label = "Волны на двоих",
+                    onClick = { editing = null },
+                )
+                MenuDivider()
+                rooms.forEach { room ->
+                    MenuAction(
+                        icon = Icons.Filled.PlayArrow,
+                        label = room.name,
+                        tint = MaterialTheme.colorScheme.primary,
+                        onClick = { onPlayRoom(room) },
+                    )
+                }
+            }
+        }
+    }
     }
 }
 
-private enum class WaveSetting { MOOD, DIVERSITY, LANGUAGE }
+private enum class WaveSetting { MOOD, DIVERSITY, LANGUAGE, ROOMS }
 
 private val WAVE_MOODS = listOf(
     "active" to "Бодрое",
@@ -589,19 +677,21 @@ private fun WaveOptionList(
     onBack: () -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    MenuAction(
-        icon = Icons.AutoMirrored.Filled.ArrowBack,
-        label = title,
-        onClick = onBack,
-    )
-    MenuDivider()
-    options.forEach { (value, label) ->
+    Column(modifier = Modifier.fillMaxWidth()) {
         MenuAction(
-            icon = if (selected == value) Icons.Filled.Check else Icons.Filled.MusicNote,
-            label = label,
-            tint = if (selected == value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            onClick = { onSelect(value) },
+            icon = Icons.AutoMirrored.Filled.ArrowBack,
+            label = title,
+            onClick = onBack,
         )
+        MenuDivider()
+        options.forEach { (value, label) ->
+            MenuAction(
+                icon = if (selected == value) Icons.Filled.Check else Icons.Filled.MusicNote,
+                label = label,
+                tint = if (selected == value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                onClick = { onSelect(value) },
+            )
+        }
     }
 }
 

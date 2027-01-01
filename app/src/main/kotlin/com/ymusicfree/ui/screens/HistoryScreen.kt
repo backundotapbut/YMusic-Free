@@ -51,6 +51,7 @@ import com.ymusicfree.ui.PlayerViewModel
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.TrackRow
 import com.ymusicfree.ui.components.bottomInsetPadding
+import com.ymusicfree.ui.components.coverPreviewClick
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import java.time.LocalDate
@@ -346,6 +347,10 @@ private fun HistorySessionHeader(
                 ),
                 boxSize = 44.dp,
                 corner = 10.dp,
+                onClick = coverPreviewClick(
+                    com.ymusicfree.data.YandexApi.coverUrl(session.coverUri, 400),
+                    session.title,
+                ),
             )
         } else {
             Box(

@@ -1,6 +1,8 @@
 package com.ymusicfree.ui.screens
 
+import com.ymusicfree.ui.theme.LocalReduceMotion
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -57,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +75,8 @@ import com.ymusicfree.data.model.QueueSource
 import com.ymusicfree.data.model.Track
 import com.ymusicfree.ui.DetailRoute
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.components.AlbumMenuOverlay
+import com.ymusicfree.ui.components.AlbumMoreButton
 import com.ymusicfree.ui.components.AppMenuOverlay
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.MenuAction
@@ -79,6 +84,7 @@ import com.ymusicfree.ui.components.MenuDivider
 import com.ymusicfree.ui.components.TrackRow
 import com.ymusicfree.ui.components.appMenuBottomPadding
 import com.ymusicfree.ui.components.bottomInsetPadding
+import com.ymusicfree.ui.components.coverPreviewClick
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import java.io.File
@@ -107,6 +113,12 @@ fun DetailScreen(
     var replaceTrackId: String? = null
     // Меню «⋮» в шапке исполнителя (поделиться / скопировать ссылку).
     var artistMenuOpen by remember { mutableStateOf(false) }
+    // Меню «⋮» альбома (поделиться, скачать, открыть и т.п.).
+    var menuAlbum by remember { mutableStateOf<Album?>(null) }
+    var lastMenuAlbum by remember { mutableStateOf<Album?>(null) }
+    LaunchedEffect(menuAlbum) {
+        if (menuAlbum != null) lastMenuAlbum = menuAlbum
+    }
 
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: android.net.Uri? ->
         uri ?: return@rememberLauncherForActivityResult
@@ -247,7 +259,30 @@ fun DetailScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    // Плавное появление страницы альбома/исполнителя при открытии из
+    // «Трендов», «Поиска» и других мест: лёгкий сдвиг снизу + масштаб + фейд.
+    val reduceMotion = LocalReduceMotion.current
+    val appear = remember { Animatable(if (reduceMotion) 1f else 0f) }
+    LaunchedEffect(route) {
+        if (reduceMotion) {
+            appear.snapTo(1f)
+        } else {
+            appear.snapTo(0f)
+            appear.animateTo(1f, animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing))
+        }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .graphicsLayer {
+                val p = appear.value
+                alpha = p
+                translationY = (1f - p) * 44.dp.toPx()
+                scaleX = 0.96f + 0.04f * p
+                scaleY = 0.96f + 0.04f * p
+            },
+    ) {
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -286,6 +321,10 @@ fun DetailScreen(
                             track = Track(id = "", title = detail.title, coverUri = detail.coverUri),
                             boxSize = 120.dp,
                             corner = 20.dp,
+                            onClick = coverPreviewClick(
+                                com.ymusicfree.data.YandexApi.coverUrl(detail.coverUri, 800),
+                                detail.title,
+                            ),
                         )
                     } else {
                         Box(
@@ -435,6 +474,7 @@ fun DetailScreen(
                                 albums = detail.albums,
                                 keyPrefix = "album",
                                 onOpen = { album -> viewModel.openAlbum(album.id, album.title) },
+                                onMenu = { menuAlbum = it },
                             )
                         }
                     }
@@ -466,6 +506,7 @@ fun DetailScreen(
                                         albums = detail.familiarAlbums,
                                         keyPrefix = "familiar_album",
                                         onOpen = { album -> viewModel.openAlbum(album.id, album.title) },
+                                        onMenu = { menuAlbum = it },
                                     )
                                 }
                             }
@@ -527,6 +568,18 @@ fun DetailScreen(
                         viewModel.copyArtistLink(artistId)
                     },
                 )
+            }
+        }
+
+        // Меню «⋮» альбома: играть, перемешать, скачать, поделиться, открыть.
+        AppMenuOverlay(
+            expanded = menuAlbum != null,
+            onDismiss = { menuAlbum = null },
+            bottomPadding = appMenuBottomPadding(),
+        ) {
+            val shown = menuAlbum ?: lastMenuAlbum
+            if (shown != null) {
+                AlbumMenuOverlay(shown, { menuAlbum = null }, viewModel)
             }
         }
     }
@@ -596,16 +649,25 @@ private fun CollapsibleSection(
             expanded = expanded,
             onToggle = onToggle,
         )
+        val reduceMotion = LocalReduceMotion.current
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                expandFrom = Alignment.Top,
-            ) + fadeIn(animationSpec = tween(durationMillis = 200)),
-            exit = shrinkVertically(
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                shrinkTowards = Alignment.Top,
-            ) + fadeOut(animationSpec = tween(durationMillis = 120)),
+            enter = if (reduceMotion) {
+                fadeIn(tween(0))
+            } else {
+                expandVertically(
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(animationSpec = tween(durationMillis = 200))
+            },
+            exit = if (reduceMotion) {
+                fadeOut(tween(0))
+            } else {
+                shrinkVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(animationSpec = tween(durationMillis = 120))
+            },
         ) {
             content()
         }
@@ -622,7 +684,7 @@ private fun CollapsibleSectionHeader(
 ) {
     val arrowRotation by animateFloatAsState(
         targetValue = if (expanded) 0f else -90f,
-        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (LocalReduceMotion.current) 0 else 220, easing = FastOutSlowInEasing),
         label = "sectionArrow",
     )
     Row(
@@ -664,31 +726,58 @@ private fun AlbumCardsRow(
     albums: List<Album>,
     keyPrefix: String,
     onOpen: (Album) -> Unit,
+    onMenu: (Album) -> Unit = {},
 ) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(bottom = 4.dp),
     ) {
         itemsIndexed(albums, key = { index, album -> "$keyPrefix:$index:${album.id}" }) { _, album ->
-            AlbumCard(album = album, onClick = { onOpen(album) })
+            AlbumCard(
+                album = album,
+                onClick = { onOpen(album) },
+                onMenu = { onMenu(album) },
+            )
         }
     }
     Spacer(Modifier.height(8.dp))
 }
 
 @Composable
-private fun AlbumCard(album: Album, onClick: () -> Unit) {
+private fun AlbumCard(
+    album: Album,
+    onClick: () -> Unit,
+    onMenu: (() -> Unit)? = null,
+) {
     Column(
         modifier = Modifier
             .width(140.dp)
             .clip(RoundedCornerShape(12.dp))
             .clickable { onClick() },
     ) {
-        CoverArt(
-            track = Track(id = "album_${album.id}", title = album.title, coverUri = album.cover),
-            boxSize = 140.dp,
-            corner = 12.dp,
-        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(140.dp)
+                .clip(RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.TopEnd,
+        ) {
+            CoverArt(
+                track = Track(id = "album_${album.id}", title = album.title, coverUri = album.cover),
+                boxSize = 140.dp,
+                corner = 12.dp,
+                onClick = coverPreviewClick(
+                    com.ymusicfree.data.YandexApi.coverUrl(album.cover, 600),
+                    album.title,
+                ),
+            )
+            if (onMenu != null) {
+                AlbumMoreButton(
+                    onClick = onMenu,
+                    modifier = Modifier.padding(6.dp),
+                )
+            }
+        }
         Spacer(Modifier.height(6.dp))
         Text(
             text = album.title,
@@ -725,6 +814,10 @@ private fun SimilarArtistCard(artist: Artist, onClick: () -> Unit) {
             track = Track(id = "artist_${artist.id}", title = artist.name, coverUri = artist.coverUri),
             boxSize = 96.dp,
             corner = 48.dp,
+            onClick = coverPreviewClick(
+                com.ymusicfree.data.YandexApi.coverUrl(artist.coverUri, 600),
+                artist.name,
+            ),
         )
         Spacer(Modifier.height(6.dp))
         Text(

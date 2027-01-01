@@ -47,6 +47,9 @@ fun ProgressSlider(
     showThumb: Boolean = true,
     height: Dp = 28.dp,
     trackThickness: Dp = 4.dp,
+    onDragStarted: (() -> Unit)? = null,
+    onDragEnded: (() -> Unit)? = null,
+    onSeekPreview: ((Long) -> Unit)? = null,
 ) {
     val safeDuration = durationMs.coerceAtLeast(1L)
     var dragging by remember { mutableStateOf(false) }
@@ -73,7 +76,9 @@ fun ProgressSlider(
                     // (сворачивание полноэкранного плеера) закроет его при отпускании.
                     down.consume()
                     dragging = true
+                    onDragStarted?.invoke()
                     dragFraction = (down.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                    onSeekPreview?.invoke((dragFraction * safeDuration).toLong())
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -82,10 +87,12 @@ fun ProgressSlider(
                             break
                         }
                         dragFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        onSeekPreview?.invoke((dragFraction * safeDuration).toLong())
                         change.consume()
                     }
                     onSeek((dragFraction * safeDuration).toLong())
                     dragging = false
+                    onDragEnded?.invoke()
                 }
             },
     ) {

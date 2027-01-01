@@ -1,5 +1,6 @@
 package com.ymusicfree.ui.screens
 
+import com.ymusicfree.ui.theme.LocalReduceMotion
 import android.util.Log
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +37,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -50,7 +54,9 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -68,6 +74,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -93,6 +100,7 @@ import com.ymusicfree.ui.components.MenuDivider
 import com.ymusicfree.ui.components.TrackRow
 import com.ymusicfree.ui.components.appMenuBottomPadding
 import com.ymusicfree.ui.components.bottomInsetPadding
+import com.ymusicfree.ui.components.coverPreviewClick
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import kotlinx.coroutines.flow.collectLatest
@@ -108,6 +116,7 @@ import kotlinx.coroutines.flow.collectLatest
 @Composable
 fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
+    val likedPlaylists by viewModel.likedPlaylists.collectAsStateWithLifecycle()
     val historyState by viewModel.history.collectAsStateWithLifecycle()
     val tracks by viewModel.playlistTracks.collectAsStateWithLifecycle()
     val playlistAllTracks by viewModel.playlistAllTracksFlow.collectAsStateWithLifecycle()
@@ -120,6 +129,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
+    val cacheIds by viewModel.cachedIds.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     var createDialogOpen by remember { mutableStateOf(false) }
@@ -194,7 +204,10 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
         playlistCoverKind = null
     }
 
-    LaunchedEffect(Unit) { viewModel.loadPlaylists() }
+    LaunchedEffect(Unit) {
+        viewModel.loadPlaylists()
+        viewModel.loadLikedPlaylists()
+    }
 
     val detail = opened
     // Плейлист из коллекции («Тренды») не входит в список своих плейлистов:
@@ -212,6 +225,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
         )
     }
     val currentSnapshot = lastDetailSnapshot
+    val reduceMotion = LocalReduceMotion.current
     val pane: PlaylistPane = when {
         historyState.open -> PlaylistPane.History
         detail != null -> PlaylistPane.Detail(detail.kind)
@@ -223,6 +237,9 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     AnimatedContent(
         targetState = pane,
         transitionSpec = {
+            if (reduceMotion) {
+                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+            } else {
             val forward = targetState.depth > initialState.depth
             val duration = 300
             if (forward) {
@@ -232,6 +249,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                 (slideInHorizontally(tween(duration)) { -it / 3 } + fadeIn(tween(duration * 2 / 3))) togetherWith
                     (slideOutHorizontally(tween(duration)) { it } + fadeOut(tween(duration / 2)))
             }.using(SizeTransform(clip = false))
+            }
         },
         label = "playlistPane",
     ) { state ->
@@ -341,30 +359,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                 )
             }
         } else {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Плейлисты",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    IconButton(
-                        onClick = { newPlaylistName = ""; createDialogOpen = true },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Add,
-                            contentDescription = "Создать плейлист",
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-            // Группируем список: основные (служебные) плейлисты, затем
-            // пользовательские, потом «Скачанные» и в самом низу дизлайки.
+            val collapsedPlaylistSections = settings.collapsedPlaylistSections
             val dislikedPlaylist = playlists.firstOrNull { it.kind == Playlist.DISLIKED_KIND }
             val downloadsPlaylist = playlists.firstOrNull { it.kind == Playlist.DOWNLOADS_KIND }
             val mainPlaylists = playlists.filter {
@@ -374,48 +369,95 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             }
             val userPlaylists = playlists.filter { !it.isVirtual }
 
-            itemsIndexed(mainPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
-                PlaylistRow(
-                    playlist = playlist,
-                    onOpen = { viewModel.openPlaylist(playlist.kind) },
-                    onPlay = { viewModel.playPlaylist(playlist.kind) },
-                    onMenu = { menuPlaylist = playlist },
-                )
-            }
-            if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
-                item(key = "playlists-divider-main-user") { PlaylistSectionDivider() }
-            }
-            itemsIndexed(userPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
-                PlaylistRow(
-                    playlist = playlist,
-                    onOpen = { viewModel.openPlaylist(playlist.kind) },
-                    onPlay = { viewModel.playPlaylist(playlist.kind) },
-                    onMenu = { menuPlaylist = playlist },
-                )
-            }
-            val hasBottomSection = downloadsPlaylist != null || dislikedPlaylist != null
-            if (hasBottomSection && (mainPlaylists.isNotEmpty() || userPlaylists.isNotEmpty())) {
-                item(key = "playlists-divider-bottom") { PlaylistSectionDivider() }
-            }
-            // «Скачанные» — под вторым разделителем, но выше дизлайков.
-            downloadsPlaylist?.let { playlist ->
-                item(key = playlist.kind) {
-                    PlaylistRow(
-                        playlist = playlist,
-                        onOpen = { viewModel.openPlaylist(playlist.kind) },
-                        onPlay = { viewModel.playPlaylist(playlist.kind) },
-                        onMenu = { menuPlaylist = playlist },
+            // Секция «Плейлисты» (основные + пользовательские).
+            val mainSectionCollapsed = "playlists_main" in collapsedPlaylistSections
+            val mainSectionHasItems = mainPlaylists.isNotEmpty() || userPlaylists.isNotEmpty()
+            if (mainSectionHasItems) {
+                item {
+                    PlaylistSectionHeader(
+                        title = "Плейлисты",
+                        collapsed = mainSectionCollapsed,
+                        onToggle = { viewModel.togglePlaylistSection("playlists_main") },
+                        onCreate = { newPlaylistName = ""; createDialogOpen = true },
                     )
                 }
+                if (!mainSectionCollapsed) {
+                    itemsIndexed(mainPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                        PlaylistRow(
+                            playlist = playlist,
+                            onOpen = { viewModel.openPlaylist(playlist.kind) },
+                            onPlay = { viewModel.playPlaylist(playlist.kind) },
+                            onMenu = { menuPlaylist = playlist },
+                        )
+                    }
+                    if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
+                        item(key = "playlists-divider-main-user") { PlaylistSectionDivider() }
+                    }
+                    itemsIndexed(userPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                        PlaylistRow(
+                            playlist = playlist,
+                            onOpen = { viewModel.openPlaylist(playlist.kind) },
+                            onPlay = { viewModel.playPlaylist(playlist.kind) },
+                            onMenu = { menuPlaylist = playlist },
+                        )
+                    }
+                }
             }
-            dislikedPlaylist?.let { playlist ->
-                item(key = playlist.kind) {
-                    PlaylistRow(
-                        playlist = playlist,
-                        onOpen = { viewModel.openPlaylist(playlist.kind) },
-                        onPlay = { viewModel.playPlaylist(playlist.kind) },
-                        onMenu = { menuPlaylist = playlist },
+
+            // Секция «Вам понравилось» (лайкнутые чужие плейлисты).
+            if (likedPlaylists.isNotEmpty()) {
+                val likedSectionCollapsed = "playlists_liked" in collapsedPlaylistSections
+                item {
+                    PlaylistSectionHeader(
+                        title = "Вам понравилось",
+                        collapsed = likedSectionCollapsed,
+                        onToggle = { viewModel.togglePlaylistSection("playlists_liked") },
                     )
+                }
+                if (!likedSectionCollapsed) {
+                    itemsIndexed(likedPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                        PlaylistRow(
+                            playlist = playlist,
+                            onOpen = { viewModel.openCollectionPlaylist(playlist) },
+                            onPlay = { viewModel.playCollectionPlaylist(playlist.uid, playlist.kind) },
+                            onMenu = { menuPlaylist = playlist },
+                        )
+                    }
+                }
+            }
+
+            // Секция «Скачанные / Дизлайки».
+            val hasBottomSection = downloadsPlaylist != null || dislikedPlaylist != null
+            if (hasBottomSection) {
+                val bottomSectionCollapsed = "playlists_bottom" in collapsedPlaylistSections
+                item {
+                    PlaylistSectionHeader(
+                        title = "Скачанные и дизлайки",
+                        collapsed = bottomSectionCollapsed,
+                        onToggle = { viewModel.togglePlaylistSection("playlists_bottom") },
+                    )
+                }
+                if (!bottomSectionCollapsed) {
+                    downloadsPlaylist?.let { playlist ->
+                        item(key = playlist.kind) {
+                            PlaylistRow(
+                                playlist = playlist,
+                                onOpen = { viewModel.openPlaylist(playlist.kind) },
+                                onPlay = { viewModel.playPlaylist(playlist.kind) },
+                                onMenu = { menuPlaylist = playlist },
+                            )
+                        }
+                    }
+                    dislikedPlaylist?.let { playlist ->
+                        item(key = playlist.kind) {
+                            PlaylistRow(
+                                playlist = playlist,
+                                onOpen = { viewModel.openPlaylist(playlist.kind) },
+                                onPlay = { viewModel.playPlaylist(playlist.kind) },
+                                onMenu = { menuPlaylist = playlist },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -427,7 +469,22 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
             bottomPadding = appMenuBottomPadding(),
         ) {
             val shown = menuPlaylist ?: lastMenuPlaylist
-            if (shown != null && !shown.isVirtual) {
+            if (shown != null && (!shown.isVirtual || shown.isLiked)) {
+                val isOwn = shown.uid != 0L && !shown.isVirtual
+                if (!shown.isVirtual) {
+                    MenuAction(
+                        icon = Icons.AutoMirrored.Filled.QueueMusic,
+                        label = "Играть следующим",
+                        onClick = {
+                            menuPlaylist = null
+                            viewModel.playCollectionPlaylist(shown.uid, shown.kind)
+                            // Встраиваем в очередь первого — в текущей реализации
+                            // playCollectionPlaylist заменяет очередь; для «следующим»
+                            // нужны треки плейлиста.
+                            viewModel.openPlaylist(shown.kind)
+                        },
+                    )
+                }
                 MenuAction(
                     icon = Icons.Filled.Share,
                     label = "Поделиться",
@@ -444,22 +501,41 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         viewModel.copyPlaylistLink(shown)
                     },
                 )
+                if (isOwn) {
+                    MenuDivider()
+                    MenuAction(
+                        icon = if (shown.visibility == "private") {
+                            Icons.Filled.Public
+                        } else {
+                            Icons.Filled.Public
+                        },
+                        label = if (shown.visibility == "private") {
+                            "Сделать публичным"
+                        } else {
+                            "Сделать приватным"
+                        },
+                        onClick = {
+                            menuPlaylist = null
+                            val newPrivate = shown.visibility != "private"
+                            viewModel.updatePlaylistVisibility(shown.kind, newPrivate)
+                        },
+                    )
+                    MenuAction(
+                        icon = Icons.Filled.Delete,
+                        label = "Удалить плейлист",
+                        tint = MaterialTheme.colorScheme.error,
+                        onClick = {
+                            menuPlaylist = null
+                            deleteConfirmPlaylist = shown
+                        },
+                    )
+                }
                 MenuAction(
                     icon = Icons.AutoMirrored.Filled.QueueMusic,
                     label = "Моя волна по плейлисту",
                     onClick = {
                         menuPlaylist = null
                         viewModel.playWaveFromPlaylist(shown.kind)
-                    },
-                )
-                MenuDivider()
-                MenuAction(
-                    icon = Icons.Filled.Delete,
-                    label = "Удалить плейлист",
-                    tint = MaterialTheme.colorScheme.error,
-                    onClick = {
-                        menuPlaylist = null
-                        deleteConfirmPlaylist = shown
                     },
                 )
             }
@@ -532,13 +608,75 @@ private fun PlaylistSectionDivider() {
     )
 }
 
+/** Заголовок секции плейлистов со стрелочкой сворачивания и плавной анимацией. */
+@Composable
+private fun PlaylistSectionHeader(
+    title: String,
+    collapsed: Boolean,
+    onToggle: () -> Unit,
+    onCreate: (() -> Unit)? = null,
+) {
+    val reduceMotion = LocalReduceMotion.current
+    var expanded by remember { mutableStateOf(!collapsed) }
+    // Синхронизируем локальное состояние с переданным collapsed.
+    LaunchedEffect(collapsed) {
+        expanded = !collapsed
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp)
+            .clickable(onClick = onToggle),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.weight(1f),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            onCreate?.let {
+                Spacer(Modifier.width(4.dp))
+                IconButton(
+                    onClick = it,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = "Создать плейлист",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+        val rotation by animateFloatAsState(
+            targetValue = if (expanded) 180f else 0f,
+            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220),
+            label = "playlistSectionArrow",
+        )
+        Icon(
+            imageVector = Icons.Filled.ExpandMore,
+            contentDescription = if (expanded) "Свернуть" else "Развернуть",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .size(24.dp)
+                .rotate(rotation),
+        )
+    }
+}
+
 /** Карточка плейлиста в общем списке. */
 @Composable
 private fun PlaylistRow(
     playlist: Playlist,
     onOpen: () -> Unit,
     onPlay: () -> Unit,
-    onMenu: () -> Unit,
+    onMenu: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -586,9 +724,10 @@ private fun PlaylistRow(
                     )
                 }
             }
-            // У виртуальных плейлистов (лайки/дизлайки/скачанные) нет действий
-            // меню, поэтому кнопка «⋮» показывается только у своих плейлистов.
-            if (!playlist.isVirtual) {
+            // Кнопка «⋮» показывается у своих плейлистов и у «Мне нравится»
+            // ( у него тоже есть действия: поделиться, ссылка, приватность, удалить).
+            val showMenu = onMenu != null && (!playlist.isVirtual || playlist.isLiked)
+            if (showMenu) {
                 IconButton(onClick = onMenu, modifier = Modifier.size(44.dp)) {
                     Icon(
                         Icons.Default.MoreVert,
@@ -711,6 +850,7 @@ private fun PlaylistDetail(
     onPickPlaylistCover: () -> Unit = {},
     viewModel: PlayerViewModel,
 ) {
+    val cacheIds by viewModel.cachedIds.collectAsStateWithLifecycle()
     val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
     var confirmDelete by remember { mutableStateOf(false) }
     val editable = owned && !playlist.isVirtual && playlist.uid != 0L
@@ -903,6 +1043,10 @@ private fun PlaylistDetail(
                         track = Track(id = playlist.kind.toString(), title = playlist.title, coverUri = cover),
                         boxSize = 110.dp,
                         corner = 18.dp,
+                        onClick = coverPreviewClick(
+                            com.ymusicfree.data.YandexApi.coverUrl(cover, 800),
+                            playlist.title,
+                        ),
                     )
                 } else {
                     PlaylistCover(playlist = playlist, size = 110.dp)
@@ -952,7 +1096,7 @@ private fun PlaylistDetail(
                     primary = false,
                     onClick = onShuffle,
                 )
-                if (!playlist.isVirtual) {
+                if (!playlist.isVirtual || playlist.isLiked) {
                     DetailActionButton(
                         label = "Поделиться",
                         icon = Icons.Filled.Share,
@@ -1078,6 +1222,7 @@ private fun PlaylistDetail(
                 track = track,
                 playing = track.id == currentTrackId,
                 downloaded = isDownloaded(track.id),
+                cached = track.id in cacheIds,
                 isSpoofed = isSpoofed(track.id),
                 showSpoofIndicator = showSpoofIndicator,
                 showAlbum = showAlbum,

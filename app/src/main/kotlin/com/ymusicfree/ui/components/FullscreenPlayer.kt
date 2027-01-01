@@ -2,15 +2,25 @@ package com.ymusicfree.ui.components
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.repeatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
@@ -103,9 +113,12 @@ import com.ymusicfree.data.model.Track
 import com.ymusicfree.lyrics.Lyrics
 import com.ymusicfree.lyrics.lyricsSourceLabel
 import com.ymusicfree.ui.PlayerViewModel
+import com.ymusicfree.ui.theme.LocalReduceMotion
 import com.ymusicfree.ui.theme.ForceDarkTheme
 import kotlinx.coroutines.delay
+import kotlin.math.PI
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Полноэкранный плеер: обложка, волна, перемотка, управление, текст и очередь.
@@ -136,15 +149,31 @@ fun FullscreenPlayer(
     val repeatMode by viewModel.repeatMode.collectAsStateWithLifecycle()
     val source by viewModel.queueSource.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
+    val reduceMotion = LocalReduceMotion.current
     val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
     val loading by viewModel.isLoading.collectAsStateWithLifecycle()
     val lyricsLoading by viewModel.lyricsLoading.collectAsStateWithLifecycle()
-    // Компенсация задержки звука на Bluetooth: текст идёт за слышимым звуком,
-    // то есть с отставанием от позиции плеера на выбранное в настройках время.
+    // Задержка текста: величина задаётся слайдером, а переключатель
+    // «Задержка только через Bluetooth» ограничивает её применение
+    // Bluetooth-выходом. Если переключатель выключен — задержка действует
+    // всегда (в том числе на динамике и проводных наушниках).
     val bluetoothAudioActive = rememberBluetoothAudioActive()
-    val lyricsDelayMs = if (bluetoothAudioActive) settings.lyricsBluetoothDelayMs.toLong() else 0L
+    val lyricsDelayMs = if (settings.lyricsBluetoothAuto && !bluetoothAudioActive) {
+        0L
+    } else {
+        settings.lyricsBluetoothDelayMs.toLong().coerceAtLeast(0L)
+    }
+    val currentIndex by viewModel.currentIndex.collectAsStateWithLifecycle()
+    var coverDirection by remember { mutableIntStateOf(1) }
+    var lastCoverIndex by remember { mutableIntStateOf(currentIndex) }
+    LaunchedEffect(currentIndex) {
+        if (currentIndex != lastCoverIndex) {
+            coverDirection = if (currentIndex > lastCoverIndex) 1 else -1
+            lastCoverIndex = currentIndex
+        }
+    }
     // Позиция для подсветки текста: никогда не уходит в минус на начале трека.
     fun lyricPositionAt(playerPositionMs: Long): Long =
         (playerPositionMs - lyricsDelayMs).coerceAtLeast(0L)
@@ -152,6 +181,8 @@ fun FullscreenPlayer(
 
     var showQueue by remember { mutableStateOf(false) }
     var showLyricsFull by remember { mutableStateOf(false) }
+    // Превью времени при перемотке: показывается целевой таймкод, а не текущий.
+    var previewMs by remember { mutableStateOf<Long?>(null) }
     val palette = rememberCoverPaletteForTrack(track, context, settings.toWaveColorOptions())
 
     // Если у нового трека текста нет, закрываем режим текста, чтобы не
@@ -199,7 +230,7 @@ fun FullscreenPlayer(
                     } else {
                         dragOffset.animateTo(
                             targetValue = 0f,
-                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220, easing = FastOutSlowInEasing),
                         )
                     }
                 },
@@ -216,19 +247,23 @@ fun FullscreenPlayer(
         AnimatedContent(
             targetState = showLyricsFull,
             transitionSpec = {
-                (
-                    fadeIn(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)) +
-                        scaleIn(
-                            initialScale = 0.94f,
-                            animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
-                        )
-                    ).togetherWith(
-                    fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
-                        scaleOut(
-                            targetScale = 1.04f,
-                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                        ),
-                )
+                if (reduceMotion) {
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                } else {
+                    (
+                        fadeIn(animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)) +
+                            scaleIn(
+                                initialScale = 0.94f,
+                                animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                            )
+                        ).togetherWith(
+                        fadeOut(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                            scaleOut(
+                                targetScale = 1.04f,
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            ),
+                    )
+                }
             },
             modifier = Modifier.fillMaxSize(),
             label = "lyricsFullscreen",
@@ -351,17 +386,21 @@ fun FullscreenPlayer(
                     androidx.compose.animation.AnimatedVisibility(
                         visible = !showQueue,
                         modifier = Modifier.fillMaxSize(),
-                        enter = fadeIn(
-                            animationSpec = tween(durationMillis = 180, delayMillis = 180),
-                        ) + slideInVertically(
-                            initialOffsetY = { it / 12 },
-                            animationSpec = tween(
-                                durationMillis = 200,
-                                delayMillis = 180,
-                                easing = FastOutSlowInEasing,
-                            ),
-                        ),
-                        exit = fadeOut(animationSpec = tween(durationMillis = 90)),
+                        enter = if (reduceMotion) {
+                            fadeIn(tween(0))
+                        } else {
+                            fadeIn(
+                                animationSpec = tween(durationMillis = 180, delayMillis = 180),
+                            ) + slideInVertically(
+                                initialOffsetY = { it / 12 },
+                                animationSpec = tween(
+                                    durationMillis = 200,
+                                    delayMillis = 180,
+                                    easing = FastOutSlowInEasing,
+                                ),
+                            )
+                        },
+                        exit = fadeOut(animationSpec = tween(durationMillis = if (reduceMotion) 0 else 90)),
                     ) {
                         BoxWithConstraints(
                             modifier = Modifier.fillMaxSize(),
@@ -379,11 +418,40 @@ fun FullscreenPlayer(
                                 verticalArrangement = Arrangement.Center,
                             ) {
                                 Box(modifier = Modifier.size(coverSize)) {
-                                    CoverArt(
-                                        track = track,
-                                        boxSize = coverSize,
-                                        corner = 26.dp,
-                                    )
+                                    // Смена трека: старая обложка уезжает в сторону,
+                                    // противоположную направлению переключения, новая
+                                    // приезжает с другой стороны (next — влево/справа,
+                                    // prev — вправо/слева).
+                                    AnimatedContent(
+                                        targetState = track,
+                                        contentKey = { it?.id },
+                                        transitionSpec = {
+                                            if (reduceMotion) {
+                                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                            } else {
+                                                val dir = coverDirection
+                                                (
+                                                    slideInHorizontally(
+                                                        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                                                    ) { width -> dir * width } +
+                                                        fadeIn(animationSpec = tween(durationMillis = 220))
+                                                    ) togetherWith (
+                                                    slideOutHorizontally(
+                                                        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                                                    ) { width -> -dir * width } +
+                                                        fadeOut(animationSpec = tween(durationMillis = 180))
+                                                    ) using SizeTransform(clip = false)
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxSize(),
+                                        label = "fullscreenCover",
+                                    ) { shown ->
+                                        CoverArt(
+                                            track = shown,
+                                            boxSize = coverSize,
+                                            corner = 26.dp,
+                                        )
+                                    }
                                     // Визуальный отклик на буферизацию/подготовку трека.
                                     if (loading) {
                                         Box(
@@ -478,9 +546,9 @@ fun FullscreenPlayer(
                                 AnimatedVisibility(
                                     visible = showLyricsPreview,
                                     enter = fadeIn(
-                                        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                                        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 320, easing = FastOutSlowInEasing),
                                     ),
-                                    exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+                                    exit = fadeOut(animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220)),
                                 ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                         Spacer(Modifier.height(8.dp))
@@ -503,14 +571,22 @@ fun FullscreenPlayer(
                     androidx.compose.animation.AnimatedVisibility(
                         visible = showQueue,
                         modifier = Modifier.fillMaxSize(),
-                        enter = slideInVertically(
-                            initialOffsetY = { it },
-                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                        ),
-                        exit = slideOutVertically(
-                            targetOffsetY = { it },
-                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                        ),
+                        enter = if (reduceMotion) {
+                            fadeIn(tween(0))
+                        } else {
+                            slideInVertically(
+                                initialOffsetY = { it },
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            )
+                        },
+                        exit = if (reduceMotion) {
+                            fadeOut(tween(0))
+                        } else {
+                            slideOutVertically(
+                                targetOffsetY = { it },
+                                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                            )
+                        },
                     ) {
                         // Заголовок и список — в отдельной колонке: иначе
                         // AnimatedVisibility накладывает их друг на друга.
@@ -533,11 +609,14 @@ fun FullscreenPlayer(
                     }
                 }
 
-                // Перемотка
+                // Перемотка — при драге слайдера показывается целевой таймкод.
                 ProgressSlider(
                     positionMs = position,
                     durationMs = duration,
                     onSeek = { viewModel.seekTo(it) },
+                    onDragStarted = { previewMs = null },
+                    onDragEnded = { previewMs = null },
+                    onSeekPreview = { previewMs = it },
                     // Акцент берём из темы, а не из палитры обложки: у ч/б обложек
                     // палитра серая, и залитая часть полосы сливалась с фоном.
                     accent = MaterialTheme.colorScheme.primary,
@@ -547,7 +626,11 @@ fun FullscreenPlayer(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(formatTime(position), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        formatTime(previewMs ?: position),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
                     Text(formatTime(duration), color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f), style = MaterialTheme.typography.labelMedium)
                 }
 
@@ -829,6 +912,7 @@ fun LyricsFullScreen(
     /** Свежая позиция плеера для пословной подсветки (по умолчанию — positionMs). */
     positionProvider: () -> Long = { positionMs },
 ) {
+    val reduceMotion = LocalReduceMotion.current
     // Съедаем клики по пустому месту, чтобы они не закрывали плеер.
     val interaction = remember { MutableInteractionSource() }
     Box(
@@ -853,11 +937,15 @@ fun LyricsFullScreen(
         AnimatedContent(
             targetState = contentKey,
             transitionSpec = {
-                fadeIn(
-                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
-                ).togetherWith(
-                    fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)),
-                )
+                if (reduceMotion) {
+                    fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                } else {
+                    fadeIn(
+                        animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                    ).togetherWith(
+                        fadeOut(animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)),
+                    )
+                }
             },
             modifier = Modifier.fillMaxSize(),
             label = "lyricsContent",
@@ -917,6 +1005,8 @@ fun LyricsFullScreen(
 private val LyricsFontSize = 26.sp
 private val LyricsLineHeight = 34.sp
 
+/** Автоматическая задержка текста при выводе звука на Bluetooth-устройство, мс. */
+
 /** Длительность плавного «загорания» слова в пословной синхронизации. */
 private const val WordFadeMs = 360f
 /** Прозрачность ещё не спетого слова относительно уже прозвучавшего. */
@@ -931,6 +1021,7 @@ private fun SyncedLyricsFullScreen(
     scrollResetDelayMs: Long = 3000L,
     positionProvider: () -> Long = { positionMs },
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val active = remember(lyrics, positionMs) { lyrics.activeLine(positionMs) }
     // Быстрая позиция для пословной подсветки: обновляется 20 раз в секунду,
     // пока открыт текст с пословной синхронизацией. Читается только внутри
@@ -995,7 +1086,7 @@ private fun SyncedLyricsFullScreen(
             userPaused = false
             if (active in lyrics.lines.indices) {
                 runCatching {
-                    listState.animateScrollToItem(active, -centerOffsetPx)
+                    listState.animateScrollToItem(active + 1, -centerOffsetPx)
                 }
             }
         }
@@ -1005,10 +1096,10 @@ private fun SyncedLyricsFullScreen(
             if (userPaused) return@LaunchedEffect
             if (firstScroll) {
                 // При открытии не анимируем путь от начала списка.
-                listState.scrollToItem(active, -centerOffsetPx)
+                listState.scrollToItem(active + 1, -centerOffsetPx)
                 firstScroll = false
             } else {
-                listState.animateScrollToItem(active, -centerOffsetPx)
+                listState.animateScrollToItem(active + 1, -centerOffsetPx)
             }
         }
 
@@ -1034,6 +1125,14 @@ private fun SyncedLyricsFullScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // Интро до первой строки: плавная волна из 4 точек, а за 3 секунды
+            // до старта первой строки — таймер 3-2-1.
+            val firstLineMs = lyrics.lines.firstOrNull()?.timeMs
+            if (firstLineMs != null && positionMs < firstLineMs) {
+                item(key = "lyrics_intro") {
+                    LyricsIntro(firstLineMs = firstLineMs, positionMs = positionMs)
+                }
+            }
             itemsIndexed(
                 items = lyrics.lines,
                 key = { index, line -> line.timeMs * 31L + index },
@@ -1043,7 +1142,7 @@ private fun SyncedLyricsFullScreen(
                 // соседние строки не перекомпоновываются при смене активной.
                 val alpha by animateFloatAsState(
                     targetValue = if (isActive) 1f else 0.34f,
-                    animationSpec = tween(durationMillis = 350, easing = FastOutSlowInEasing),
+                    animationSpec = tween(durationMillis = if (reduceMotion) 0 else 350, easing = FastOutSlowInEasing),
                     label = "lyricsLineAlpha",
                 )
                 // Размер и начертание одинаковые у всех строк. Если менять
@@ -1116,6 +1215,77 @@ private fun SyncedLyricsFullScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 12.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Интро перед первой строкой синхронизированного текста.
+ * Пока до первой строки больше 3 секунд — плавная «волна» из четырёх точек;
+ * в последние 3 секунды точки сменяются таймером 3-2-1.
+ */
+@Composable
+private fun LyricsIntro(firstLineMs: Long, positionMs: Long) {
+    val remaining = firstLineMs - positionMs
+    // Первая строка уже началась — интро (точки/таймер) полностью убираем.
+    if (remaining <= 0L) return
+    val showCountdown = remaining in 1L..3000L
+    val seconds = if (showCountdown) ((remaining + 999L) / 1000L).toInt().coerceIn(1, 3) else 0
+
+    val reduceMotion = LocalReduceMotion.current
+    androidx.compose.animation.Crossfade(
+        targetState = showCountdown,
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 300, easing = FastOutSlowInEasing),
+    ) { isCountdown ->
+        if (isCountdown) {
+            Text(
+                text = seconds.toString(),
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.95f),
+                fontSize = 48.sp,
+                lineHeight = 56.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+            )
+        } else {
+            val phase = if (reduceMotion) {
+                0f
+            } else {
+                val infinite = rememberInfiniteTransition(label = "lyricsIntroDots")
+                val animated by infinite.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 1200, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart,
+                    ),
+                    label = "lyricsIntroPhase",
+                )
+                animated
+            }
+            val dotColor = MaterialTheme.colorScheme.onSurface
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                repeat(4) { index ->
+                    val wave = ((sin(2.0 * PI * (phase - index * 0.14)) + 1.0) / 2.0).toFloat()
+                    val scale = 0.7f + 0.55f * wave
+                    val alpha = 0.3f + 0.7f * wave
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 6.dp)
+                            .size(12.dp)
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                this.alpha = alpha
+                            }
+                            .background(dotColor, CircleShape),
                     )
                 }
             }

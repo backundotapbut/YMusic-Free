@@ -41,6 +41,7 @@ data class RemoteTrackSpoof(
 data class RemoteAlbumSpoof(
     val title: String? = null,
     val coverUri: String? = null,
+    val artists: List<Artist>? = null,
 )
 
 @Serializable

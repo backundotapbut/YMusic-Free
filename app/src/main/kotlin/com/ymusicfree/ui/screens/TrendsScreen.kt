@@ -193,7 +193,7 @@ fun TrendsScreen(
 
 /** Кнопка-чип категории коллекции. */
 @Composable
-private fun TrendChip(
+internal fun TrendChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -224,7 +224,7 @@ private fun TrendChip(
 
 /** Добавляет в LazyColumn секцию коллекции (заголовок + карточки/треки). */
 @UnstableApi
-private fun LazyListScope.landingSection(
+internal fun LazyListScope.landingSection(
     section: LandingSection,
     viewModel: PlayerViewModel,
     currentId: String?,
@@ -243,7 +243,7 @@ private fun LazyListScope.landingSection(
             item(key = "sec-${section.id}-head") {
                 Column(modifier = Modifier.padding(horizontal = 16.dp)) {
                     if (section.title.isNotBlank()) {
-                        SectionTitle(section.title)
+                        LandingSectionTitle(section.title)
                     }
                     LandingPlaylistHeader(
                         section = section,
@@ -295,7 +295,7 @@ private fun LazyListScope.landingSection(
         LandingSectionStyle.TRACKS -> {
             item(key = "sec-${section.id}-head") {
                 Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    if (section.title.isNotBlank()) SectionTitle(section.title)
+                    if (section.title.isNotBlank()) LandingSectionTitle(section.title)
                 }
             }
             itemsIndexed(
@@ -334,7 +334,7 @@ private fun LazyListScope.landingSection(
         LandingSectionStyle.GRID -> {
             item(key = "sec-${section.id}-head") {
                 Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    if (section.title.isNotBlank()) SectionTitle(section.title)
+                    if (section.title.isNotBlank()) LandingSectionTitle(section.title)
                 }
             }
             items(
@@ -360,7 +360,7 @@ private fun LazyListScope.landingSection(
                     Column {
                         if (section.title.isNotBlank()) {
                             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-                                SectionTitle(section.title)
+                                LandingSectionTitle(section.title)
                             }
                         }
                         LazyRow(
@@ -383,7 +383,7 @@ private fun LazyListScope.landingSection(
 }
 
 @Composable
-private fun SectionTitle(title: String) {
+internal fun LandingSectionTitle(title: String) {
     Spacer(Modifier.height(14.dp))
     Text(
         text = title,
@@ -552,7 +552,7 @@ private fun TrendActionButton(
 
 /** Группа «В стиле {артист}»: заголовок-артист и лента его альбомов. */
 @Composable
-private fun InStyleGroupView(
+internal fun InStyleGroupView(
     group: InStyleGroup,
     onArtist: (Artist) -> Unit,
     onCard: (LandingCard) -> Unit,
@@ -593,7 +593,7 @@ private fun InStyleGroupView(
 
 /** Вертикальная карточка альбома/плейлиста/артиста для горизонтальной ленты. */
 @Composable
-private fun LandingCardView(
+internal fun LandingCardView(
     card: LandingCard,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -634,7 +634,7 @@ private fun LandingCardView(
 
 /** Горизонтальная карточка для сетки «Новые релизы». */
 @Composable
-private fun LandingGridCard(
+internal fun LandingGridCard(
     card: LandingCard,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -675,13 +675,14 @@ private fun LandingGridCard(
 
 /** Обложка карточки коллекции с запасным градиентом и буквой. */
 @Composable
-private fun TrendCover(
+internal fun TrendCover(
     coverUri: String?,
     title: String,
     size: androidx.compose.ui.unit.Dp,
     corner: androidx.compose.ui.unit.Dp,
     fallbackIcon: Boolean = true,
     fillWidth: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(corner)
     val boxModifier = if (fillWidth) {
@@ -690,11 +691,13 @@ private fun TrendCover(
         Modifier.size(size)
     }
     val url = com.ymusicfree.data.YandexApi.coverUrl(coverUri, 400)
+    val clickModifier = if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick) else Modifier
     if (url == null) {
         Box(
             modifier = boxModifier
                 .clip(shape)
-                .background(Brush.linearGradient(listOf(Color(0xFF2A2A2A), Color(0xFF121212)))),
+                .background(Brush.linearGradient(listOf(Color(0xFF2A2A2A), Color(0xFF121212))))
+                .then(clickModifier),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -713,6 +716,8 @@ private fun TrendCover(
             .build(),
         contentDescription = title,
         contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-        modifier = boxModifier.clip(shape),
+        modifier = boxModifier
+            .clip(shape)
+            .then(clickModifier),
     )
 }

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -290,11 +291,22 @@ fun CoverArt(
     boxSize: Dp = 56.dp,
     onPalette: (List<Color>) -> Unit = {},
     withPalette: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val coverUrl = trackCoverModel(track, context)
 
-    Box(modifier = modifier.size(boxSize)) {
+    Box(
+        modifier = modifier
+            .size(boxSize)
+            .then(
+                if (onClick != null) {
+                    Modifier.clip(RoundedCornerShape(corner)).clickable(onClick = onClick)
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
         if (coverUrl != null) {
             AsyncImage(
                 model = ImageRequest.Builder(context)

@@ -227,6 +227,8 @@ data class Playlist(
     val kind: Long = 0,
     val uid: Long = 0,
     val title: String = "",
+    /** Серверный идентификатор плейлиста (у «Мне нравится» — `lk.<uuid>`). */
+    val playlistUuid: String? = null,
     val description: String? = null,
     val trackCount: Int = 0,
     val revision: Int = 0,
@@ -239,6 +241,10 @@ data class Playlist(
     /** Дополнительная готовая обложка из ответа API. */
     val image: String? = null,
     @SerialName("coverWithoutText") val coverWithoutText: Cover? = null,
+    /** Число лайков (у лайкнутых чужих плейлистов из коллекции). */
+    val likesCount: Int = 0,
+    /** Лайкнут ли плейлист текущим пользователем (для чужих/Я.М. из «Вам понравилось»). */
+    val likedByMe: Boolean = false,
 ) {
     /**
      * Лучшая доступная обложка плейлиста.
@@ -272,6 +278,8 @@ data class Playlist(
     companion object {
         /** Отрицательный kind не пересекается с реальными плейлистами Яндекса. */
         const val LIKED_KIND = -1L
+        /** Серверный kind плейлиста «Мне нравится» в API Яндекса. */
+        const val LIKED_SERVER_KIND = 3L
         /** Виртуальный плейлист «Скачанные». */
         const val DOWNLOADS_KIND = -2L
         /** Виртуальный плейлист «Мои дизлайки». */

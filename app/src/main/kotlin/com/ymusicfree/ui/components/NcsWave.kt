@@ -46,35 +46,39 @@ fun NcsWave(
     sensitivity: Float = 1f,
     reduceMotion: Boolean = false,
 ) {
-    val transition = rememberInfiniteTransition(label = "ncs-wave")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = when {
-                    reduceMotion -> 24000
-                    playing -> 7600
-                    else -> 16000
-                },
-                easing = LinearEasing,
+    // При «Снижении движения» кольцо не вращается и не пульсирует.
+    val phase: Float
+    val spin: Float
+    if (reduceMotion) {
+        phase = 0f
+        spin = 0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "ncs-wave")
+        phase = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = if (playing) 7600 else 16000,
+                    easing = LinearEasing,
+                ),
+                repeatMode = RepeatMode.Restart,
             ),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "phase",
-    )
-    val spin by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (reduceMotion) 90000 else 42000,
-                easing = LinearEasing,
+            label = "phase",
+        ).value
+        spin = transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = 42000,
+                    easing = LinearEasing,
+                ),
+                repeatMode = RepeatMode.Restart,
             ),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "spin",
-    )
+            label = "spin",
+        ).value
+    }
 
     val palette = colors.ifEmpty { listOf(Color(0xFFFFDB4D), Color(0xFF8E7BFF)) }
     val glowStart = palette[0]

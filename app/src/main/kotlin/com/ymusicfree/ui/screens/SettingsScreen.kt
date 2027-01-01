@@ -1,5 +1,6 @@
 package com.ymusicfree.ui.screens
 
+import com.ymusicfree.ui.theme.LocalReduceMotion
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -64,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -147,17 +149,42 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
     }
 
     val bottomBarInset = LocalBottomBarInset.current
+    val contentScroll = rememberScrollState()
+    var settingsTab by rememberSaveable { mutableStateOf(SettingsTab.GENERAL) }
+    LaunchedEffect(settingsTab) { contentScroll.scrollTo(0) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + bottomBarInset),
+            .background(MaterialTheme.colorScheme.background),
     ) {
-        Text("Настройки", style = MaterialTheme.typography.displaySmall)
-        Spacer(Modifier.height(12.dp))
+        Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
+            Text("Настройки", style = MaterialTheme.typography.displaySmall)
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SettingsTab.entries.forEach { item ->
+                    FilterChip(
+                        selected = settingsTab == item,
+                        onClick = { settingsTab = item },
+                        label = { Text(item.title) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+        }
 
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(contentScroll)
+                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp + bottomBarInset),
+        ) {
         error?.let {
             Text(
                 text = it,
@@ -167,6 +194,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
         }
 
+        if (settingsTab == SettingsTab.GENERAL) {
         SettingsSection(
             title = "Аккаунт",
             id = "account",
@@ -207,23 +235,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = viewModel::setCompactLogin,
             )
         }
-
-        SettingsSection(
-            title = "Яндекс Музыка",
-            id = "yandex",
-            collapsedSections = settings.collapsedSettingsSections,
-            onToggle = viewModel::toggleSettingsSection,
-        ) {
-            YandexMusicSettingsContent(
-                hasToken = auth.hasToken,
-                state = yandexSettings,
-                onRetry = { viewModel.loadYandexSettings(force = true) },
-                onAiReduction = viewModel::setYandexAiReduction,
-                onChildMode = viewModel::setYandexChildMode,
-                onOpenWizard = viewModel::openWizard,
-            )
         }
 
+        if (settingsTab == SettingsTab.GENERAL) {
         SettingsSection(
             title = "Оформление",
             id = "look",
@@ -248,9 +262,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.glassAlpha.toFloat(),
                 range = 2f..35f,
                 steps = 32,
-                defaultValue = 10f,
+                defaultValue = 2f,
                 onChange = { viewModel.setGlassAlpha(it.roundToInt()) },
-                onReset = { viewModel.setGlassAlpha(10) },
+                onReset = { viewModel.setGlassAlpha(2) },
             )
             SliderRow(
                 title = "Закругление углов",
@@ -269,18 +283,6 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = viewModel::setReduceMotion,
             )
             SwitchRow(
-                title = "Экран всегда включён",
-                subtitle = "Экран не гаснет во время воспроизведения",
-                checked = settings.keepScreenOn,
-                onChange = viewModel::setKeepScreenOn,
-            )
-            SwitchRow(
-                title = "Названия альбомов в списках",
-                subtitle = "Показывать альбом рядом с исполнителем в строках треков (по умолчанию скрыто)",
-                checked = settings.showAlbumNames,
-                onChange = viewModel::setShowAlbumNames,
-            )
-            SwitchRow(
                 title = "Вкладка «Тренды»",
                 subtitle = "Показывать вкладку «Тренды» (коллекция: «Для вас», «Тренды», «Новые релизы», «В стиле …», «Премьера», «Настроили для вас») между «Плейлистами» и «Поиском». По умолчанию включена",
                 checked = settings.showTrendsTab,
@@ -296,7 +298,55 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onSelect = viewModel::setFullscreenBgFallback,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.GENERAL) {
+        SettingsSection(
+            title = "Списки треков",
+            id = "track_lists",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
+            SwitchRow(
+                title = "Названия альбомов в списках",
+                subtitle = "Показывать альбом рядом с исполнителем в строках треков (по умолчанию скрыто)",
+                checked = settings.showAlbumNames,
+                onChange = viewModel::setShowAlbumNames,
+            )
+            SwitchRow(
+                title = "Показывать состояние кэша",
+                subtitle = "Облачко слева от «трёх точек» у треков, которые уже есть в дисковом кэше",
+                checked = settings.showCacheState,
+                onChange = viewModel::setShowCacheState,
+            )
+            SwitchRow(
+                title = "Показывать значок загрузки",
+                subtitle = "Кнопка «Скачать / Скачано» слева от «трёх точек» в строках треков",
+                checked = settings.showDownloadIcon,
+                onChange = viewModel::setShowDownloadIcon,
+            )
+        }
+        }
+
+        if (settingsTab == SettingsTab.GENERAL) {
+        SettingsSection(
+            title = "Яндекс Музыка",
+            id = "yandex",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
+            YandexMusicSettingsContent(
+                hasToken = auth.hasToken,
+                state = yandexSettings,
+                onRetry = { viewModel.loadYandexSettings(force = true) },
+                onAiReduction = viewModel::setYandexAiReduction,
+                onChildMode = viewModel::setYandexChildMode,
+                onOpenWizard = viewModel::openWizard,
+            )
+        }
+        }
+
+        if (settingsTab == SettingsTab.WAVE) {
         SettingsSection(
             title = "Волна",
             id = "wave",
@@ -309,6 +359,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 checked = settings.waveEnabled,
                 onChange = viewModel::setWaveEnabled,
             )
+
             OptionRow(
                 title = "Стиль волны",
                 options = listOf(
@@ -377,7 +428,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 color = TextSecondary,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.WAVE) {
         SettingsSection(
             title = "Анимация волны",
             id = "wave_animation",
@@ -490,9 +543,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.waveIntensity.toFloat(),
                 range = 0f..250f,
                 steps = 49,
-                defaultValue = 130f,
+                defaultValue = 100f,
                 onChange = { viewModel.setWaveIntensity(it.roundToInt()) },
-                onReset = { viewModel.setWaveIntensity(130) },
+                onReset = { viewModel.setWaveIntensity(100) },
             )
             SwitchRow(
                 title = "Динамическая энергия",
@@ -532,9 +585,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.waveMotionSpeed.toFloat(),
                 range = 30f..300f,
                 steps = 26,
-                defaultValue = 100f,
+                defaultValue = 130f,
                 onChange = { viewModel.setWaveMotionSpeed(it.roundToInt()) },
-                onReset = { viewModel.setWaveMotionSpeed(100) },
+                onReset = { viewModel.setWaveMotionSpeed(130) },
             )
             SwitchRow(
                 title = "Волна без отступов",
@@ -547,10 +600,10 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 valueText = "${settings.waveFps} к/с",
                 value = settings.waveFps.toFloat(),
                 range = 15f..60f,
-                steps = 8,
-                defaultValue = 30f,
+                steps = 9,
+                defaultValue = 60f,
                 onChange = { viewModel.setWaveFps(it.roundToInt()) },
-                onReset = { viewModel.setWaveFps(30) },
+                onReset = { viewModel.setWaveFps(60) },
             )
             OptionRow(
                 title = "Разрешение волны",
@@ -563,9 +616,11 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onSelect = viewModel::setWaveResolution,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.PLAYER) {
         SettingsSection(
-            title = "Очередь",
+            title = "Очередь и воспроизведение",
             id = "queue",
             collapsedSections = settings.collapsedSettingsSections,
             onToggle = viewModel::toggleSettingsSection,
@@ -603,8 +658,27 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 checked = settings.autoplayOnLaunch,
                 onChange = viewModel::setAutoplayOnLaunch,
             )
+            SwitchRow(
+                title = "Экран всегда включён",
+                subtitle = "Экран не гаснет во время воспроизведения",
+                checked = settings.keepScreenOn,
+                onChange = viewModel::setKeepScreenOn,
+            )
+            OptionRow(
+                title = "Эффект при паузе/продолжении",
+                options = listOf(
+                    "none" to "Ничего",
+                    "fade" to "Затухание громкости",
+                    "slowdown" to "Замедление трека",
+                    "underwater" to "Как под водой",
+                ),
+                selected = settings.pauseResumeEffect,
+                onSelect = viewModel::setPauseResumeEffect,
+            )
+        }
         }
 
+        if (settingsTab == SettingsTab.PLAYER) {
         SettingsSection(
             title = "Лайки и дизлайки",
             id = "ratings",
@@ -618,7 +692,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = viewModel::setConfirmLikeDislike,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.LYRICS) {
         SettingsSection(
             title = "Поиск",
             id = "search",
@@ -635,9 +711,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.playlistSearchDebounceMs.toFloat(),
                 range = 0f..1000f,
                 steps = 19,
-                defaultValue = 300f,
+                defaultValue = 500f,
                 onChange = { viewModel.setPlaylistSearchDebounce(it.toInt()) },
-                onReset = { viewModel.setPlaylistSearchDebounce(300) },
+                onReset = { viewModel.setPlaylistSearchDebounce(500) },
             )
             Text(
                 "Поиск запускается после того, как ввод текста остановится на указанное время",
@@ -667,7 +743,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onValueChange = viewModel::setSearchIntersectionSeparators,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.OFFLINE) {
         SettingsSection(
             title = "Офлайн",
             id = "offline",
@@ -770,7 +848,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = viewModel::setManualOffline,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.LYRICS) {
         SettingsSection(
             title = "Тексты песен",
             id = "lyrics",
@@ -835,6 +915,13 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = { viewModel.setLyricsScrollResetMs(it.roundToInt()) },
                 onReset = { viewModel.setLyricsScrollResetMs(3000) },
             )
+            SwitchRow(
+                title = "Задержка только через Bluetooth",
+                subtitle = "Применять задержку из слайдера только при выводе звука на Bluetooth-устройство. " +
+                    "Если выключено — задержка действует на любом выходе",
+                checked = settings.lyricsBluetoothAuto,
+                onChange = viewModel::setLyricsBluetoothAuto,
+            )
             SliderRow(
                 title = "Задержка текста по Bluetooth",
                 valueText = if (settings.lyricsBluetoothDelayMs == 0) {
@@ -850,15 +937,16 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onReset = { viewModel.setLyricsBluetoothDelayMs(0) },
             )
             Text(
-                "Компенсирует задержку звука при выводе на Bluetooth-наушники или колонку: " +
-                    "текст и подсветка строк/слов сдвигаются вперёд на выбранное время (шаг 50 мс). " +
-                    "Действует только пока активен Bluetooth-выход; на динамике и проводных наушниках " +
-                    "задержка не применяется.",
+                "Компенсирует задержку звука: текст и подсветка строк/слов сдвигаются на выбранное время " +
+                    "(шаг 50 мс). При включённом переключателе выше задержка действует только пока активен " +
+                    "Bluetooth-выход; если он выключен — задержка применяется всегда.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )
         }
+        }
 
+        if (settingsTab == SettingsTab.CENSOR) {
         SettingsSection(
             title = "Цензура / FckCensor",
             id = "censor",
@@ -915,16 +1003,50 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 }
             }
         }
+        }
 
         Spacer(Modifier.height(20.dp))
+
+        // Версия приложения и разработчик.
         Text(
-            "YMusicFree · Android · Media3",
+            text = "Версия ${viewModel.currentVersionCode} (1.3.0)",
             style = MaterialTheme.typography.labelMedium,
             color = TextSecondary,
         )
+        Text(
+            text = "Разработчик: BackUndoTap",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary,
+        )
+        Spacer(Modifier.height(8.dp))
+
+        // Кнопка проверки обновлений.
+        val updateInfoState by viewModel.updateInfo.collectAsStateWithLifecycle(null)
+        val updateInfo = updateInfoState
+        Button(
+            onClick = { viewModel.checkForUpdates() },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (updateInfo == null) {
+                Text("Проверить обновления")
+            } else {
+                Text("Доступна версия ${updateInfo.versionName}")
+            }
+        }
         Spacer(Modifier.height(24.dp))
+        }
     }
 
+}
+
+/** Вкладки экрана настроек: распределяют разделы по смыслу. */
+private enum class SettingsTab(val title: String) {
+    GENERAL("Основное"),
+    PLAYER("Плеер"),
+    WAVE("Волна"),
+    LYRICS("Тексты и поиск"),
+    OFFLINE("Офлайн"),
+    CENSOR("Цензура"),
 }
 
 /** Человекочитаемое имя выбранной папки загрузок. */
@@ -949,10 +1071,11 @@ private fun SettingsSection(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val expanded = id !in collapsedSections
+    val reduceMotion = LocalReduceMotion.current
     // Стрелка плавно поворачивается при сворачивании/разворачивании раздела.
     val arrowRotation by animateFloatAsState(
         targetValue = if (expanded) 0f else 180f,
-        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 260, easing = FastOutSlowInEasing),
         label = "settingsSectionArrow",
     )
     Spacer(Modifier.height(16.dp))
@@ -982,14 +1105,22 @@ private fun SettingsSection(
     // анимация сворачивания.
     AnimatedVisibility(
         visible = expanded,
-        enter = expandVertically(
-            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
-            expandFrom = Alignment.Top,
-        ) + fadeIn(animationSpec = tween(durationMillis = 200)),
-        exit = shrinkVertically(
-            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-            shrinkTowards = Alignment.Top,
-        ) + fadeOut(animationSpec = tween(durationMillis = 140)),
+        enter = if (reduceMotion) {
+            fadeIn(tween(0))
+        } else {
+            expandVertically(
+                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(animationSpec = tween(durationMillis = 200))
+        },
+        exit = if (reduceMotion) {
+            fadeOut(tween(0))
+        } else {
+            shrinkVertically(
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(animationSpec = tween(durationMillis = 140))
+        },
     ) {
         Column(modifier = Modifier.padding(top = 6.dp)) {
             SettingsCard(content = content)

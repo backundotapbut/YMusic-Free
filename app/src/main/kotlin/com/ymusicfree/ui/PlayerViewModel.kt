@@ -9,6 +9,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import com.ymusicfree.BuildConfig
+import okhttp3.Request
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
@@ -23,6 +25,8 @@ import com.ymusicfree.data.OfflineBehaviour
 import com.ymusicfree.data.QueueEndBehaviour
 import com.ymusicfree.data.ReplacementPrioritySetting
 import com.ymusicfree.data.SearchMatcher
+import com.ymusicfree.data.CensorshipReporter
+import com.ymusicfree.data.Http
 import com.ymusicfree.data.SettingsStore
 import com.ymusicfree.data.YandexApi
 import com.ymusicfree.data.TokenStore
@@ -236,6 +240,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _playlists = MutableStateFlow<List<Playlist>>(emptyList())
     val playlists: StateFlow<List<Playlist>> = _playlists.asStateFlow()
 
+    /** Лайкнутые чужие плейлисты («Вам понравилось» из коллекции Яндекс Музыки). */
+    private val _likedPlaylists = MutableStateFlow<List<Playlist>>(emptyList())
+    val likedPlaylists: StateFlow<List<Playlist>> = _likedPlaylists.asStateFlow()
+
     private val _playlistsLoading = MutableStateFlow(false)
     val playlistsLoading: StateFlow<Boolean> = _playlistsLoading.asStateFlow()
 
@@ -288,8 +296,39 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    /** Загруженные секции лендинга для стартовой страницы поиска («Популярное»). */
+    private val _searchLanding = MutableStateFlow<List<LandingSection>>(emptyList())
+    val searchLanding: StateFlow<List<LandingSection>> = _searchLanding.asStateFlow()
+
+    /** История поиска (вкладка «История» на стартовой странице поиска). */
+    private val _searchHistory = MutableStateFlow<List<Track>>(emptyList())
+    val searchHistory: StateFlow<List<Track>> = _searchHistory.asStateFlow()
+    private var searchLandingRequested = false
+
+    /** Информация о доступном обновлении с GitHub (если есть более новая версия). */
+    private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
+
+    /** Текущая версия приложения (versionCode). */
+    val currentVersionCode: Int
+        get() = BuildConfig.VERSION_CODE
+
+    /** Информация о доступном обновлении. */
+    data class UpdateInfo(
+        val versionName: String,
+        val versionCode: Int,
+        val releaseNotes: String?,
+        val downloadUrl: String?,
+    )
+
     private val _downloads = MutableStateFlow<List<DownloadedTrack>>(emptyList())
     val downloads: StateFlow<List<DownloadedTrack>> = _downloads.asStateFlow()
+
+    /** id треков в дисковом кэше аудио (для иконки «в кэше» в строках треков). */
+    val cachedIds: StateFlow<Set<String>> = music.cachedIds
+
+    /** Индекс текущего трека в очереди: нужен для направления анимации обложки. */
+    val currentIndex: StateFlow<Int> = music.currentIndex
 
     /** id скачанных треков: UI подписывается на множество и обновляет иконки сам. */
     val downloadedIds: StateFlow<Set<String>> = _downloads
@@ -328,6 +367,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _trends = MutableStateFlow(TrendsState())
     val trends: StateFlow<TrendsState> = _trends.asStateFlow()
 
+    /** Комнаты «волны на двоих» из /wave/rooms. */
+    private val _waveRooms = MutableStateFlow<List<com.ymusicfree.data.YandexApi.WaveRoom>>(emptyList())
+    val waveRooms: StateFlow<List<com.ymusicfree.data.YandexApi.WaveRoom>> = _waveRooms.asStateFlow()
+
+    /** Загружает комнаты волны на двоих. */
+    fun loadWaveRooms() = viewModelScope.launch {
+        try {
+            _waveRooms.value = runCatching { container.api.waveRooms() }.getOrDefault(emptyList())
+        } catch (_: Exception) {
+            _waveRooms.value = emptyList()
+        }
+    }
+
     /** Кэш вкладок /landing/skeleton/main на время жизни ViewModel. */
     private var trendsMainTabs: List<LandingTab>? = null
 
@@ -343,6 +395,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _infoTrack = MutableStateFlow<Track?>(null)
     val infoTrack: StateFlow<Track?> = _infoTrack.asStateFlow()
 
+    /** Трек, из контекстного меню которого открыта «Информация о треке». */
+    private val _infoFromMenu = MutableStateFlow<Track?>(null)
+    val infoFromMenu: StateFlow<Track?> = _infoFromMenu.asStateFlow()
+
     // ── Центр подмен ────────────────────────────────────────────────────
 
     private val _replacementsOpen = MutableStateFlow(false)
@@ -351,14 +407,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _replacementFocus = MutableStateFlow<Track?>(null)
     val replacementFocus: StateFlow<Track?> = _replacementFocus.asStateFlow()
 
-    fun openReplacements(track: Track? = null) {
+    /** Трек, из меню которого открыт центр подмен (для возврата назад). */
+    private val _replacementsFromMenu = MutableStateFlow<Track?>(null)
+    val replacementsFromMenu: StateFlow<Track?> = _replacementsFromMenu.asStateFlow()
+
+    fun openReplacements(track: Track? = null, returnToMenu: Boolean = false) {
         _replacementFocus.value = track
+        _replacementsFromMenu.value = if (returnToMenu) track else null
         _replacementsOpen.value = true
     }
 
     fun closeReplacements() {
         _replacementsOpen.value = false
         _replacementFocus.value = null
+        _replacementsFromMenu.value = null
+    }
+
+    /** Назад из центра подмен: в контекстное меню трека, если он был открыт из него. */
+    fun backFromReplacements() {
+        val track = _replacementsFromMenu.value
+        closeReplacements()
+        if (track != null) openTrackMenu(track)
     }
 
     /** Все известные треки из очереди и загруженных списков. */
@@ -1211,10 +1280,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             // В старом кэше треков порядок обратный, из-за чего годами
             // показывалась обложка самого старого лайка.
             val likedCover = resolveLikedCover(uid, likedIds)
+            val cachedLikedUuid = cachedList.firstOrNull { it.isLiked }?.playlistUuid
+            val likedUuid = cachedLikedUuid ?: runCatching {
+                container.api.playlist(uid, Playlist.LIKED_SERVER_KIND)?.playlistUuid
+            }.getOrNull()
             val likedPlaylist = Playlist(
                 kind = Playlist.LIKED_KIND,
                 uid = uid,
                 title = "Мне нравится",
+                playlistUuid = likedUuid,
                 description = "Все треки, которые вы лайкнули",
                 trackCount = likedIds.size,
                 cover = likedCover?.let { Cover(uri = it) },
@@ -1271,6 +1345,42 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         } finally {
             _playlistsLoading.value = false
         }
+    }
+
+    /** Загружает лайкнутые чужие плейлисты («Вам понравилось» из коллекции). */
+    fun loadLikedPlaylists() = viewModelScope.launch {
+        try {
+            val list = runCatching { container.api.likedPlaylists() }.getOrDefault(emptyList())
+            _likedPlaylists.value = list
+        } catch (_: Exception) {
+            _likedPlaylists.value = emptyList()
+        }
+    }
+
+    /**
+     * Лайкает/снятие лайка с чужого плейлиста. `ownerUid` — uid владельца плейлиста
+     * (из объекта плейлиста), `kind` — его kind.
+     */
+    fun toggleLikePlaylist(playlist: Playlist) = viewModelScope.launch {
+        val meUid = accountUid() ?: return@launch
+        val isLikedNow = playlist.likedByMe
+        val ok = if (isLikedNow) {
+            container.api.unlikePlaylist(meUid, playlist.uid, playlist.kind)
+        } else {
+            container.api.likePlaylist(meUid, playlist.uid, playlist.kind)
+        }
+        if (!ok) {
+            _banner.value = "не удалось изменить лайк плейлиста"
+            return@launch
+        }
+        // Обновляем локально без перезагрузки whole списка.
+        val updated = _likedPlaylists.value.map { p ->
+            if (p.kind == playlist.kind && p.uid == playlist.uid) {
+                p.copy(likedByMe = !isLikedNow)
+            } else p
+        }
+        _likedPlaylists.value = updated
+        loadLikedPlaylists()
     }
 
     // ── История прослушиваний ──────────────────────────────────────────
@@ -1589,6 +1699,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             applyPlaylistUpdate(merged, kind)
             _banner.value = "плейлист обновлён"
         }
+    }
+
+    /** Меняет приватность своего плейлиста. */
+    fun updatePlaylistVisibility(kind: Long, isPrivate: Boolean) = viewModelScope.launch {
+        val uid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return@launch
+        }
+        val current = _openedPlaylist.value?.takeIf { it.kind == kind }
+            ?: _playlists.value.firstOrNull { it.kind == kind } ?: return@launch
+        val visible = runCatching { container.api.playlistSetVisibility(uid, kind, isPrivate) }.getOrNull()
+        if (visible == null) {
+            _banner.value = "не удалось изменить приватность"
+            return@launch
+        }
+        applyPlaylistUpdate(visible.copy(
+            title = current.title,
+            description = current.description ?: "",
+            visibility = if (isPrivate) "private" else "public",
+            cover = visible.cover ?: current.cover,
+        ), kind)
+        _banner.value = if (isPrivate) "плейлист стал приватным" else "плейлист стал публичным"
     }
 
     /** Загружает новую обложку плейлиста из локального файла. */
@@ -2282,6 +2414,125 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    // ── Поиск удалённых сущностей (FckCensor) ──────────────────────────
+
+    private val _searchRemovedTracks = MutableStateFlow<List<Track>>(emptyList())
+    val searchRemovedTracks: StateFlow<List<Track>> = _searchRemovedTracks.asStateFlow()
+
+    private val _searchRemovedAlbums = MutableStateFlow<List<Album>>(emptyList())
+    val searchRemovedAlbums: StateFlow<List<Album>> = _searchRemovedAlbums.asStateFlow()
+
+    private val _searchRemovedArtists = MutableStateFlow<List<Artist>>(emptyList())
+    val searchRemovedArtists: StateFlow<List<Artist>> = _searchRemovedArtists.asStateFlow()
+
+    /** Ищет удалённые/недоступные треки, альбомы и исполнители в базе FckCensor. */
+    fun searchRemoved(text: String) = viewModelScope.launch {
+        if (text.isBlank()) {
+            _searchRemovedTracks.value = emptyList()
+            _searchRemovedAlbums.value = emptyList()
+            _searchRemovedArtists.value = emptyList()
+            return@launch
+        }
+        // Поиск удалённого может запуститься раньше, чем фоновая загрузка
+        // списков: догружаем их (из сети или кэша), иначе результатов не будет.
+        runCatching { container.censor.loadRemote() }
+        val result = container.censor.searchRemoved(text)
+        _searchRemovedTracks.value = result.tracks
+        _searchRemovedAlbums.value = result.albums
+        _searchRemovedArtists.value = result.artists
+    }
+
+    /**
+     * Загружает стартовую страницу поиска: блоки вкладки «Популярное» из
+     * /landing/skeleton/Search и историю из /landing-blocks/history.
+     */
+    fun loadSearchLanding(force: Boolean = false) = viewModelScope.launch {
+        if (searchLandingRequested && !force) return@launch
+        searchLandingRequested = true
+        val tabs = runCatching { container.api.landingSearch() }.getOrDefault(emptyList())
+        val popular = tabs.firstOrNull { it.id.equals("Search", ignoreCase = true) }
+            ?: tabs.firstOrNull { it.id != "Search_history" }
+        if (popular != null) {
+            val sections = runCatching { container.api.landingSections(popular.blocks) }
+                .getOrDefault(emptyList())
+            if (sections.isNotEmpty()) {
+                _searchLanding.value = sections
+            } else {
+                searchLandingRequested = false
+            }
+        } else {
+            searchLandingRequested = false
+        }
+        val history = runCatching { container.api.landingHistory() }.getOrDefault(emptyList())
+        _searchHistory.value = history
+    }
+
+    /** Проверяет наличие новой версии на GitHub-репозитории. */
+    fun checkForUpdates() = viewModelScope.launch {
+        try {
+            val request = Request.Builder()
+                .url("https://api.github.com/repos/backundotapbut/YMusic-Free/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "YMusicFree-Android")
+                .build()
+            val response = Http.client.newCall(request).execute()
+            val body = response.body?.string() ?: return@launch
+            response.close()
+            // Простой парсинг без полноценной JSON-библиотеки: ищем tag_name и body.
+            val tagName = body.substringAfter("\"tag_name\":\"").substringBefore("\"")
+            val releaseNotes = body.substringAfter("\"body\":\"").substringBefore("\"").takeIf { it.isNotBlank() }
+            val assetsStart = body.indexOf("\"assets\":")
+            val downloadUrl = if (assetsStart >= 0) {
+                val assetsSection = body.substring(assetsStart)
+                val url = assetsSection.substringAfter("\"browser_download_url\":\"").substringBefore("\"")
+                url.takeIf { it.isNotBlank() }
+            } else null
+
+            fun versionParts(name: String): Triple<Int, Int, Int> {
+                val parts = name.removePrefix("v").removePrefix("V").substringBefore('-')
+                    .split('.')
+                return Triple(
+                    parts.getOrNull(0)?.toIntOrNull() ?: 0,
+                    parts.getOrNull(1)?.toIntOrNull() ?: 0,
+                    parts.getOrNull(2)?.toIntOrNull() ?: 0,
+                )
+            }
+            val current = versionParts(BuildConfig.VERSION_NAME)
+            val remoteName = tagName.removePrefix("v").removePrefix("V")
+            val remote = versionParts(remoteName)
+            val isNewer = remote.first > current.first ||
+                (remote.first == current.first && remote.second > current.second) ||
+                (remote.first == current.first && remote.second == current.second && remote.third > current.third)
+            if (isNewer && remoteName.isNotBlank()) {
+                _updateInfo.value = UpdateInfo(
+                    versionName = remoteName,
+                    versionCode = remote.first * 1000 + remote.second * 10 + remote.third,
+                    releaseNotes = releaseNotes,
+                    downloadUrl = downloadUrl,
+                )
+            } else {
+                _updateInfo.value = null
+            }
+        } catch (e: Exception) {
+            // Ошибка проверки обновлений не критична — просто не показываем уведомление.
+            _updateInfo.value = null
+        }
+    }
+
+    /** Открывает плейлист по объекту Playlist (для плейлистов из поиска/лендинга, которые
+     * ещё не находятся в локальном списке _playlists). */
+    fun openPlaylist(playlist: Playlist) {
+        if (playlist.kind == Playlist.HISTORY_KIND) {
+            openHistory()
+            return
+        }
+        _openedPlaylist.value = playlist
+        _playlistTracks.value = emptyList()
+        _playlistHasMore.value = false
+        playlistAllTracks = emptyList()
+        loadPlaylistTracks(playlist.kind)
+    }
+
     fun playSearchAll() = viewModelScope.launch {
         val tracks = _searchTracks.value
         if (tracks.isEmpty()) return@launch
@@ -2508,6 +2759,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _banner.value = if (file != null) "трек скачан" else "не удалось скачать трек"
     }
 
+    /** Загружает трек в дисковый кэш (не скачивает навсегда). */
+    fun downloadToCache(track: Track) = viewModelScope.launch {
+        if (track.id in cachedIds.value) {
+            _banner.value = "трек уже в кэше"
+            return@launch
+        }
+        val url = kotlin.runCatching { music.resolveForPlayback(track) }.getOrNull()
+            ?: run {
+                _banner.value = "не удалось получить ссылку на трек"
+                return@launch
+            }
+        val ok = kotlin.runCatching {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                music.audioCache.preload(url, track.id) { false }
+            }
+        }.getOrDefault(false)
+        _banner.value = if (ok) "трек загружен в кэш" else "не удалось загрузить в кэш"
+    }
+
     /**
      * Перекачивает уже скачанный трек заново — с учётом текущих подмен
      * (например, если раньше был скачан оригинал, а теперь настроена подмена).
@@ -2582,6 +2852,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setCensorShowIndicator(enabled: Boolean) = updateSettings {
         it[androidx.datastore.preferences.core.booleanPreferencesKey("censor_show_indicator")] = enabled
+    }
+
+    fun setShowCacheState(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("show_cache_state")] = enabled
+    }
+
+    fun setShowDownloadIcon(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("show_download_icon")] = enabled
     }
 
     fun setOfflineBehaviour(behaviour: OfflineBehaviour) = updateSettings {
@@ -2717,6 +2995,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         it[androidx.datastore.preferences.core.booleanPreferencesKey("wave_full_bleed")] = enabled
     }
 
+    fun setLyricsBluetoothAuto(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("lyrics_bluetooth_auto")] = enabled
+    }
+
+    fun setPauseResumeEffect(value: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("pause_resume_effect")] =
+            if (value in setOf("none", "fade", "slowdown", "underwater")) value else "none"
+    }
+
     /** Знаки объединения (ИЛИ) в поисковом запросе, слитно, например «/,|». */
     fun setSearchUnionSeparators(value: String) = updateSettings {
         it[androidx.datastore.preferences.core.stringPreferencesKey("search_union_separators")] =
@@ -2761,6 +3048,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val updated = if (sectionId in current) current - sectionId else current + sectionId
         updateSettings {
             it[androidx.datastore.preferences.core.stringPreferencesKey("collapsed_settings_sections")] =
+                updated.joinToString("\n")
+        }
+    }
+
+    /** Сворачивает/разворачивает секцию на экране плейлистов; состояние переживает перезапуск. */
+    fun togglePlaylistSection(sectionId: String) {
+        val current = settingsState.value.collapsedPlaylistSections
+        val updated = if (sectionId in current) current - sectionId else current + sectionId
+        updateSettings {
+            it[androidx.datastore.preferences.core.stringPreferencesKey("collapsed_playlist_sections")] =
                 updated.joinToString("\n")
         }
     }
@@ -2875,6 +3172,51 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             "подмена для трека отключена — играет оригинал"
         } else {
             "подмена для трека снова включена"
+        }
+    }
+
+    /** Информация об онлайн-подмене трека из удалённых списков FckCensor. */
+    fun onlineSpoofInfo(trackId: String): com.ymusicfree.spoof.FckCensorEngine.OnlineSpoofInfo? =
+        container.censor.onlineSpoofInfo(trackId).takeIf { it.hasAny }
+
+    // Состояние диалога «Информация об онлайн-подмене».
+    private val _onlineSpoofDialog = MutableStateFlow<Pair<Track, com.ymusicfree.spoof.FckCensorEngine.OnlineSpoofInfo>?>(null)
+    val onlineSpoofDialog: StateFlow<Pair<Track, com.ymusicfree.spoof.FckCensorEngine.OnlineSpoofInfo>?> =
+        _onlineSpoofDialog.asStateFlow()
+
+    /** Трек, из меню которого открыта информация об онлайн-подмене. */
+    private val _onlineSpoofFromMenu = MutableStateFlow<Track?>(null)
+    val onlineSpoofFromMenu: StateFlow<Track?> = _onlineSpoofFromMenu.asStateFlow()
+
+    fun showOnlineSpoofInfo(track: Track, returnToMenu: Boolean = false) {
+        val info = container.censor.onlineSpoofInfo(track.id)
+        if (info.hasAny) {
+            _onlineSpoofFromMenu.value = if (returnToMenu) track else null
+            _onlineSpoofDialog.value = track to info
+        }
+    }
+
+    fun dismissOnlineSpoofInfo() {
+        _onlineSpoofDialog.value = null
+        _onlineSpoofFromMenu.value = null
+    }
+
+    /** Назад из информации об онлайн-подмене: в контекстное меню трека. */
+    fun backFromOnlineSpoofInfo() {
+        val track = _onlineSpoofFromMenu.value
+        dismissOnlineSpoofInfo()
+        if (track != null) openTrackMenu(track)
+    }
+
+    /** Можно ли пожаловаться на этот трек (есть числовой id Яндекс Музыки). */
+    fun canReportCensor(track: Track): Boolean = container.censorshipReporter.canReport(track)
+
+    /** Пожаловаться на цензуру для трека. */
+    fun reportCensorTrack(track: Track) = viewModelScope.launch {
+        when (val result = container.censorshipReporter.reportTrack(track)) {
+            is CensorshipReporter.ReportResult.Sent -> _banner.value = "сообщение отправлено в очередь модерации"
+            is CensorshipReporter.ReportResult.AlreadyReported -> _banner.value = "на этот трек уже сообщали"
+            is CensorshipReporter.ReportResult.NotAllowed -> _banner.value = result.reason
         }
     }
 
@@ -3060,6 +3402,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addToQueue(track: Track) = viewModelScope.launch { music.addToQueue(track) }
 
+    /** Встроить несколько треков в очередь сразу после текущего (сохраняя порядок). */
+    fun playNextAll(tracks: List<Track>) = viewModelScope.launch { music.playNextAll(tracks) }
+
+    /** Добавить несколько треков в конец очереди (сохраняя порядок). */
+    fun addToQueueAll(tracks: List<Track>) = viewModelScope.launch { music.addToQueueAll(tracks) }
+
     // ── Поделиться ссылками ───────────────────────────────────────────
 
     /** Ссылка на страницу трека в Яндекс Музыке; null для UGC/загруженных. */
@@ -3078,8 +3426,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private fun artistShareUrl(artistId: Long): String? =
         if (artistId > 0L) "https://music.yandex.ru/artist/$artistId" else null
 
-    /** Ссылка на playlist; null для виртуальных (лайки/дизлайки/скачанные/история). */
+    /** Ссылка на playlist; null для виртуальных (кроме «Мне нравится» с серверным uuid). */
     private fun playlistShareUrl(playlist: Playlist): String? {
+        if (playlist.isLiked) {
+            val uuid = playlist.playlistUuid?.takeIf { it.isNotBlank() } ?: return null
+            return "https://music.yandex.ru/playlist/$uuid"
+        }
         if (playlist.isVirtual) return null
         val login = playlist.owner?.login?.takeIf { it.isNotBlank() }
         val owner = login ?: playlist.uid.takeIf { it != 0L }?.toString() ?: return null
@@ -3151,6 +3503,78 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         shareLink(url, playlist.title)
     }
 
+    // ── Меню альбома ────────────────────────────────────────────────────
+
+    private fun albumShareUrl(album: Album): String? =
+        album.id.takeIf { it != 0L }?.let { "https://music.yandex.ru/album/$it" }
+
+    fun shareAlbum(album: Album) {
+        val url = albumShareUrl(album) ?: run {
+            _banner.value = "у этого альбома нет ссылки"
+            return
+        }
+        shareLink(url, "${album.title} — ${album.artistNames}".trim(' ', '—'))
+    }
+
+    fun copyAlbumLink(album: Album) {
+        val url = albumShareUrl(album) ?: run {
+            _banner.value = "у этого альбома нет ссылки"
+            return
+        }
+        copyLink(url)
+    }
+
+    private suspend fun loadAlbumTracks(album: Album): Pair<Album, List<Track>>? {
+        if (album.id == 0L) {
+            _banner.value = "не удалось загрузить альбом"
+            return null
+        }
+        val result = kotlin.runCatching { container.api.albumWithTracks(album.id) }.getOrNull()
+        if (result == null || result.tracks.isEmpty()) {
+            _banner.value = "альбом пуст или недоступен"
+            return null
+        }
+        return (result.album.takeIf { it.title.isNotBlank() } ?: album) to result.tracks
+    }
+
+    fun playAlbumFromMenu(album: Album, shuffled: Boolean = false) = viewModelScope.launch {
+        val loaded = loadAlbumTracks(album) ?: return@launch
+        if (shuffled) music.setShuffle(true, reorder = false)
+        music.playAlbum(loaded.first, loaded.second)
+    }
+
+    fun playAlbumNext(album: Album) = viewModelScope.launch {
+        val loaded = loadAlbumTracks(album) ?: return@launch
+        music.playNextAll(loaded.second)
+        _banner.value = "альбом добавлен следующим"
+    }
+
+    fun addAlbumToQueue(album: Album) = viewModelScope.launch {
+        val loaded = loadAlbumTracks(album) ?: return@launch
+        music.addToQueueAll(loaded.second)
+        _banner.value = "альбом добавлен в очередь"
+    }
+
+    fun downloadAlbum(album: Album) = viewModelScope.launch {
+        val loaded = loadAlbumTracks(album) ?: return@launch
+        val toDownload = loaded.second.filterNot { container.downloads.isDownloaded(it.id) }
+        if (toDownload.isEmpty()) {
+            _banner.value = "все треки уже скачаны"
+            return@launch
+        }
+        val maxConcurrent = runCatching { settings.current().maxConcurrentDownloads }.getOrDefault(3)
+        var done = 0
+        for (batch in toDownload.chunked(maxConcurrent.coerceAtLeast(1))) {
+            val results = coroutineScope {
+                batch.map { track ->
+                    async { container.downloads.download(track) != null }
+                }.map { it.await() }
+            }
+            done += results.count { it }
+        }
+        _banner.value = "скачано: $done из ${toDownload.size}"
+    }
+
     fun copyPlaylistLink(playlist: Playlist) {
         val url = playlistShareUrl(playlist) ?: run {
             _banner.value = "у этого плейлиста нет ссылки"
@@ -3159,12 +3583,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         copyLink(url)
     }
 
-    fun showTrackInfo(track: Track) {
+    fun showTrackInfo(track: Track, returnToMenu: Boolean = false) {
+        _infoFromMenu.value = if (returnToMenu) track else null
         _infoTrack.value = track
     }
 
     fun dismissTrackInfo() {
         _infoTrack.value = null
+        _infoFromMenu.value = null
+    }
+
+    /** Назад из «Информации о треке»: в контекстное меню трека. */
+    fun backFromTrackInfo() {
+        val track = _infoFromMenu.value
+        dismissTrackInfo()
+        if (track != null) openTrackMenu(track)
     }
 
     // ── Волна ───────────────────────────────────────────────────────────
@@ -3172,12 +3605,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playWaveFromTrack(trackId: String, trackTitle: String, coverUri: String?) =
         viewModelScope.launch { music.startWaveFromTrack(trackId, trackTitle, coverUri) }
 
+    fun playWaveRoom(room: com.ymusicfree.data.YandexApi.WaveRoom) =
+        viewModelScope.launch { music.startWaveFromRoom(room) }
+
     fun playWaveFromPlaylist(kind: Long) = viewModelScope.launch {
         val uid = music.uid ?: return@launch
-        val ownerUid = playlistOwnerUid(kind, uid)
-        val detail = loadPlaylistDetail(ownerUid, kind) ?: return@launch
-        val cover = detail.coverUri ?: detail.tracks.firstNotNullOfOrNull { it.track?.cover }
-        music.startWaveFromPlaylist(kind, ownerUid, detail.title, cover)
+        // «Мне нравится» локально хранится как kind = -1, а на сервере это
+        // плейлист kind = 3 (seed волны: playlist:{uid}_3).
+        val liked = kind == Playlist.LIKED_KIND
+        val serverKind = if (liked) Playlist.LIKED_SERVER_KIND else kind
+        val ownerUid = if (liked) uid else playlistOwnerUid(kind, uid)
+        val stored = _playlists.value.firstOrNull { it.kind == kind }
+        val detail = loadPlaylistDetail(ownerUid, serverKind)
+        val title = detail?.title?.takeIf { it.isNotBlank() } ?: stored?.title ?: "Плейлист"
+        val cover = detail?.coverUri
+            ?: detail?.tracks?.firstNotNullOfOrNull { it.track?.cover }
+            ?: stored?.coverUri
+        music.startWaveFromPlaylist(serverKind, ownerUid, title, cover)
     }
 
     // ── Настройки ───────────────────────────────────────────────────────

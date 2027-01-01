@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -65,6 +66,8 @@ fun ReplacementsOverlay(
     entries: List<LocalReplacementEntry>,
     bottomPadding: Dp = 0.dp,
     onDismiss: () -> Unit,
+    /** Назад в контекстное меню трека, если центр подмен открыт из него. */
+    onBack: (() -> Unit)? = null,
     onSelect: (Track) -> Unit,
     onReplaceAudio: (Track) -> Unit,
     onReplaceCover: (Track) -> Unit,
@@ -121,12 +124,22 @@ fun ReplacementsOverlay(
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
                     )
                 }
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        Icons.Filled.Close,
-                        contentDescription = "Закрыть",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                    )
+                if (onBack != null) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Назад в меню",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                } else {
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Закрыть",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
                 }
             }
 

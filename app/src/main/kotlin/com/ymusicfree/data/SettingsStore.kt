@@ -78,13 +78,13 @@ data class AppSettings(
     val showLyricsSource: Boolean = true,
     val autoLoadLyrics: Boolean = true,
     val themeGlass: Boolean = true,
-    val glassAlpha: Int = 10,
+    val glassAlpha: Int = 2,
     val cornerRadius: Int = 18,
     val reduceMotion: Boolean = false,
     val showMiniProgress: Boolean = true,
     val seekStepSeconds: Int = 10,
     /** Задержка перед запуском поиска по плейлисту после ввода, мс. */
-    val playlistSearchDebounceMs: Int = 300,
+    val playlistSearchDebounceMs: Int = 500,
     val keepScreenOn: Boolean = false,
     val downloadPath: String = "",
     val autoplayOnLaunch: Boolean = false,
@@ -100,6 +100,10 @@ data class AppSettings(
     val confirmLikeDislike: Boolean = false,
     /** Показывать название альбома в строках треков (по умолчанию скрыто). */
     val showAlbumNames: Boolean = false,
+    /** Показывать в строках треков облачко «в кэше» (по умолчанию скрыто). */
+    val showCacheState: Boolean = false,
+    /** Показывать в строках треков значок загрузки слева от «трёх точек» (по умолчанию скрыто). */
+    val showDownloadIcon: Boolean = false,
     /**
      * Компактное окно входа: когда код уже получен и идёт только ожидание
      * автоматического входа, показывать небольшую плашку внизу вместо
@@ -112,9 +116,17 @@ data class AppSettings(
     val lyricsScrollResetMs: Int = 3000,
     /**
      * Задержка текста при выводе звука на Bluetooth (мс): компенсирует задержку
-     * соединения. 0 — выключено. Действует только при активном Bluetooth-выходе.
+     * соединения. Действует только при активном Bluetooth-выходе.
      */
-    val lyricsBluetoothDelayMs: Int = 0,
+    val lyricsBluetoothDelayMs: Int = 500,
+    /** Автоматически включать задержку текста при выводе звука на Bluetooth-устройство. */
+    val lyricsBluetoothAuto: Boolean = true,
+    /**
+     * Эффект при паузе/продолжении трека:
+     * "none" — без эффекта, "fade" — затухание громкости, "slowdown" — замедление,
+     * "underwater" — эквализация/фильтрация «как под водой». По умолчанию "none".
+     */
+    val pauseResumeEffect: String = "none",
     /** Режим окрашивания волны: multi — палитра обложки, single — один доминирующий цвет, rainbow — радуга. */
     val waveColorMode: String = "multi",
     val waveColorBrightness: Int = 100,       // 0..200 %
@@ -127,7 +139,7 @@ data class AppSettings(
     val waveColorLightnessMin: Int = 0,       // ограничение светлоты результата, %
     val waveColorLightnessMax: Int = 100,
     /** Коэффициент интенсивности отклика волны на звук, 0..250 % (130 % — штатное значение). */
-    val waveIntensity: Int = 130,
+    val waveIntensity: Int = 100,
     /** Автоматически усиливать тихие участки (динамическая энергия). */
     val waveDynamicEnergy: Boolean = true,
     /** Плавное сглаживание атаки/затухания спектра. */
@@ -135,7 +147,7 @@ data class AppSettings(
     /** Коэффициент сглаживания 0..90 % (больше — плавнее). */
     val waveSmoothing: Int = 20,
     /** Множитель скорости движения Vibe-волны, 30..300 % (100 % — штатная скорость). */
-    val waveMotionSpeed: Int = 100,
+    val waveMotionSpeed: Int = 130,
     /** Волна на главной во всю ширину экрана: без боковых отступов 16 dp. */
     val waveFullBleed: Boolean = true,
     /**
@@ -150,7 +162,7 @@ data class AppSettings(
      */
     val searchIntersectionSeparators: String = "",
     /** Частота обновления волны, кадров в секунду (15..60). */
-    val waveFps: Int = 30,
+    val waveFps: Int = 60,
     /** Разрешение буфера волны: 540, 720 или 1080. */
     val waveResolution: String = "720",
     /** Треки, для которых принудительно отключена любая подмена (играет оригинал). */
@@ -163,6 +175,8 @@ data class AppSettings(
     val fullscreenBgFallback: String = "color",
     /** Свёрнутые категории на экране настроек (id разделов). */
     val collapsedSettingsSections: Set<String> = setOf(WAVE_ANIMATION_SECTION),
+    /** Свёрнутые секции на экране плейлистов (id секций). */
+    val collapsedPlaylistSections: Set<String> = emptySet(),
 ) {
     companion object {
         const val WAVE_ANIMATION_SECTION = "wave_animation"
@@ -226,10 +240,14 @@ class SettingsStore(private val context: Context) {
         val SHOW_TRACK_TEXT_IN_PLAYER = booleanPreferencesKey("show_track_text_in_player")
         val CONFIRM_LIKE_DISLIKE = booleanPreferencesKey("confirm_like_dislike")
         val SHOW_ALBUM_NAMES = booleanPreferencesKey("show_album_names")
+        val SHOW_CACHE_STATE = booleanPreferencesKey("show_cache_state")
+        val SHOW_DOWNLOAD_ICON = booleanPreferencesKey("show_download_icon")
         val COMPACT_LOGIN = booleanPreferencesKey("compact_login")
         val SHOW_TRENDS_TAB = booleanPreferencesKey("show_trends_tab")
         val LYRICS_SCROLL_RESET_MS = intPreferencesKey("lyrics_scroll_reset_ms")
         val LYRICS_BLUETOOTH_DELAY_MS = intPreferencesKey("lyrics_bluetooth_delay_ms")
+        val LYRICS_BLUETOOTH_AUTO = booleanPreferencesKey("lyrics_bluetooth_auto")
+        val PAUSE_RESUME_EFFECT = stringPreferencesKey("pause_resume_effect")
         val WAVE_COLOR_MODE = stringPreferencesKey("wave_color_mode")
         val WAVE_COLOR_BRIGHTNESS = intPreferencesKey("wave_color_brightness")
         val WAVE_COLOR_CONTRAST = intPreferencesKey("wave_color_contrast")
@@ -253,6 +271,7 @@ class SettingsStore(private val context: Context) {
         val SPOOF_DISABLED_TRACKS = stringPreferencesKey("spoof_disabled_track_ids")
         val FULLSCREEN_BG_FALLBACK = stringPreferencesKey("fullscreen_bg_fallback")
         val COLLAPSED_SETTINGS_SECTIONS = stringPreferencesKey("collapsed_settings_sections")
+        val COLLAPSED_PLAYLIST_SECTIONS = stringPreferencesKey("collapsed_playlist_sections")
     }
 
     val flow: Flow<AppSettings> = context.dataStore.data.map { prefs -> read(prefs) }
@@ -304,12 +323,12 @@ class SettingsStore(private val context: Context) {
             showLyricsSource = bool(Keys.SHOW_LYRICS_SOURCE, true),
             autoLoadLyrics = bool(Keys.AUTO_LOAD_LYRICS, true),
             themeGlass = bool(Keys.THEME_GLASS, true),
-            glassAlpha = int(Keys.GLASS_ALPHA, 10),
+            glassAlpha = int(Keys.GLASS_ALPHA, 2).coerceIn(2, 35),
             cornerRadius = int(Keys.CORNER_RADIUS, 18),
             reduceMotion = bool(Keys.REDUCE_MOTION, false),
             showMiniProgress = bool(Keys.SHOW_MINI_PROGRESS, true),
             seekStepSeconds = int(Keys.SEEK_STEP, 10),
-            playlistSearchDebounceMs = int(Keys.PLAYLIST_SEARCH_DEBOUNCE, 300).coerceIn(0, 1000),
+            playlistSearchDebounceMs = int(Keys.PLAYLIST_SEARCH_DEBOUNCE, 500).coerceIn(0, 1000),
             keepScreenOn = bool(Keys.KEEP_SCREEN_ON, false),
             downloadPath = str(Keys.DOWNLOAD_PATH, ""),
             autoplayOnLaunch = bool(Keys.AUTOPLAY_ON_LAUNCH, false),
@@ -325,10 +344,16 @@ class SettingsStore(private val context: Context) {
             showTrackTextInPlayer = bool(Keys.SHOW_TRACK_TEXT_IN_PLAYER, false),
             confirmLikeDislike = bool(Keys.CONFIRM_LIKE_DISLIKE, false),
             showAlbumNames = bool(Keys.SHOW_ALBUM_NAMES, false),
+            showCacheState = bool(Keys.SHOW_CACHE_STATE, false),
+            showDownloadIcon = bool(Keys.SHOW_DOWNLOAD_ICON, false),
             compactLogin = bool(Keys.COMPACT_LOGIN, true),
             showTrendsTab = bool(Keys.SHOW_TRENDS_TAB, true),
             lyricsScrollResetMs = int(Keys.LYRICS_SCROLL_RESET_MS, 3000).coerceIn(0, 15000),
-            lyricsBluetoothDelayMs = int(Keys.LYRICS_BLUETOOTH_DELAY_MS, 0).coerceIn(0, 2000),
+            lyricsBluetoothDelayMs = int(Keys.LYRICS_BLUETOOTH_DELAY_MS, 500).coerceIn(0, 2000),
+            lyricsBluetoothAuto = bool(Keys.LYRICS_BLUETOOTH_AUTO, true),
+            pauseResumeEffect = str(Keys.PAUSE_RESUME_EFFECT, "none").let {
+                if (it in setOf("none", "fade", "slowdown", "underwater")) it else "none"
+            },
             waveColorMode = str(Keys.WAVE_COLOR_MODE, "multi"),
             waveColorBrightness = int(Keys.WAVE_COLOR_BRIGHTNESS, 100).coerceIn(0, 200),
             waveColorContrast = int(Keys.WAVE_COLOR_CONTRAST, 100).coerceIn(50, 200),
@@ -339,11 +364,11 @@ class SettingsStore(private val context: Context) {
             waveColorMaxLightness = int(Keys.WAVE_COLOR_MAX_LIGHTNESS, 98).coerceIn(0, 100),
             waveColorLightnessMin = int(Keys.WAVE_COLOR_LIGHTNESS_MIN, 0).coerceIn(0, 100),
             waveColorLightnessMax = int(Keys.WAVE_COLOR_LIGHTNESS_MAX, 100).coerceIn(0, 100),
-            waveIntensity = int(Keys.WAVE_INTENSITY, 130).coerceIn(0, 250),
+            waveIntensity = int(Keys.WAVE_INTENSITY, 100).coerceIn(0, 250),
             waveDynamicEnergy = bool(Keys.WAVE_DYNAMIC_ENERGY, true),
             waveSmoothDynamics = bool(Keys.WAVE_SMOOTH_DYNAMICS, false),
             waveSmoothing = int(Keys.WAVE_SMOOTHING, 20).coerceIn(0, 90),
-            waveMotionSpeed = int(Keys.WAVE_MOTION_SPEED, 100).coerceIn(30, 300),
+            waveMotionSpeed = int(Keys.WAVE_MOTION_SPEED, 130).coerceIn(30, 300),
             waveFullBleed = bool(Keys.WAVE_FULL_BLEED, true),
             searchUnionSeparators = SearchMatcher.sanitizeSeparators(
                 str(Keys.SEARCH_UNION_SEPARATORS, "/"),
@@ -351,7 +376,7 @@ class SettingsStore(private val context: Context) {
             searchIntersectionSeparators = SearchMatcher.sanitizeSeparators(
                 str(Keys.SEARCH_INTERSECTION_SEPARATORS, ""),
             ),
-            waveFps = int(Keys.WAVE_FPS, 30).coerceIn(15, 60),
+            waveFps = int(Keys.WAVE_FPS, 60).coerceIn(15, 60),
             waveResolution = str(Keys.WAVE_RESOLUTION, "720"),
             spoofDisabledTrackIds = str(Keys.SPOOF_DISABLED_TRACKS, "")
                 .split('\n')
@@ -366,6 +391,10 @@ class SettingsStore(private val context: Context) {
                     raw.split('\n').filter { it.isNotBlank() }.toSet()
                 }
             },
+            collapsedPlaylistSections = str(Keys.COLLAPSED_PLAYLIST_SECTIONS, "")
+                .split('\n')
+                .filter { it.isNotBlank() }
+                .toSet(),
         )
     }
 

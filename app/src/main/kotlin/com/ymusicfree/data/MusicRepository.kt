@@ -2,6 +2,8 @@ package com.ymusicfree.data
 
 import android.content.Context
 import android.media.MediaMetadataRetriever
+import android.media.audiofx.BassBoost
+import android.media.audiofx.Equalizer
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -23,6 +25,7 @@ import com.ymusicfree.lyrics.Lyrics
 import com.ymusicfree.lyrics.LyricsCache
 import com.ymusicfree.lyrics.LyricsRepository
 import com.ymusicfree.offline.DownloadStore
+import com.ymusicfree.playback.AudioCache
 import com.ymusicfree.playback.StreamResolver
 import com.ymusicfree.playback.StreamUrlCache
 import com.ymusicfree.spoof.FckCensorEngine
@@ -40,7 +43,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -65,7 +70,11 @@ class MusicRepository(
     private val streamUrlCache: StreamUrlCache,
     private val tokenStore: TokenStore,
     private val cache: AccountCache,
+    val audioCache: AudioCache,
 ) {
+    /** id треков, полностью лежащих в дисковом кэше (иконка в строках треков). */
+    val cachedIds: StateFlow<Set<String>> get() = audioCache.cachedIds
+
     // ExoPlayer можно трогать только из главного потока, поэтому и корутины
     // репозитория живут на Main; сеть и диск уходят в IO внутри suspend-функций.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -220,6 +229,7 @@ class MusicRepository(
 
     init {
         player.addListener(PlayerListener())
+        runCatching { audioCache.refresh() }
         registerNetworkMonitor()
         scope.launch {
             settings.current().let { station = it.station }
@@ -229,6 +239,11 @@ class MusicRepository(
             settings.flow.collect { settings ->
                 _manualOffline.value = settings.manualOffline
                 censor.spoofDisabledTracks = settings.spoofDisabledTrackIds
+                if (pauseResumeEffect != settings.pauseResumeEffect) {
+                    pauseResumeEffect = settings.pauseResumeEffect
+                    // Смена эффекта на паузе: возвращаем громкость/скорость и снимаем эквалайзер.
+                    if (!player.isPlaying) resetPauseResumeEffectState()
+                }
             }
         }
         // Периодическое обновление позиции. Работает и на паузе — иначе
@@ -412,6 +427,50 @@ class MusicRepository(
                 startIndex = 0,
                 trackBatches = localBatches,
                 label = "wave",
+            )
+        } finally {
+            _isLoading.value = false
+        }
+    }
+
+    /** Запуск «волны на двоих» из выбранной комнаты: seeds multivibe из /wave/rooms. */
+    suspend fun startWaveFromRoom(room: com.ymusicfree.data.YandexApi.WaveRoom) {
+        if (room.seeds.isEmpty()) return
+        if (isEffectivelyOffline()) {
+            onError("нет сети для запуска волны")
+            return
+        }
+        val current = settings.current()
+        val startGeneration = waveGeneration
+        _isLoading.value = true
+        try {
+            val localSeen = mutableSetOf<String>()
+            val session = runCatching { api.createWaveSession(room.seeds) }.getOrNull()
+            if (session == null || session.radioSessionId.isBlank() || session.tracks.isEmpty()) {
+                return onError("не удалось запустить волну на двоих")
+            }
+            val tracks = session.tracks.filter { localSeen.add(it.id) }
+            commitWaveQueue(
+                generation = startGeneration,
+                tracks = tracks,
+                newStation = current.station,
+                newSessionId = session.radioSessionId,
+                newUsingSession = true,
+                newBatchId = session.batchId,
+                newFrom = MULTIWAVE_FROM,
+                newSeeds = room.seeds,
+                source = QueueSource(
+                    kind = QueueKind.WAVE,
+                    title = room.name.ifBlank { "Волна на двоих" },
+                    subtitle = "Волна на двоих",
+                    coverUri = tracks.firstOrNull()?.cover,
+                    context = "radio",
+                    contextItem = room.seeds.joinToString(","),
+                    from = MULTIWAVE_FROM,
+                ),
+                startIndex = 0,
+                trackBatches = emptyMap(),
+                label = "wave_room",
             )
         } finally {
             _isLoading.value = false
@@ -624,6 +683,59 @@ class MusicRepository(
         _tracks.value = _tracks.value + track
         if (_originalTracks.isNotEmpty()) _originalTracks = _originalTracks + track
         _addedIds.value = _addedIds.value + track.id
+    }
+
+    /**
+     * Встраивает несколько треков в очередь сразу после текущего, сохраняя их
+     * порядок. Исходный остаток очереди сдвигается за вставленные треки.
+     * Ссылки резолвятся лениво при переходе.
+     */
+    suspend fun playNextAll(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        if (player.mediaItemCount == 0) {
+            setPlaylist(tracks, 0)
+            return
+        }
+        val index = (player.currentMediaItemIndex + 1).coerceIn(0, player.mediaItemCount)
+        // Добавляем в плейер в обратном порядке, чтобы итоговый порядок совпал с `tracks`.
+        for (i in tracks.indices.reversed()) {
+            player.addMediaItem(index, mediaItem(placeholderUrl(tracks[i].id), spoofed(tracks[i])))
+        }
+        val tracksList = _tracks.value.toMutableList()
+        val at = index.coerceIn(0, tracksList.size)
+        tracksList.addAll(at, tracks)
+        _tracks.value = tracksList
+        if (_originalTracks.isNotEmpty()) {
+            val original = _originalTracks.toMutableList()
+            val currentId = currentTrackId()
+            val atOrig = original.indexOfFirst { it.id == currentId }
+                .takeIf { it >= 0 }
+                ?.plus(1)
+                ?: original.size
+            original.addAll(atOrig.coerceIn(0, original.size), tracks)
+            _originalTracks = original
+        }
+        _addedIds.value = _addedIds.value.toMutableList()
+            .also { it.addAll(at, tracks.map { it.id }) }
+    }
+
+    /**
+     * Добавляет несколько треков в конец очереди, сохраняя их порядок.
+     */
+    suspend fun addToQueueAll(tracks: List<Track>) {
+        if (tracks.isEmpty()) return
+        if (player.mediaItemCount == 0) {
+            setPlaylist(tracks, 0)
+            return
+        }
+        val index = player.mediaItemCount
+        for (track in tracks) {
+            player.addMediaItem(index, mediaItem(placeholderUrl(track.id), spoofed(track)))
+            index.inc()
+        }
+        _tracks.value = _tracks.value + tracks
+        if (_originalTracks.isNotEmpty()) _originalTracks = _originalTracks + tracks
+        _addedIds.value = _addedIds.value + tracks.map { it.id }
     }
 
     /**
@@ -1342,6 +1454,36 @@ class MusicRepository(
         }
     }
 
+    /** Задача последовательной предзагрузки грядущих треков очереди в дисковый кэш. */
+    private var cachePrefetchJob: Job? = null
+
+    /**
+     * Последовательно (не более одной загрузки разом, как и у текущего трека)
+     * складывает грядущие треки очереди в дисковый кэш. При смене текущего
+     * трека задача отменяется и запускается заново — приоритет у текущего.
+     */
+    private fun restartCachePrefetch() {
+        cachePrefetchJob?.cancel()
+        val currentId = currentTrackId() ?: return
+        val queue = _tracks.value
+        val start = queue.indexOfFirst { it.id == currentId }
+        if (start < 0) return
+        val upcoming = queue.drop(start + 1).take(8)
+        if (upcoming.isEmpty()) return
+        cachePrefetchJob = scope.launch {
+            for (track in upcoming) {
+                if (!isActive) break
+                if (audioCache.isCached(track.id) || downloads.isDownloaded(track.id)) continue
+                val url = runCatching { resolveForPlayback(track) }.getOrNull() ?: continue
+                if (!url.startsWith("http", ignoreCase = true)) continue
+                withContext(Dispatchers.IO) {
+                    audioCache.preload(url, track.id) { !isActive }
+                }
+                if (!isActive) break
+            }
+        }
+    }
+
     /**
      * Запускает конкретный трек очереди. Ищем по id в таймлайне плеера:
      * часть треков может быть недоступна и не попадать в MediaItem.
@@ -1358,7 +1500,7 @@ class MusicRepository(
         }
     }
 
-    private suspend fun resolveForPlayback(track: Track): String? = resolver.resolve(track)
+    suspend fun resolveForPlayback(track: Track): String? = resolver.resolve(track)
 
     /**
      * Применяет подмену метаданных к треку.
@@ -1451,6 +1593,13 @@ class MusicRepository(
             .setMediaId("${track.id}:${mediaItemSeq++}")
             .setUri(url)
             .setTag(track.id)
+            .apply {
+                // Сетевые ссылки читаются через дисковый кэш по стабильному ключу
+                // трека: повторное прослушивание и предзагрузка не качают заново.
+                if (url.startsWith("http", ignoreCase = true)) {
+                    setCustomCacheKey(audioCache.cacheKey(track.id))
+                }
+            }
             .setMediaMetadata(
                 androidx.media3.common.MediaMetadata.Builder()
                     .setTitle(track.title)
@@ -1482,10 +1631,10 @@ class MusicRepository(
             scope.launch { playCurrentPlaceholder() }
             return
         }
-        resumeOrStartPlayback()
+        resumeWithEffect()
     }
 
-    fun pause() = player.pause()
+    fun pause() = applyPauseEffect()
 
     fun toggle() {
         if (player.mediaItemCount == 0) {
@@ -1500,10 +1649,158 @@ class MusicRepository(
             return
         }
         if (player.isPlaying) {
-            player.pause()
+            applyPauseEffect()
         } else {
-            resumeOrStartPlayback()
+            resumeWithEffect()
         }
+    }
+
+    // ── Эффект при паузе/продолжении ───────────────────────────────────
+
+    /** Текущий эффект паузы/продолжения из настроек ("none"/"fade"/"slowdown"/"underwater"). */
+    @Volatile
+    private var pauseResumeEffect: String = "none"
+    private var pauseResumeEffectJob: Job? = null
+    private var underwaterEqualizer: Equalizer? = null
+    private var underwaterBass: BassBoost? = null
+
+    private suspend fun rampVolume(from: Float, to: Float, durationMs: Long) {
+        val steps = (durationMs / 20L).coerceAtLeast(1L).toInt()
+        for (i in 1..steps) {
+            runCatching { player.volume = from + (to - from) * (i.toFloat() / steps) }
+            delay(20L)
+        }
+        runCatching { player.volume = to }
+    }
+
+    private suspend fun rampSpeed(from: Float, to: Float, durationMs: Long) {
+        val steps = (durationMs / 20L).coerceAtLeast(1L).toInt()
+        for (i in 1..steps) {
+            val speed = from + (to - from) * (i.toFloat() / steps)
+            runCatching { player.setPlaybackSpeed(speed) }
+            delay(20L)
+        }
+        runCatching { player.setPlaybackSpeed(to) }
+    }
+
+    /** Пауза с выбранным эффектом (затухание/замедление/«под водой»). */
+    private fun applyPauseEffect() {
+        val effect = pauseResumeEffect
+        pauseResumeEffectJob?.cancel()
+        if (effect == "none" || !player.isPlaying) {
+            player.pause()
+            return
+        }
+        pauseResumeEffectJob = scope.launch {
+            when (effect) {
+                "fade" -> {
+                    rampVolume(player.volume.coerceIn(0f, 1f), 0f, 320L)
+                    player.pause()
+                }
+                "slowdown" -> {
+                    rampSpeed(player.playbackParameters.speed.coerceIn(0.5f, 1f), 0.55f, 320L)
+                    rampVolume(player.volume.coerceIn(0f, 1f), 0f, 80L)
+                    player.pause()
+                }
+                "underwater" -> {
+                    enableUnderwaterEffects()
+                    rampVolume(player.volume.coerceIn(0f, 1f), 0f, 320L)
+                    player.pause()
+                }
+                else -> player.pause()
+            }
+        }
+    }
+
+    /** Продолжение воспроизведения с обратным эффектом. */
+    private fun resumeWithEffect() {
+        val effect = pauseResumeEffect
+        pauseResumeEffectJob?.cancel()
+        if (effect == "none") {
+            runCatching { player.volume = 1f; player.setPlaybackSpeed(1f) }
+            disableUnderwaterEffects()
+            resumeOrStartPlayback()
+            return
+        }
+        pauseResumeEffectJob = scope.launch {
+            when (effect) {
+                "fade" -> {
+                    runCatching { player.volume = 0f }
+                    resumeOrStartPlayback()
+                    rampVolume(0f, 1f, 300L)
+                }
+                "slowdown" -> {
+                    runCatching {
+                        player.volume = 1f
+                        player.setPlaybackSpeed(0.55f)
+                    }
+                    resumeOrStartPlayback()
+                    rampSpeed(0.55f, 1f, 450L)
+                }
+                "underwater" -> {
+                    enableUnderwaterEffects()
+                    runCatching { player.volume = 0f }
+                    resumeOrStartPlayback()
+                    rampVolume(0f, 1f, 300L)
+                    delay(220L)
+                    disableUnderwaterEffects()
+                }
+                else -> resumeOrStartPlayback()
+            }
+        }
+    }
+
+    /** Сбрасывает эффект паузы при смене трека/остановке. */
+    private fun resetPauseResumeEffectState() {
+        pauseResumeEffectJob?.cancel()
+        runCatching {
+            if (player.volume != 1f) player.volume = 1f
+            if (player.playbackParameters.speed != 1f) player.setPlaybackSpeed(1f)
+        }
+        disableUnderwaterEffects()
+    }
+
+    /** Эквалайзер + бас-буст на аудиосессии плеера: звук «как под водой». */
+    private fun enableUnderwaterEffects() {
+        if (underwaterEqualizer != null) return
+        runCatching {
+            val sessionId = player.audioSessionId
+            val eq = Equalizer(0, sessionId)
+            val range = eq.bandLevelRange
+            val low = range[0].toInt()
+            val high = range[1].toInt()
+            val bands = eq.numberOfBands.toInt()
+            for (i in 0 until bands) {
+                val centerHz = eq.getCenterFreq(i.toShort()) / 1000
+                val level = when {
+                    centerHz < 250 -> (high * 0.55f).toInt()
+                    centerHz < 1500 -> 0
+                    else -> (low * 0.7f).toInt()
+                }.coerceIn(low, high)
+                eq.setBandLevel(i.toShort(), level.toShort())
+            }
+            eq.enabled = true
+            underwaterEqualizer = eq
+        }
+        runCatching {
+            val bass = BassBoost(0, player.audioSessionId)
+            bass.setStrength(650)
+            bass.enabled = true
+            underwaterBass = bass
+        }
+    }
+
+    private fun disableUnderwaterEffects() {
+        runCatching {
+            underwaterEqualizer?.enabled = false
+            underwaterEqualizer?.release()
+        }
+        underwaterEqualizer = null
+        runCatching {
+            underwaterBass?.enabled = false
+            underwaterBass?.release()
+        }
+        underwaterBass = null
     }
 
     /** Восстанавливает воспроизведение из состояния очереди, когда плеер пуст. */
@@ -2391,21 +2688,13 @@ class MusicRepository(
         return listOf(track?.rotorTrackId() ?: currentId.toString())
     }
 
-    /** Предзагрузка ближайших треков очереди — на случай потери связи. */
+    /**
+     * Предзагрузка ближайших треков очереди. Раньше она скачивала треки
+     * навсегда (появлялась галочка «скачано»), теперь грядущие треки просто
+     * складываются в дисковый кэш и не путаются со «скачанными».
+     */
     private fun preloadUpcoming() {
-        scope.launch {
-            val current = settings.current()
-            if (!current.preloadEnabled) return@launch
-            val currentId = currentTrackId()
-            val upcoming = _tracks.value
-                .dropWhile { it.id != currentId }
-                .drop(1)
-                .take(current.preloadCount)
-            for (track in upcoming) {
-                if (downloads.isDownloaded(track.id)) continue
-                runCatching { downloads.download(track) }
-            }
-        }
+        restartCachePrefetch()
     }
 
     // ── Реакция на потерю сети ─────────────────────────────────────────
@@ -3015,6 +3304,9 @@ class MusicRepository(
         play.lastResumeAtMs = now
         play.startPositionMs = player.currentPosition.coerceAtLeast(0)
         play.lastPositionMs = play.startPositionMs
+        // Правдивая метрика: трек считается сыгранным из кэша, только если он
+        // уже целиком лежал в кэше/скачанном на момент старта, а не докачался по ходу.
+        play.fromCache = isTrackCached(play.track) || audioCache.isCached(play.track.id)
         val source = play.source
         val sessionId = if (source.kind == QueueKind.WAVE && waveActive) {
             radioSessionId
@@ -3040,7 +3332,7 @@ class MusicRepository(
                         trackLengthSeconds = player.duration
                             .takeIf { it > 0 }
                             ?.div(1000.0),
-                        fromCache = isTrackCached(play.track),
+                        fromCache = play.fromCache,
                     ),
                 )
             }
@@ -3130,7 +3422,7 @@ class MusicRepository(
             radioSessionId = sessionId,
             batchId = batch,
             trackLengthSeconds = lengthSec,
-            fromCache = isTrackCached(play.track),
+            fromCache = play.fromCache,
         )
         scope.launch {
             runCatching {
@@ -3252,6 +3544,8 @@ class MusicRepository(
             // вокруг текущего элемента) — не новый старт трека. Иначе повторно
             // уходил trackStarted и сбрасывалось время текущего трека.
             if (sameEntity) return
+            // Новый трек всегда стартует без эффектов паузы предыдущего.
+            resetPauseResumeEffectState()
             // Закрываем пару START/END предыдущего трека: авто-переход — finish,
             // ручной — skip/back_skip. Для повтора трека isRepeated=true.
             val finalizedPlayedSec = finalizeActivePlay(
@@ -3347,6 +3641,7 @@ class MusicRepository(
                 }
             }
             preloadUpcoming()
+            restartCachePrefetch()
             // Если до конца очереди осталось мало — продлеваем.
             val remaining = player.mediaItemCount - player.currentMediaItemIndex - 1
             if (waveActive) {
@@ -3559,6 +3854,7 @@ class MusicRepository(
     companion object {
         private const val TAG = "MusicRepository"
         private const val SESSION_FROM = "desktop-sidebar-radio-default"
+        private const val MULTIWAVE_FROM = "desktop-own_collection-multiwave-radio-default"
         /** kind серверного плейлиста «Мне нравится» (не путать с локальным -1). */
         private const val LIKED_PLAYLIST_KIND = 3L
         const val USER_WAVE = "user:onyourwave"
@@ -3594,4 +3890,5 @@ private data class ActivePlay(
     var pause: Boolean = false,
     var maxStage: String = "prepare",
     var startJob: Job? = null,
+    var fromCache: Boolean = false,
 )

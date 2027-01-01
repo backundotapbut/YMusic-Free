@@ -18,6 +18,8 @@ import com.ymusicfree.data.YandexApi
 import com.ymusicfree.lyrics.LyricsCache
 import com.ymusicfree.lyrics.LyricsRepository
 import com.ymusicfree.offline.DownloadStore
+import com.ymusicfree.data.CensorshipReporter
+import com.ymusicfree.playback.AudioCache
 import com.ymusicfree.playback.AudioEnergyController
 import com.ymusicfree.playback.LikeDislikeNotificationProvider
 import com.ymusicfree.playback.PlayerHolder
@@ -54,7 +56,9 @@ class AppContainer(context: Context) {
     val lyrics = LyricsRepository(api)
     val lyricsCache = LyricsCache(context)
     val streamUrlCache = StreamUrlCache(context)
-    val playerHolder = PlayerHolder(context)
+    val audioCache = AudioCache(context)
+    val censorshipReporter = CensorshipReporter(context)
+    val playerHolder = PlayerHolder(context, audioCache)
     val audioEnergy = AudioEnergyController(context, playerHolder.player)
     val music = MusicRepository(
         context = context,
@@ -69,6 +73,7 @@ class AppContainer(context: Context) {
         streamUrlCache = streamUrlCache,
         tokenStore = tokenStore,
         cache = cache,
+        audioCache = audioCache,
     )
     init {
         // Кнопки лайка/дизлайка в медиа-уведомлении.

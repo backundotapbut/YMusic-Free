@@ -29,6 +29,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -41,9 +42,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
@@ -53,6 +56,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -90,18 +94,26 @@ import com.ymusicfree.ui.PlaylistPickerState
 import com.ymusicfree.ui.RatingConfirmationAction
 import com.ymusicfree.ui.components.AppMenuHost
 import com.ymusicfree.ui.components.AppMenuHostOverlay
+import com.ymusicfree.ui.components.AppMenuPanel
 import com.ymusicfree.ui.components.CompactLoginBar
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.FullscreenPlayer
+import com.ymusicfree.ui.components.FullScreenImageOverlay
 import com.ymusicfree.ui.components.GlassBackdrop
 import com.ymusicfree.ui.components.GlassBackdropSource
 import com.ymusicfree.ui.components.GlassBackdropState
 import com.ymusicfree.ui.components.LocalAppMenuHost
 import com.ymusicfree.ui.components.LocalBottomBarInset
 import com.ymusicfree.ui.components.LocalGlassBackdropState
+import com.ymusicfree.ui.components.LocalImagePreview
+import com.ymusicfree.ui.components.LocalShowCacheState
+import com.ymusicfree.ui.components.LocalShowDownloadIcon
 import com.ymusicfree.ui.components.LocalTrackMenuOpener
 import com.ymusicfree.ui.components.LoginSheet
+import com.ymusicfree.ui.components.MenuAction
+import com.ymusicfree.ui.components.MenuDivider
 import com.ymusicfree.ui.components.MiniPlayer
+import com.ymusicfree.ui.components.OverlayScrim
 import com.ymusicfree.ui.components.PlaylistPickerOverlay
 import com.ymusicfree.ui.components.ReplacementsOverlay
 import com.ymusicfree.ui.components.TrackInfoOverlay
@@ -118,6 +130,7 @@ import com.ymusicfree.ui.screens.SettingsScreen
 import com.ymusicfree.ui.screens.TrendsScreen
 import com.ymusicfree.ui.theme.GlassStyle
 import com.ymusicfree.ui.theme.LocalGlassStyle
+import com.ymusicfree.ui.theme.LocalReduceMotion
 import com.ymusicfree.ui.theme.TextSecondary
 import com.ymusicfree.ui.theme.YMusicFreeTheme
 import kotlinx.coroutines.delay
@@ -170,6 +183,10 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val menuTrack by viewModel.menuTrack.collectAsStateWithLifecycle()
     val playlistPickerState by viewModel.playlistPicker.collectAsStateWithLifecycle()
     val infoTrack by viewModel.infoTrack.collectAsStateWithLifecycle()
+    val infoFromMenu by viewModel.infoFromMenu.collectAsStateWithLifecycle()
+    val onlineSpoofDialog by viewModel.onlineSpoofDialog.collectAsStateWithLifecycle()
+    val onlineSpoofFromMenu by viewModel.onlineSpoofFromMenu.collectAsStateWithLifecycle()
+    val replacementsFromMenu by viewModel.replacementsFromMenu.collectAsStateWithLifecycle()
 
     BackHandler(
         enabled = fullscreen || detail.route != null || openedPlaylist != null || tab != Tab.Home,
@@ -190,6 +207,7 @@ fun AppRoot(viewModel: PlayerViewModel) {
     val liked by viewModel.likedIds.collectAsStateWithLifecycle()
     val disliked by viewModel.dislikedIds.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
+    val cacheIds by viewModel.cachedIds.collectAsStateWithLifecycle()
     val source by viewModel.queueSource.collectAsStateWithLifecycle()
     val settings by viewModel.settingsState.collectAsStateWithLifecycle()
     val banner by viewModel.banner.collectAsStateWithLifecycle()
@@ -315,8 +333,27 @@ fun AppRoot(viewModel: PlayerViewModel) {
         if (!settings.showTrendsTab && tab == Tab.Trends) tab = Tab.Home
     }
     val glassEnabled = settings.themeGlass
+    val reduceMotion = settings.reduceMotion
+
+    // Полноэкранный просмотр картинок (обложки альбомов, аватарки и т.п.).
+    // Данные держим до окончания анимации закрытия, затем очищаем.
+    var imagePreview by remember { mutableStateOf<Pair<String?, String?>?>(null) }
+    var imagePreviewVisible by remember { mutableStateOf(false) }
+    val imagePreviewOpener: (String?, String?) -> Unit = remember {
+        { url, title ->
+            imagePreview = url to title
+            imagePreviewVisible = true
+        }
+    }
+    LaunchedEffect(imagePreviewVisible) {
+        if (!imagePreviewVisible && imagePreview != null) {
+            delay(if (reduceMotion) 0 else 320)
+            if (!imagePreviewVisible) imagePreview = null
+        }
+    }
+
     val overlayOpen = showMenu || showPicker || showInfo || replacementsOpen ||
-        appMenuHost.visible
+        onlineSpoofDialog != null || appMenuHost.visible || imagePreviewVisible
     val backdropActive = glassEnabled && !fullscreen && !overlayOpen
     SideEffect { glassBackdrop.enabled = backdropActive }
 
@@ -334,8 +371,8 @@ fun AppRoot(viewModel: PlayerViewModel) {
     // Постепенное размытие фона под открытым меню/шторкой: радиус плавно
     // растёт 0 → 18 dp при открытии и гаснет 18 → 0 dp при закрытии.
     val overlayBlur by animateDpAsState(
-        targetValue = if (glassEnabled && overlayOpen) 18.dp else 0.dp,
-        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        targetValue = if (imagePreviewVisible || (glassEnabled && overlayOpen)) 18.dp else 0.dp,
+        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 240, easing = FastOutSlowInEasing),
         label = "overlayBlur",
     )
 
@@ -413,8 +450,12 @@ fun AppRoot(viewModel: PlayerViewModel) {
         }) {
             CompositionLocalProvider(
                 LocalGlassStyle provides glassStyle,
+                LocalReduceMotion provides reduceMotion,
+                LocalImagePreview provides imagePreviewOpener,
                 LocalAppMenuHost provides appMenuHost,
                 LocalGlassBackdropState provides glassBackdrop,
+                LocalShowCacheState provides settings.showCacheState,
+                LocalShowDownloadIcon provides settings.showDownloadIcon,
             ) {
                 Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
                     // Основной экран: источник размытого фона для стеклянных
@@ -440,35 +481,39 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                     AnimatedContent(
                                         targetState = tab,
                                         transitionSpec = {
-                                            val forward = targetState.ordinal > initialState.ordinal
-                                            val direction = if (forward) 1 else -1
-                                            (
-                                                slideInHorizontally(
-                                                    animationSpec = tween(
-                                                        durationMillis = 280,
-                                                        easing = FastOutSlowInEasing,
-                                                    ),
-                                                ) { width -> direction * width / 4 } +
-                                                    fadeIn(
+                                            if (reduceMotion) {
+                                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                                            } else {
+                                                val forward = targetState.ordinal > initialState.ordinal
+                                                val direction = if (forward) 1 else -1
+                                                (
+                                                    slideInHorizontally(
                                                         animationSpec = tween(
-                                                            durationMillis = 200,
+                                                            durationMillis = 280,
                                                             easing = FastOutSlowInEasing,
                                                         ),
-                                                    )
-                                                ).togetherWith(
-                                                slideOutHorizontally(
-                                                    animationSpec = tween(
-                                                        durationMillis = 240,
-                                                        easing = FastOutSlowInEasing,
-                                                    ),
-                                                ) { width -> -direction * width / 4 } +
-                                                    fadeOut(
+                                                    ) { width -> direction * width / 4 } +
+                                                        fadeIn(
+                                                            animationSpec = tween(
+                                                                durationMillis = 200,
+                                                                easing = FastOutSlowInEasing,
+                                                            ),
+                                                        )
+                                                    ).togetherWith(
+                                                    slideOutHorizontally(
                                                         animationSpec = tween(
-                                                            durationMillis = 180,
+                                                            durationMillis = 240,
                                                             easing = FastOutSlowInEasing,
                                                         ),
-                                                    ),
-                                            )
+                                                    ) { width -> -direction * width / 4 } +
+                                                        fadeOut(
+                                                            animationSpec = tween(
+                                                                durationMillis = 180,
+                                                                easing = FastOutSlowInEasing,
+                                                            ),
+                                                        ),
+                                                )
+                                            }
                                         },
                                         modifier = Modifier.fillMaxSize(),
                                         label = "tabSlide",
@@ -496,7 +541,10 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                                 // «Плейлисты»: там живёт экран плейлиста.
                                                 onOpenPlaylist = { tab = Tab.Playlists },
                                             )
-                                            Tab.Search -> SearchScreen(viewModel = viewModel)
+                                            Tab.Search -> SearchScreen(
+                                                viewModel = viewModel,
+                                                onOpenPlaylist = { tab = Tab.Playlists },
+                                            )
                                             Tab.Settings -> SettingsScreen(viewModel = viewModel)
                                         }
                                     }
@@ -562,8 +610,8 @@ fun AppRoot(viewModel: PlayerViewModel) {
 
                         AnimatedVisibility(
                             visible = showLoading,
-                            enter = fadeIn(animationSpec = tween(150)),
-                            exit = fadeOut(animationSpec = tween(300)),
+                            enter = fadeIn(animationSpec = tween(if (reduceMotion) 0 else 150)),
+                            exit = fadeOut(animationSpec = tween(if (reduceMotion) 0 else 300)),
                             modifier = Modifier.align(Alignment.TopCenter),
                         ) {
                             LinearProgressIndicator(
@@ -578,8 +626,8 @@ fun AppRoot(viewModel: PlayerViewModel) {
 
                         AnimatedVisibility(
                             visible = banner != null,
-                            enter = slideInVertically { -it } + fadeIn(),
-                            exit = slideOutVertically { -it } + fadeOut(),
+                            enter = if (reduceMotion) fadeIn(tween(0)) else slideInVertically { -it } + fadeIn(),
+                            exit = if (reduceMotion) fadeOut(tween(0)) else slideOutVertically { -it } + fadeOut(),
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
                                 .statusBarsPadding()
@@ -601,14 +649,22 @@ fun AppRoot(viewModel: PlayerViewModel) {
                     // треков внутри него, и плавно уезжает обратно при закрытии.
                     AnimatedVisibility(
                         visible = fullscreen,
-                        enter = slideInVertically(
-                            initialOffsetY = { it },
-                            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-                        ) + fadeIn(animationSpec = tween(durationMillis = 160)),
-                        exit = slideOutVertically(
-                            targetOffsetY = { it },
-                            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                        ) + fadeOut(animationSpec = tween(durationMillis = 160)),
+                        enter = if (reduceMotion) {
+                            fadeIn(tween(0))
+                        } else {
+                            slideInVertically(
+                                initialOffsetY = { it },
+                                animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                            ) + fadeIn(animationSpec = tween(durationMillis = 160))
+                        },
+                        exit = if (reduceMotion) {
+                            fadeOut(tween(0))
+                        } else {
+                            slideOutVertically(
+                                targetOffsetY = { it },
+                                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                            ) + fadeOut(animationSpec = tween(durationMillis = 160))
+                        },
                         modifier = Modifier
                             .fillMaxSize()
                             .glassBackdropBlur(radius = if (fullscreen) overlayBlur else 0.dp),
@@ -669,8 +725,8 @@ fun AppRoot(viewModel: PlayerViewModel) {
                     val menuTrackShown = menuTrack ?: lastMenuTrack
                     AnimatedVisibility(
                         visible = showMenu,
-                        enter = fadeIn(animationSpec = tween(durationMillis = 180)),
-                        exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+                        enter = fadeIn(animationSpec = tween(durationMillis = if (reduceMotion) 0 else 180)),
+                        exit = fadeOut(animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220)),
                     ) {
                         menuTrackShown?.let { track ->
                             val isLiked = liked.contains(track.id)
@@ -695,18 +751,36 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                 onDownload = { viewModel.download(track) },
                                 onDeleteDownload = { viewModel.deleteDownload(track.id) },
                                 onRedownload = { viewModel.redownload(track) },
+                                isCached = track.id in cacheIds,
+                                onDownloadToCache = {
+                                    viewModel.closeTrackMenu()
+                                    viewModel.downloadToCache(track)
+                                },
                                 onShare = { viewModel.shareTrack(track) },
                                 onCopyLink = { viewModel.copyTrackLink(track) },
-                                onInfo = { viewModel.showTrackInfo(track) },
+                                onInfo = {
+                                    viewModel.closeTrackMenu()
+                                    viewModel.showTrackInfo(track, returnToMenu = true)
+                                },
                                 onOpenAlbum = { viewModel.openAlbumForTrack(track) },
                                 onOpenArtist = { artist -> viewModel.openArtistForTrack(track, artist) },
                                 onPlayOriginal = { viewModel.playTrackOriginal(track) },
                                 onPlayWaveFromTrack = { viewModel.playWaveFromTrack(track.id, track.title, track.cover) },
                                 onOpenReplacements = {
                                     viewModel.closeTrackMenu()
-                                    viewModel.openReplacements(track)
+                                    viewModel.openReplacements(track, returnToMenu = true)
                                 },
                                 onSaveCover = { viewModel.saveCoverToGallery(track) },
+                                onlineSpoofInfo = viewModel.onlineSpoofInfo(track.id),
+                                onShowOnlineSpoofInfo = {
+                                    viewModel.closeTrackMenu()
+                                    viewModel.showOnlineSpoofInfo(track, returnToMenu = true)
+                                },
+                                canReportCensor = viewModel.canReportCensor(track),
+                                onReportCensor = {
+                                    viewModel.closeTrackMenu()
+                                    viewModel.reportCensorTrack(track)
+                                },
                                 isSpoofDisabled = viewModel.isSpoofDisabled(track.id),
                                 onToggleSpoofDisabled = {
                                     viewModel.closeTrackMenu()
@@ -718,8 +792,8 @@ fun AppRoot(viewModel: PlayerViewModel) {
                     val pickerShown = if (showPicker) playlistPickerState else lastPickerState
                     AnimatedVisibility(
                         visible = showPicker,
-                        enter = fadeIn(animationSpec = tween(durationMillis = 180)),
-                        exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+                        enter = fadeIn(animationSpec = tween(durationMillis = if (reduceMotion) 0 else 180)),
+                        exit = fadeOut(animationSpec = tween(durationMillis = if (reduceMotion) 0 else 220)),
                     ) {
                         pickerShown?.let { state ->
                             PlaylistPickerOverlay(
@@ -739,8 +813,27 @@ fun AppRoot(viewModel: PlayerViewModel) {
                                 onDismiss = viewModel::dismissTrackInfo,
                                 onOpenAlbum = { viewModel.openAlbumForTrack(track) },
                                 onOpenArtist = { artist -> viewModel.openArtistForTrack(track, artist) },
+                                onBack = if (infoFromMenu != null) {
+                                    viewModel::backFromTrackInfo
+                                } else {
+                                    null
+                                },
                             )
                         }
+                    }
+
+                    // Диалог «Информация об онлайн-подмене» в стиле контекстных меню.
+                    onlineSpoofDialog?.let { (track, info) ->
+                        OnlineSpoofInfoOverlay(
+                            track = track,
+                            info = info,
+                            onDismiss = { viewModel.dismissOnlineSpoofInfo() },
+                            onBack = if (onlineSpoofFromMenu != null) {
+                                viewModel::backFromOnlineSpoofInfo
+                            } else {
+                                null
+                            },
+                        )
                     }
 
                     val focusedEntry = replacementEntries.firstOrNull {
@@ -753,7 +846,14 @@ fun AppRoot(viewModel: PlayerViewModel) {
                             entries = replacementEntries,
                             bottomPadding = menuBottomPadding,
                             onDismiss = { viewModel.closeReplacements() },
-                            onSelect = { viewModel.openReplacements(it) },
+                            onBack = if (replacementsFromMenu != null) {
+                                viewModel::backFromReplacements
+                            } else {
+                                null
+                            },
+                            onSelect = {
+                                viewModel.openReplacements(it, returnToMenu = replacementsFromMenu != null)
+                            },
                             onReplaceAudio = { track ->
                                 viewModel.closeReplacements()
                                 replaceTrackId = track.id
@@ -821,7 +921,146 @@ fun AppRoot(viewModel: PlayerViewModel) {
                             },
                         )
                     }
+
+                    // Полноэкранный просмотр картинки поверх всего; фон под ним
+                    // размывается тем же механизмом, что и под меню.
+                    imagePreview?.let { (url, title) ->
+                        FullScreenImageOverlay(
+                            imageUrl = url,
+                            title = title,
+                            visible = imagePreviewVisible,
+                            onDismiss = { imagePreviewVisible = false },
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+/** «Информация об онлайн-подмене» в стиле контекстных меню (стеклянная панель). */
+@Composable
+private fun OnlineSpoofInfoOverlay(
+    track: Track,
+    info: com.ymusicfree.spoof.FckCensorEngine.OnlineSpoofInfo,
+    onDismiss: () -> Unit,
+    onBack: (() -> Unit)? = null,
+) {
+    OverlayScrim(onDismiss = onDismiss) {
+        AppMenuPanel(
+            onDismiss = onDismiss,
+            maxHeight = 600.dp,
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 2.dp, bottom = 10.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 8.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (onBack != null) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Назад в меню",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                } else {
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "Закрыть",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Информация об онлайн-подмене",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = track.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                        maxLines = 1,
+                    )
+                }
+            }
+            Text(
+                text = track.artistNames,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
+            )
+            MenuDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+            ) {
+                info.audioUrl?.let { url ->
+                    Text(
+                        text = "Аудио-подмена",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = url.take(100),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                        maxLines = 2,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                info.title?.let { title ->
+                    Text(
+                        text = "Заголовок: $title",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                info.artists?.let { artists ->
+                    Text(
+                        text = "Исполнители: $artists",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                info.coverUri?.let { cover ->
+                    Text(
+                        text = "Обложка: $cover",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                if (info.markedUnavailable) {
+                    Text(
+                        text = "Трек отмечен как недоступный в Яндекс Музыке.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                info.error?.let { error ->
+                    Text(
+                        text = "Ошибка: $error",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                Text(
+                    text = "Источник: удалённые списки FckCensor (${if (info.listLoaded) "загружены" else "не загружены"})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+                )
             }
         }
     }

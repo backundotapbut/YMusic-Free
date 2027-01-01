@@ -37,7 +37,7 @@ import com.ymusicfree.MainActivity
  * метаданными, перемоткой и кнопками управления.
  */
 @UnstableApi
-class PlayerHolder(context: Context) {
+class PlayerHolder(context: Context, val audioCache: AudioCache) {
 
     private val appContext = context.applicationContext
 
@@ -47,7 +47,9 @@ class PlayerHolder(context: Context) {
     val player: ExoPlayer = ExoPlayer.Builder(context)
         .setMediaSourceFactory(
             DefaultMediaSourceFactory(
-                DefaultDataSource.Factory(context),
+                // Аудио читается через дисковый кэш: проигранное и предзагруженное
+                // остаётся в SimpleCache, а не держится в памяти.
+                audioCache.dataSourceFactory,
                 // ADTS/AAC по умолчанию считается неперематываемым: ExoPlayer
                 // создаёт SeekMap.Unseekable, и seekTo сбрасывает на 00:00.
                 // Constant-bitrate seeking делает такие файлы перематываемыми.

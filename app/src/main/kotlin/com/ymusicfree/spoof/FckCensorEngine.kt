@@ -359,7 +359,36 @@ class FckCensorEngine(
                 )
             }
         }
-        return ParsedRemoteList(audio, tracks, albums, artists, insertions)
+        // У удалённых исполнителей (например, FACE в FkCensorData) в разделе
+        // `artists` бывает только `__fckCensor.popular`, без имени и обложки.
+        // Восстанавливаем имя/обложку по трекам и альбомам, где они указаны,
+        // и добавляем исполнителей, которых нет в `artists`, но они есть в треках.
+        val enrichedArtists = LinkedHashMap<String, RemoteArtistSpoof>()
+        enrichedArtists.putAll(artists)
+        fun rememberArtist(id: Long, name: String?, coverUri: String?) {
+            val key = id.toString()
+            val current = enrichedArtists[key]
+            val cleanName = name?.takeIf { it.isNotBlank() }
+            val cleanCover = coverUri?.takeIf { it.isNotBlank() }
+            enrichedArtists[key] = when {
+                current == null -> RemoteArtistSpoof(name = cleanName, coverUri = cleanCover)
+                else -> RemoteArtistSpoof(
+                    name = current.name?.takeIf { it.isNotBlank() } ?: cleanName,
+                    coverUri = current.coverUri?.takeIf { it.isNotBlank() } ?: cleanCover,
+                )
+            }
+        }
+        for ((_, album) in albums) {
+            album.artists?.forEach { a ->
+                if (a.id > 0L || a.name.isNotBlank()) rememberArtist(a.id, a.name, album.coverUri)
+            }
+        }
+        for ((_, track) in tracks) {
+            track.artists?.forEach { a ->
+                if (a.id > 0L || a.name.isNotBlank()) rememberArtist(a.id, a.name, track.coverUri)
+            }
+        }
+        return ParsedRemoteList(audio, tracks, albums, enrichedArtists, insertions)
     }
 
     private fun setDuration(
@@ -567,6 +596,135 @@ class FckCensorEngine(
             remote?.let { return AudioReplacement.Url(it, remote = true) }
         }
         return AudioReplacement.None
+    }
+
+    // ── Информация об онлайн-подмене (меню трека) ──────────────────────
+
+    /** Сводка об онлайн-подмене трека из удалённых списков (для пункта меню «Информация об онлайн-подмене»). */
+    data class OnlineSpoofInfo(
+        /** Загружен ли удалённый список (сеть или кэш). */
+        val listLoaded: Boolean,
+        /** Включены ли удалённые подмены и обход цензуры. */
+        val enabled: Boolean,
+        /** Есть ли онлайн-аудио-подмена (URL). */
+        val hasAudio: Boolean,
+        val audioUrl: String?,
+        /** Название/исполнители/обложка из онлайн-метаданных. */
+        val title: String?,
+        val artists: String?,
+        val coverUri: String?,
+        /** Яндекс помечает трек как недоступный/удалённый, а подмена возвращает его. */
+        val markedUnavailable: Boolean,
+        val error: String?,
+        val durationMs: Long?,
+        /** У локальной записи приоритет удалённой подмены. */
+        val remoteFirst: Boolean,
+    ) {
+        /** Есть ли вообще какая-либо онлайн-подмена для трека. */
+        val hasAny: Boolean
+            get() = hasAudio || !title.isNullOrBlank() || !artists.isNullOrBlank() ||
+                !coverUri.isNullOrBlank() || markedUnavailable || !error.isNullOrBlank()
+    }
+
+    fun onlineSpoofInfo(trackId: String): OnlineSpoofInfo {
+        val id = trackId.toString()
+        val audio = remoteAudio[id]
+        val spoof = remoteTracks[id]
+        val enabled = remoteEnabled && bypassEnabled
+        return OnlineSpoofInfo(
+            listLoaded = remoteLoadedState,
+            enabled = enabled,
+            hasAudio = audio != null && enabled,
+            audioUrl = audio?.url?.takeIf { enabled },
+            title = spoof?.title,
+            artists = spoof?.artists?.mapNotNull { it.name?.takeIf(String::isNotBlank) }
+                ?.takeIf { it.isNotEmpty() }?.joinToString(", "),
+            coverUri = spoof?.coverUri,
+            markedUnavailable = spoof?.available == false,
+            error = spoof?.error,
+            durationMs = audio?.durationMs ?: spoof?.durationMs,
+            remoteFirst = remotePriority(id),
+        )
+    }
+
+    // ── Поиск удалённых сущностей (для поиска Яндекс Музыки) ────────────
+
+    /** Нормализация текста как в F_ckCensor: нижний регистр, ё→е, всё кроме букв/цифр — пробел. */
+    private fun normSearchText(value: String?): String =
+        value.orEmpty().lowercase().replace('ё', 'е')
+            .replace(Regex("[^0-9a-zа-я]+"), " ")
+            .trim()
+
+    /**
+     * Ищет среди удалённых/недоступных треков, альбомов и исполнителей из
+     * удалённого списка (и локальных подмен) по названию/исполнителю.
+     * Возвращает результаты, которых уже нет в каталоге Яндекса.
+     */
+    fun searchRemoved(query: String, limit: Int = 20): RemovedSearchResult {
+        val q = normSearchText(query)
+        if (q.isEmpty()) return RemovedSearchResult()
+        val tokens = q.split(' ').filter { it.isNotBlank() }
+
+        fun matches(vararg parts: String?): Boolean {
+            val hay = normSearchText(parts.joinToString(" "))
+            return tokens.all { hay.contains(it) }
+        }
+
+        val tracks = ArrayList<Track>()
+        for ((id, spoof) in remoteTracks) {
+            if (tracks.size >= limit) break
+            // В поиск попадают только удалённые/недоступные треки (с подменой или без).
+            val deleted = spoof.available == false || !spoof.error.isNullOrBlank()
+            if (!deleted && id !in remoteAudio) continue
+            if (!deleted && localTrackSpoof(id) == null) continue
+            val names = spoof.artists?.mapNotNull { it.name } ?: emptyList()
+            if (!matches(spoof.title, names.joinToString(" "), id)) continue
+            tracks += Track(
+                id = id,
+                title = spoof.title ?: localTrackSpoof(id)?.title ?: "Трек $id",
+                artists = spoof.artists ?: localTrackSpoof(id)?.artists ?: emptyList(),
+                coverUri = spoof.coverUri ?: localTrackSpoof(id)?.coverUri,
+                durationMs = spoof.durationMs ?: remoteAudio[id]?.durationMs ?: 0L,
+                available = true,
+                error = spoof.error,
+            )
+        }
+
+        val albums = ArrayList<Album>()
+        for ((id, spoof) in remoteAlbums) {
+            if (albums.size >= limit) break
+            val albumId = id.toLongOrNull() ?: continue
+            val albumArtistNames = spoof.artists?.joinToString(" ") { it.name }.orEmpty()
+            if (!matches(spoof.title, albumArtistNames, id)) continue
+            albums += Album(
+                id = albumId,
+                title = spoof.title ?: "Альбом $id",
+                coverUri = spoof.coverUri,
+                artists = spoof.artists ?: emptyList(),
+            )
+        }
+
+        val artists = ArrayList<Artist>()
+        for ((id, spoof) in remoteArtists) {
+            if (artists.size >= limit) break
+            val artistId = id.toLongOrNull() ?: continue
+            val name = spoof.name?.takeIf { it.isNotBlank() } ?: continue
+            if (!matches(name, id)) continue
+            artists += Artist(
+                id = artistId,
+                name = name,
+                cover = spoof.coverUri?.let { com.ymusicfree.data.model.Cover(it) },
+            )
+        }
+        return RemovedSearchResult(tracks, albums, artists)
+    }
+
+    data class RemovedSearchResult(
+        val tracks: List<Track> = emptyList(),
+        val albums: List<Album> = emptyList(),
+        val artists: List<Artist> = emptyList(),
+    ) {
+        val isEmpty: Boolean get() = tracks.isEmpty() && albums.isEmpty() && artists.isEmpty()
     }
 
     // ── Подмена метаданных ──────────────────────────────────────────────

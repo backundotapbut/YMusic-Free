@@ -94,26 +94,31 @@ fun AudioWave(
     energy: Float = track?.energy ?: 0.5f,
 ) {
     val palette = if (playing) colors.ifEmpty { PausedWaveColors } else PausedWaveColors
-    val transition = rememberInfiniteTransition(label = "wave-phase")
-    // Значение фазы читается только в фазе отрисовки и в кадровом цикле —
-    // это избавляет волну от перекомпоновки на каждом кадре.
-    val phaseState = transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = if (reduceMotion) 14000 else 4200,
-                easing = LinearEasing,
+    // При «Снижении движения» фаза заморожена: волна статична.
+    val phaseState: androidx.compose.runtime.State<Float> = if (reduceMotion) {
+        remember { androidx.compose.runtime.mutableStateOf(0f) }
+    } else {
+        val transition = rememberInfiniteTransition(label = "wave-phase")
+        // Значение фазы читается только в фазе отрисовки и в кадровом цикле —
+        // это избавляет волну от перекомпоновки на каждом кадре.
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = 4200,
+                    easing = LinearEasing,
+                ),
+                repeatMode = RepeatMode.Restart,
             ),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "phase",
-    )
+            label = "phase",
+        )
+    }
     // Мгновенный импульс для «жил» (high): быстро загорается и медленно угасает.
     val sparkState = animateFloatAsState(
         targetValue = if (playing && level > 0.15f) 1f else 0f,
         animationSpec = tween(
-            durationMillis = 220,
+            durationMillis = if (reduceMotion) 0 else 220,
             delayMillis = 0,
             easing = LinearEasing,
         ),

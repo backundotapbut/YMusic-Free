@@ -105,6 +105,7 @@ data class PlaylistTrackItem(
 data class PlaylistDetail(
     val kind: Long = 0,
     val uid: Long = 0,
+    val playlistUuid: String? = null,
     val title: String = "",
     val description: String? = null,
     val trackCount: Int = 0,
@@ -818,6 +819,95 @@ class YandexApi(
         Log.d(TAG, "playlists(uid=$uid) got ${list.size} playlists")
         return list
     }
+
+    /**
+     * Лайкнутые чужие плейлисты (в т.ч. самой Яндекс Музыки) из коллекции:
+     * GET /landing-blocks/collection/playlists-liked-and-playlists-created.
+     * Возвращает элементы вкладки `liked_playlist_tab` («Вам понравилось»).
+     */
+    suspend fun likedPlaylists(count: Int = 8): List<Playlist> {
+        val root = get(
+            "/landing-blocks/collection/playlists-liked-and-playlists-created",
+            params = mapOf("count" to count.toString()),
+        ) ?: return emptyList()
+        val tabs = root.optJSONArray("tabs") ?: return emptyList()
+        val result = ArrayList<Playlist>()
+        for (i in 0 until tabs.length()) {
+            val tab = tabs.optJSONObject(i) ?: continue
+            if (tab.optString("type") != "liked_playlist_tab") continue
+            val items = tab.optJSONArray("items") ?: continue
+            for (j in 0 until items.length()) {
+                val item = items.optJSONObject(j) ?: continue
+                val data = item.optJSONObject("data") ?: item
+                val pl = data.optJSONObject("playlist") ?: continue
+                val uid = pl.optLong("uid", 0L)
+                val kind = pl.optLong("kind", 0L)
+                if (uid == 0L || kind == 0L) continue
+                val coverUri = pl.optJSONObject("cover")?.optString("uri")?.takeIf { it.isNotBlank() }
+                result += Playlist(
+                    kind = kind,
+                    uid = uid,
+                    title = pl.optString("title").ifBlank { "Плейлист" },
+                    trackCount = data.optInt("trackCount", pl.optInt("trackCount", 0)),
+                    cover = coverUri?.let { Cover(it) },
+                    likesCount = data.optInt("likesCount", 0),
+                    likedByMe = true,
+                )
+            }
+        }
+        return result
+    }
+
+    /** Лайкнуть чужой плейлист: POST /users/{me}/likes/playlists/add?owner-uid=&kind=. */
+    suspend fun likePlaylist(meUid: Long, ownerUid: Long, kind: Long): Boolean {
+        val response = post(
+            "/users/$meUid/likes/playlists/add",
+            params = mapOf("owner-uid" to ownerUid.toString(), "kind" to kind.toString()),
+            noBody = true,
+        )
+        return response != null && !response.contains("error")
+    }
+
+    /** Убрать лайк с чужого плейлиста: POST /users/{me}/likes/playlists/{owner}-{kind}/remove. */
+    suspend fun unlikePlaylist(meUid: Long, ownerUid: Long, kind: Long): Boolean {
+        val response = post(
+            "/users/$meUid/likes/playlists/$ownerUid-$kind/remove",
+            noBody = true,
+        )
+        return response != null && !response.contains("error")
+    }
+
+    /** Комнаты «Волны на двоих»: GET /wave/rooms. */
+    suspend fun waveRooms(): List<WaveRoom> {
+        val root = get("/wave/rooms") ?: return emptyList()
+        val array = if (root.has("value")) JSONArray(root.optString("value")) else null
+        val list = array ?: return emptyList()
+        val result = ArrayList<WaveRoom>()
+        for (i in 0 until list.length()) {
+            val obj = list.optJSONObject(i) ?: continue
+            val wave = obj.optJSONObject("wave") ?: continue
+            val seedsArr = wave.optJSONArray("seeds") ?: continue
+            val seeds = (0 until seedsArr.length()).mapNotNull { k ->
+                seedsArr.optString(k).takeIf { it.isNotBlank() }
+            }
+            result += WaveRoom(
+                id = obj.optString("id"),
+                name = obj.optString("name"),
+                description = wave.optString("description"),
+                type = wave.optString("type"),
+                seeds = seeds,
+            )
+        }
+        return result
+    }
+
+    data class WaveRoom(
+        val id: String = "",
+        val name: String = "",
+        val description: String = "",
+        val type: String = "",
+        val seeds: List<String> = emptyList(),
+    )
 
     suspend fun playlist(uid: Long, kind: Long): PlaylistDetail? {
         Log.d(TAG, "playlist(uid=$uid, kind=$kind) start")
@@ -2159,8 +2249,13 @@ class YandexApi(
     // ── Коллекция (landing) ────────────────────────────────────────────
 
     /** Вкладки и блоки страницы коллекции (/landing/skeleton/main). */
-    suspend fun landingMain(): List<LandingTab> {
-        val result = get("/landing/skeleton/main", params = mapOf("showWizard" to "false")) ?: return emptyList()
+    suspend fun landingMain(): List<LandingTab> = landingTabs("/landing/skeleton/main")
+
+    /** Вкладки и блоки страницы поиска (/landing/skeleton/Search): «Популярное» и «История». */
+    suspend fun landingSearch(): List<LandingTab> = landingTabs("/landing/skeleton/Search")
+
+    private suspend fun landingTabs(path: String): List<LandingTab> {
+        val result = get(path, params = mapOf("showWizard" to "false")) ?: return emptyList()
         val tabs = result.optJSONArray("blocks").objectList()
             .firstOrNull { it.optString("type") == "TABS" }
             ?.optJSONObject("data")
@@ -2181,6 +2276,16 @@ class YandexApi(
             }
             LandingTab(id = id, title = tab.optString("title"), blocks = blocks)
         }
+    }
+
+    /** История поиска (/landing-blocks/history): последние прослушанные/найденные треки. */
+    suspend fun landingHistory(): List<Track> {
+        val payload = get("/landing-blocks/history") ?: return emptyList()
+        return payload.optJSONArray("items").objectList().mapNotNull { item ->
+            val data = item.optJSONObject("data") ?: return@mapNotNull null
+            val obj = data.optJSONObject("track") ?: data
+            decode(obj, Track.serializer()) ?: lenientTrack(obj)
+        }.distinctBy { it.id }
     }
 
     /** Загружает поддерживаемые блоки коллекции (не более 6 запросов одновременно). */
@@ -2317,7 +2422,10 @@ class YandexApi(
                 )
             }
             "CHART_TRACKS" -> {
-                val tracks = parseLandingTracks(payload.optJSONArray("tracks"))
+                // У чарта треки лежат внутри объекта chart, а не в корне ответа.
+                val chartTracks = payload.optJSONArray("tracks")
+                    ?: payload.optJSONObject("chart")?.optJSONArray("tracks")
+                val tracks = parseLandingTracks(chartTracks)
                 if (tracks.isEmpty()) null else LandingSection(
                     id = ref.id,
                     type = ref.type,
