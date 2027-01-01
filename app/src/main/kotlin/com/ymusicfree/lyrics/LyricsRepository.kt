@@ -265,6 +265,7 @@ fun lyricsSourceLabel(source: String): String = when (source.lowercase()) {
     "lrclib" -> "LRCLIB"
     "genius" -> "Genius"
     "musixmatch" -> "Musixmatch"
+    "zvonko" -> "Zvonko Digital"
     else -> source.replaceFirstChar { it.uppercase() }
 }
 
@@ -294,22 +295,35 @@ class LyricsRepository(
         preferredSource: String = "auto",
     ): Result {
         val order = when (preferredSource) {
-            "yandex" -> listOf("yandex", "lrclib", "genius")
-            "musixmatch" -> listOf("musixmatch", "lrclib", "yandex", "genius")
-            "lrclib" -> listOf("lrclib", "musixmatch", "yandex", "genius")
-            "genius" -> listOf("genius", "lrclib", "musixmatch", "yandex")
-            else -> listOf("lrclib", "musixmatch", "yandex", "genius")
+            "yandex" -> listOf("yandex", "lrclib", "musixmatch", "genius")
+            "musixmatch" -> listOf("musixmatch", "lrclib", "zvonko", "yandex", "genius")
+            "zvonko" -> listOf("zvonko", "lrclib", "musixmatch", "yandex", "genius")
+            "lrclib" -> listOf("lrclib", "musixmatch", "zvonko", "yandex", "genius")
+            "genius" -> listOf("genius", "lrclib", "musixmatch", "zvonko", "yandex")
+            else -> listOf("lrclib", "musixmatch", "zvonko", "yandex", "genius")
         }
         var plainFallback: Lyrics? = null
         var syncedFallback: Lyrics? = null
-        // Один и тот же источник не запрашиваем дважды (musixmatch и yandex — это
-        // один эндпоинт Яндекса, просто с разным фильтром по правообладателю).
+        // Яндекс отдаёт текст один раз вместе с правообладателем (major):
+        // Musixmatch, Zvonko Digital или сам Яндекс. Поэтому запрос к Яндексу
+        // делаем один раз, а источники musixmatch/zvonko/yandex — это фильтры
+        // по полю major одного и того же ответа.
+        var yandexFetched = false
+        var yandexValue: Lyrics? = null
+        suspend fun yandexOnce(): Lyrics? {
+            if (!yandexFetched) {
+                yandexFetched = true
+                yandexValue = fromYandex(track)
+            }
+            return yandexValue
+        }
         val loaded = HashMap<String, Lyrics?>()
         suspend fun load(source: String): Lyrics? {
             if (loaded.containsKey(source)) return loaded[source]
             val value = when (source) {
-                "yandex" -> fromYandex(track, onlyMusixmatch = false)
-                "musixmatch" -> fromYandex(track, onlyMusixmatch = true)
+                "yandex" -> yandexOnce()
+                "musixmatch" -> yandexOnce()?.takeIf { it.source == "musixmatch" }
+                "zvonko" -> yandexOnce()?.takeIf { it.source == "zvonko" }
                 "lrclib" -> fromLrclib(track)
                 "genius" -> fromGenius(track)
                 else -> null
@@ -343,14 +357,13 @@ class LyricsRepository(
 
     /**
      * Текст из Яндекс.Музыки. Яндекс отдаёт LRC вместе с правообладателем (`major`):
-     * для треков, размеченных Musixmatch, источником показываем «Musixmatch»,
-     * остальные — «Яндекс Музыка». При [onlyMusixmatch] берём только такие треки.
+     * Musixmatch, Zvonko Digital или Яндекс Музыка. По нему и выставляем источник
+     * (как это делает мод PulseSync при выборе текста).
      */
-    private suspend fun fromYandex(track: Track, onlyMusixmatch: Boolean): Lyrics? =
+    private suspend fun fromYandex(track: Track): Lyrics? =
         withContext(Dispatchers.IO) {
             val info = runCatching { api.lyricsInfo(track.id) }.getOrNull() ?: return@withContext null
-            val source = if (info.isMusixmatch) "musixmatch" else "yandex"
-            if (onlyMusixmatch && source != "musixmatch") return@withContext null
+            val source = yandexSourceForMajor(info.major)
             if (info.downloadUrl.isBlank()) return@withContext null
             // Ссылка уже подписана; скачиваем текст.
             val raw = runCatching { api.lyricsText(info.downloadUrl) }.getOrNull() ?: return@withContext null
@@ -358,6 +371,14 @@ class LyricsRepository(
             // Яндекс отдаёт LRC при format=LRC; если меток нет — обычный текст.
             Lyrics.parseLrc(text, track.id, source = source)
         }
+
+    /** Источник по правообладателю текста из поля `major` ответа Яндекса. */
+    private fun yandexSourceForMajor(major: String?): String = when {
+        major.isNullOrBlank() -> "yandex"
+        major.contains("musixmatch", ignoreCase = true) -> "musixmatch"
+        major.contains("zvonko", ignoreCase = true) -> "zvonko"
+        else -> "yandex"
+    }
 
     /** Иногда сервер отдаёт строку "null" или пустые обёртки — это не текст песни. */
     private fun String.sanitized(): String? {

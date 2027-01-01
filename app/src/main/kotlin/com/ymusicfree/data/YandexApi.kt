@@ -2196,11 +2196,19 @@ class YandexApi(
     // ── Тексты песен ──────────────────────────────────────────────────
 
     suspend fun lyricsInfo(trackId: String): LyricsInfo? {
-        val sign = SignRequest.forTrack(trackId, System.currentTimeMillis() / 1000)
-        val result = get(
-            "/tracks/$trackId/lyrics",
-            mapOf("format" to "LRC", "timeStamp" to sign.timestamp.toString(), "sign" to sign.value),
-        ) ?: return null
+        // Подпись зависит от платформы клиента; неверный ключ сервер отклоняет
+        // с HTTP 400. Пробуем актуальные ключи по очереди с одной меткой времени.
+        val timestamp = System.currentTimeMillis() / 1000
+        var result: JSONObject? = null
+        for (key in SignRequest.KEYS) {
+            val sign = SignRequest.forTrack(trackId, timestamp, key)
+            result = get(
+                "/tracks/$trackId/lyrics",
+                mapOf("format" to "LRC", "timeStamp" to sign.timestamp.toString(), "sign" to sign.value),
+            )
+            if (result != null) break
+        }
+        if (result == null) return null
         // Яндекс отдаёт camelCase (downloadUrl, lyricId); на всякий случай
         // поддерживаем и snake_case, чтобы текст не терялся из-за формата.
         val downloadUrl = result.optString("downloadUrl").ifBlank { result.optString("download_url") }

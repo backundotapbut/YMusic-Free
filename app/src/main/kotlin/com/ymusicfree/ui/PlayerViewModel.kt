@@ -2585,9 +2585,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     .getOrNull()
             }
             val familiarInfoDeferred = async { runCatching { container.api.artistFamiliarInfo(id) }.getOrNull() }
+            // Запасной вариант для удалённых исполнителей: Яндекс не отдаёт их
+            // треки и альбомы, но они есть в базе FckCensor.
+            val removedDeferred = async {
+                runCatching { container.censor.loadRemote() }
+                runCatching { container.censor.removedArtistData(id) }.getOrNull()
+            }
             val page = pageDeferred.await()
             val firstSlice = tracksDeferred.await()
             val familiarInfo = familiarInfoDeferred.await()
+            val removed = removedDeferred.await()
             // Похожие исполнители: из brief-info, а если там пусто — отдельным блоком.
             val similar = page?.similarArtists.orEmpty().filter { it.id != id }.ifEmpty {
                 runCatching { container.api.similarArtists(id) }.getOrDefault(emptyList()).filter { it.id != id }
@@ -2601,24 +2608,33 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             // Пока грузили, пользователь мог уйти на другого исполнителя/альбом.
             val currentRoute = _detail.value.route as? DetailRoute.Artist
             if (currentRoute?.id != id) return@launch
-            val artist = page?.artist ?: Artist(id = id, name = name)
+            val artist = page?.artist ?: removed?.artist ?: Artist(id = id, name = name)
             // Первая страница треков артиста; если она не пришла — популярные
-            // из brief-info (без дальнейшей догрузки).
+            // из brief-info (без дальнейшей догрузки). Для удалённого артиста,
+            // у которого Яндекс не отдал треки, берём треки и альбомы из FckCensor.
             val slice = firstSlice?.takeIf { it.tracks.isNotEmpty() }
-            val tracks = slice?.tracks ?: page?.popularTracks.orEmpty()
-            val total = slice?.total?.takeIf { it > 0 } ?: tracks.size
+            val apiTracks = slice?.tracks ?: page?.popularTracks.orEmpty()
+            val tracks = apiTracks.ifEmpty { removed?.tracks.orEmpty() }
+            val total = if (apiTracks.isNotEmpty()) {
+                slice?.total?.takeIf { it > 0 } ?: tracks.size
+            } else {
+                tracks.size
+            }
+            val albums = (page?.albums.orEmpty() + removed?.albums.orEmpty()).distinctBy { it.id }
             val familiarTracks = spoofedAll(familiar?.tracks.orEmpty())
             _detail.value = DetailState(
                 route = DetailRoute.Artist(id, name),
                 title = artist.name.ifBlank { name },
                 subtitle = artistSubtitle(total),
-                coverUri = artist.coverUri ?: tracks.firstOrNull()?.cover,
+                coverUri = artist.coverUri
+                    ?: removed?.artist?.coverUri
+                    ?: tracks.firstOrNull()?.cover,
                 tracks = spoofedAll(tracks),
                 loading = false,
                 error = if (tracks.isEmpty()) "Не удалось загрузить треки исполнителя" else null,
                 artist = artist,
                 stats = page?.stats,
-                albums = page?.albums.orEmpty(),
+                albums = albums,
                 similarArtists = similar,
                 familiarTracks = familiarTracks,
                 familiarAlbums = familiar?.collectionAlbums.orEmpty(),
@@ -2676,16 +2692,35 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         )
         viewModelScope.launch {
             val result = kotlin.runCatching { container.api.albumWithTracks(id) }.getOrNull()
+            // Удалённый альбом Яндекс не отдаёт — восстанавливаем его из базы FckCensor.
+            val removed = if (result == null || result.tracks.isEmpty()) {
+                runCatching { container.censor.loadRemote() }
+                runCatching { container.censor.removedAlbumData(id) }.getOrNull()
+            } else {
+                null
+            }
+            val tracks = result?.tracks?.takeIf { it.isNotEmpty() } ?: removed?.tracks.orEmpty()
+            val album = result?.album?.let { fromApi ->
+                if (fromApi.cover == null && removed != null) {
+                    fromApi.copy(
+                        coverUri = removed.album.coverUri,
+                        artists = fromApi.artists.ifEmpty { removed.album.artists },
+                        year = fromApi.year ?: removed.album.year,
+                    )
+                } else {
+                    fromApi
+                }
+            } ?: removed?.album
             _detail.value = DetailState(
                 route = DetailRoute.Album(id, title),
-                title = result?.album?.title?.ifBlank { title } ?: title,
-                subtitle = result?.album?.artistNames?.ifBlank { result.album.year?.toString() ?: "Альбом" }
+                title = album?.title?.ifBlank { title } ?: title,
+                subtitle = album?.artistNames?.ifBlank { album.year?.toString() ?: "Альбом" }
                     ?: "Альбом",
-                coverUri = result?.album?.cover ?: result?.tracks?.firstOrNull()?.cover,
-                tracks = spoofedAll(result?.tracks ?: emptyList()),
+                coverUri = album?.cover ?: tracks.firstOrNull()?.cover,
+                tracks = spoofedAll(tracks),
                 loading = false,
-                error = if (result == null) "Не удалось загрузить альбом" else null,
-                album = result?.album,
+                error = if (result == null && removed == null) "Не удалось загрузить альбом" else null,
+                album = album,
             )
         }
     }
@@ -3070,6 +3105,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun setLyricsBluetoothDelayMs(millis: Int) = updateSettings {
         it[androidx.datastore.preferences.core.intPreferencesKey("lyrics_bluetooth_delay_ms")] =
             millis.coerceIn(0, 2000)
+    }
+
+    fun setLyricsBlurEnabled(enabled: Boolean) = updateSettings {
+        it[androidx.datastore.preferences.core.booleanPreferencesKey("lyrics_blur_enabled")] = enabled
+    }
+
+    fun setLyricsBlurStrength(percent: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("lyrics_blur_strength")] =
+            percent.coerceIn(50, 200)
+    }
+
+    fun setLyricsBlurCurve(curve: String) = updateSettings {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("lyrics_blur_curve")] =
+            if (curve in setOf("linear", "smooth", "stepped")) curve else "linear"
+    }
+
+    fun setLyricsBlurDepth(depth: Int) = updateSettings {
+        it[androidx.datastore.preferences.core.intPreferencesKey("lyrics_blur_depth")] =
+            depth.coerceIn(1, 6)
     }
 
     fun setWaveMood(value: String) = viewModelScope.launch {

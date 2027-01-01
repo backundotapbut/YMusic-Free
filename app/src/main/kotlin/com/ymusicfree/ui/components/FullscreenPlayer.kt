@@ -7,6 +7,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.Crossfade
@@ -18,6 +19,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -74,6 +76,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -86,6 +89,7 @@ import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
@@ -281,6 +285,10 @@ fun FullscreenPlayer(
                 onSeekTo = { viewModel.seekTo(it + lyricsDelayMs) },
                 showSource = settings.showLyricsSource,
                 scrollResetDelayMs = settings.lyricsScrollResetMs.toLong(),
+                blurEnabled = settings.lyricsBlurEnabled,
+                blurStrength = settings.lyricsBlurStrength,
+                blurCurve = settings.lyricsBlurCurve,
+                blurDepth = settings.lyricsBlurDepth,
                 // Для пословной подсветки позиция нужна чаще, чем тик positionMs.
                 positionProvider = { lyricPositionAt(viewModel.currentPositionNow()) },
             )
@@ -909,6 +917,10 @@ fun LyricsFullScreen(
     onSeekTo: (Long) -> Unit,
     showSource: Boolean = true,
     scrollResetDelayMs: Long = 3000L,
+    blurEnabled: Boolean = true,
+    blurStrength: Int = 100,
+    blurCurve: String = "linear",
+    blurDepth: Int = 3,
     /** Свежая позиция плеера для пословной подсветки (по умолчанию — positionMs). */
     positionProvider: () -> Long = { positionMs },
 ) {
@@ -973,12 +985,23 @@ fun LyricsFullScreen(
                         onSeekTo = onSeekTo,
                         showSource = showSource,
                         scrollResetDelayMs = scrollResetDelayMs,
+                        blurEnabled = blurEnabled,
+                        blurStrength = blurStrength,
+                        blurCurve = blurCurve,
+                        blurDepth = blurDepth,
                         positionProvider = positionProvider,
                     )
                 }
 
                 lyrics != null -> {
-                    PlainLyricsFullScreen(lyrics = lyrics, showSource = showSource)
+                    PlainLyricsFullScreen(
+                        lyrics = lyrics,
+                        showSource = showSource,
+                        blurEnabled = blurEnabled,
+                        blurStrength = blurStrength,
+                        blurCurve = blurCurve,
+                        blurDepth = blurDepth,
+                    )
                 }
 
                 else -> Box(modifier = Modifier.fillMaxSize())
@@ -1019,10 +1042,17 @@ private fun SyncedLyricsFullScreen(
     onSeekTo: (Long) -> Unit,
     showSource: Boolean = true,
     scrollResetDelayMs: Long = 3000L,
+    blurEnabled: Boolean = true,
+    blurStrength: Int = 100,
+    blurCurve: String = "linear",
+    blurDepth: Int = 3,
     positionProvider: () -> Long = { positionMs },
 ) {
     val reduceMotion = LocalReduceMotion.current
     val active = remember(lyrics, positionMs) { lyrics.activeLine(positionMs) }
+    // До начала первой строки считаем текущей первую, после последней — последнюю:
+    // размытие всегда нарастает от «текущей» строки к краям экрана.
+    val blurAnchor = active.coerceIn(0, (lyrics.lines.size - 1).coerceAtLeast(0))
     // Быстрая позиция для пословной подсветки: обновляется 20 раз в секунду,
     // пока открыт текст с пословной синхронизацией. Читается только внутри
     // активной строки, поэтому остальные строки не перерисовываются.
@@ -1126,9 +1156,12 @@ private fun SyncedLyricsFullScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // Интро до первой строки: плавная волна из 4 точек, а за 3 секунды
-            // до старта первой строки — таймер 3-2-1.
+            // до старта первой строки — таймер 3-2-1. Строка интро остаётся
+            // в списке всегда, чтобы при старте текста успеть плавно
+            // раствориться (AnimatedVisibility внутри LyricsIntro), а не
+            // исчезнуть скачком.
             val firstLineMs = lyrics.lines.firstOrNull()?.timeMs
-            if (firstLineMs != null && positionMs < firstLineMs) {
+            if (firstLineMs != null) {
                 item(key = "lyrics_intro") {
                     LyricsIntro(firstLineMs = firstLineMs, positionMs = positionMs)
                 }
@@ -1149,9 +1182,34 @@ private fun SyncedLyricsFullScreen(
                 // fontSize/weight, слова при анимации переносятся по-другому,
                 // а высота строки скачет — переключение выглядит дёргано.
                 // Активную строку выделяем только плавной прозрачностью.
+                // Размытие растёт с расстоянием до текущей строки.
+                val blurTarget = remember(index, blurAnchor, blurEnabled, blurStrength, blurCurve, blurDepth) {
+                    lyricsLineBlur(
+                        distance = kotlin.math.abs(index - blurAnchor),
+                        enabled = blurEnabled,
+                        strengthPercent = blurStrength,
+                        curve = blurCurve,
+                        depth = blurDepth,
+                    )
+                }
+                val blurRadius by animateDpAsState(
+                    targetValue = blurTarget,
+                    animationSpec = tween(
+                        durationMillis = if (reduceMotion) 0 else 350,
+                        easing = FastOutSlowInEasing,
+                    ),
+                    label = "lyricsLineBlur",
+                )
                 val lineModifier = Modifier
                     .fillMaxWidth()
                     .graphicsLayer { this.alpha = alpha }
+                    .then(
+                        if (blurRadius.value > 0.05f) {
+                            Modifier.blur(blurRadius)
+                        } else {
+                            Modifier
+                        },
+                    )
                     // Без серой ряби при нажатии на строку текста.
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -1230,75 +1288,167 @@ private fun SyncedLyricsFullScreen(
 @Composable
 private fun LyricsIntro(firstLineMs: Long, positionMs: Long) {
     val remaining = firstLineMs - positionMs
-    // Первая строка уже началась — интро (точки/таймер) полностью убираем.
-    if (remaining <= 0L) return
+    val introVisible = remaining > 0L
     val showCountdown = remaining in 1L..3000L
-    val seconds = if (showCountdown) ((remaining + 999L) / 1000L).toInt().coerceIn(1, 3) else 0
+    val seconds = if (showCountdown) ((remaining + 999L) / 1000L).toInt().coerceIn(1, 3) else 1
 
     val reduceMotion = LocalReduceMotion.current
-    androidx.compose.animation.Crossfade(
-        targetState = showCountdown,
-        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 300, easing = FastOutSlowInEasing),
-    ) { isCountdown ->
-        if (isCountdown) {
-            Text(
-                text = seconds.toString(),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.95f),
-                fontSize = 48.sp,
-                lineHeight = 56.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-            )
-        } else {
-            val phase = if (reduceMotion) {
-                0f
-            } else {
-                val infinite = rememberInfiniteTransition(label = "lyricsIntroDots")
-                val animated by infinite.animateFloat(
-                    initialValue = 0f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(durationMillis = 1200, easing = LinearEasing),
-                        repeatMode = RepeatMode.Restart,
-                    ),
-                    label = "lyricsIntroPhase",
-                )
-                animated
-            }
-            val dotColor = MaterialTheme.colorScheme.onSurface
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                repeat(4) { index ->
-                    val wave = ((sin(2.0 * PI * (phase - index * 0.14)) + 1.0) / 2.0).toFloat()
-                    val scale = 0.7f + 0.55f * wave
-                    val alpha = 0.3f + 0.7f * wave
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 6.dp)
-                            .size(12.dp)
-                            .graphicsLayer {
-                                scaleX = scale
-                                scaleY = scale
-                                this.alpha = alpha
-                            }
-                            .background(dotColor, CircleShape),
+    // При старте первой строки интро плавно растворяется и схлопывается по
+    // высоте — без резкого исчезновения счётчика/точек и скачка текста.
+    AnimatedVisibility(
+        visible = introVisible,
+        enter = fadeIn(
+            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 320, easing = FastOutSlowInEasing),
+        ),
+        exit = fadeOut(
+            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 420, easing = FastOutSlowInEasing),
+        ) + shrinkVertically(
+            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 420, easing = FastOutSlowInEasing),
+            shrinkTowards = Alignment.Top,
+        ),
+    ) {
+        androidx.compose.animation.Crossfade(
+            targetState = showCountdown,
+            animationSpec = tween(durationMillis = if (reduceMotion) 0 else 320, easing = FastOutSlowInEasing),
+        ) { isCountdown ->
+            if (isCountdown) {
+                // Смена цифр 3 → 2 → 1 тоже плавная: старая цифра
+                // растворяется, новая проявляется с лёгким масштабированием.
+                androidx.compose.animation.AnimatedContent(
+                    targetState = seconds,
+                    transitionSpec = {
+                        if (reduceMotion) {
+                            fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                        } else {
+                            (
+                                fadeIn(tween(durationMillis = 280, easing = FastOutSlowInEasing)) +
+                                    scaleIn(
+                                        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                                        initialScale = 0.82f,
+                                    )
+                                ) togetherWith (
+                                fadeOut(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                                    scaleOut(
+                                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                        targetScale = 1.12f,
+                                    )
+                                )
+                        }
+                    },
+                    label = "lyricsIntroCountdown",
+                ) { value ->
+                    Text(
+                        text = value.toString(),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.95f),
+                        fontSize = 48.sp,
+                        lineHeight = 56.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
                     )
+                }
+            } else {
+                val phase = if (reduceMotion) {
+                    0f
+                } else {
+                    val infinite = rememberInfiniteTransition(label = "lyricsIntroDots")
+                    val animated by infinite.animateFloat(
+                        initialValue = 0f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 1200, easing = LinearEasing),
+                            repeatMode = RepeatMode.Restart,
+                        ),
+                        label = "lyricsIntroPhase",
+                    )
+                    animated
+                }
+                val dotColor = MaterialTheme.colorScheme.onSurface
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    repeat(4) { index ->
+                        val wave = ((sin(2.0 * PI * (phase - index * 0.14)) + 1.0) / 2.0).toFloat()
+                        val scale = 0.7f + 0.55f * wave
+                        val alpha = 0.3f + 0.7f * wave
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 6.dp)
+                                .size(12.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    this.alpha = alpha
+                                }
+                                .background(dotColor, CircleShape),
+                        )
+                    }
                 }
             }
         }
     }
 }
 
+/**
+ * Радиус размытия строки текста по расстоянию до текущей строки.
+ * [curve]: linear — равномерно, smooth — мягко в начале и сильнее у края,
+ * stepped — ступенями (каждая следующая строка заметно размытее).
+ */
+private fun lyricsLineBlur(
+    distance: Int,
+    enabled: Boolean,
+    strengthPercent: Int,
+    curve: String,
+    depth: Int,
+): androidx.compose.ui.unit.Dp {
+    if (!enabled || distance <= 0) return 0.dp
+    val maxDepth = depth.coerceAtLeast(1)
+    val ratio = (distance.toFloat() / maxDepth).coerceIn(0f, 1f)
+    val factor = when (curve) {
+        "smooth" -> ratio * ratio
+        "stepped" -> when {
+            distance >= maxDepth -> 1f
+            distance * 3 >= maxDepth * 2 -> 0.85f
+            distance * 3 >= maxDepth -> 0.55f
+            else -> 0.25f
+        }
+        else -> ratio
+    }
+    val maxRadius = 6f * (strengthPercent.coerceIn(50, 200) / 100f)
+    return (maxRadius * factor).dp
+}
+
 @Composable
 private fun PlainLyricsFullScreen(
     lyrics: Lyrics,
     showSource: Boolean = true,
+    blurEnabled: Boolean = true,
+    blurStrength: Int = 100,
+    blurCurve: String = "linear",
+    blurDepth: Int = 3,
 ) {
+    val reduceMotion = LocalReduceMotion.current
+    val lines = remember(lyrics.plain) { lyrics.plain.split('\n') }
+    val listState = rememberLazyListState()
+    // Для несинхронизированного текста «текущей» считаем строку в центре экрана:
+    // размытие нарастает от неё вверх и вниз.
+    val centerLine by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val visible = info.visibleItemsInfo
+            if (visible.isEmpty()) {
+                0
+            } else {
+                val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
+                visible.minByOrNull { kotlin.math.abs((it.offset + it.size / 2) - viewportCenter) }
+                    ?.index ?: 0
+            }
+        }
+    }
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = 24.dp,
@@ -1306,23 +1456,54 @@ private fun PlainLyricsFullScreen(
             top = 96.dp,
             bottom = 140.dp,
         ),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        item {
-            Text(
-                text = lyrics.plain,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
-                fontSize = 22.sp,
-                lineHeight = 32.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-                style = LocalTextStyle.current.copy(
-                    shadow = Shadow(
-                        color = Color.Black.copy(alpha = 0.55f),
-                        blurRadius = 12f,
+        itemsIndexed(
+            items = lines,
+            key = { index, line -> "plain_${index}_${line.hashCode()}" },
+        ) { index, line ->
+            if (line.isBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+            } else {
+                val distance = kotlin.math.abs(index - centerLine)
+                val blurTarget = remember(index, centerLine, blurEnabled, blurStrength, blurCurve, blurDepth) {
+                    lyricsLineBlur(
+                        distance = distance,
+                        enabled = blurEnabled,
+                        strengthPercent = blurStrength,
+                        curve = blurCurve,
+                        depth = blurDepth,
+                    )
+                }
+                val blurRadius by animateDpAsState(
+                    targetValue = blurTarget,
+                    animationSpec = tween(
+                        durationMillis = if (reduceMotion) 0 else 250,
+                        easing = FastOutSlowInEasing,
                     ),
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
+                    label = "plainLyricsBlur",
+                )
+                val alpha = if (distance <= 1) 0.9f else 0.6f
+                Text(
+                    text = line,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+                    fontSize = 22.sp,
+                    lineHeight = 32.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    style = LocalTextStyle.current.copy(
+                        shadow = Shadow(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            blurRadius = 12f,
+                        ),
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (blurRadius.value > 0.05f) Modifier.blur(blurRadius) else Modifier,
+                        ),
+                )
+            }
         }
         if (showSource) {
             item(key = "lyrics_source") {

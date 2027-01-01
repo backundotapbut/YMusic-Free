@@ -1,4 +1,4 @@
-package com.ymusicfree.ui.screens
+﻿package com.ymusicfree.ui.screens
 
 import com.ymusicfree.ui.theme.LocalReduceMotion
 import android.content.Intent
@@ -73,6 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -90,6 +91,7 @@ import com.ymusicfree.ui.WizardState
 import com.ymusicfree.ui.YandexSettingsState
 import com.ymusicfree.ui.components.CoverArt
 import com.ymusicfree.ui.components.LocalBottomBarInset
+import com.ymusicfree.ui.components.rememberBluetoothAudioActive
 import com.ymusicfree.ui.components.glassSurface
 import com.ymusicfree.ui.theme.TextSecondary
 import kotlin.math.roundToInt
@@ -875,6 +877,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                     "auto" to "Авто",
                     "lrclib" to "LRCLIB",
                     "musixmatch" to "Musixmatch",
+                    "zvonko" to "Zvonko Digital",
                     "yandex" to "Яндекс",
                     "genius" to "Genius",
                 ),
@@ -883,10 +886,12 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
             )
             Text(
                 "LRCLIB отдаёт пословно-синхронизированный текст (подсветка слов по мере пения), " +
-                    "если он есть; Musixmatch приходит через Яндекс.Музыку.",
+                    "если он есть; Musixmatch и Zvonko Digital приходят через Яндекс.Музыку " +
+                    "(по правообладателю текста).",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )
+
             SwitchRow(
                 title = "Текст в проигрывателе",
                 subtitle = "Показывать несколько строчек текста под названием трека в полноэкранном плеере (вне режима лирики)",
@@ -915,12 +920,17 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 onChange = { viewModel.setLyricsScrollResetMs(it.roundToInt()) },
                 onReset = { viewModel.setLyricsScrollResetMs(3000) },
             )
+            val bluetoothAudioActive = rememberBluetoothAudioActive()
+            val bluetoothDelayActive = settings.lyricsBluetoothDelayMs > 0 &&
+                (!settings.lyricsBluetoothAuto || bluetoothAudioActive)
             SwitchRow(
                 title = "Задержка только через Bluetooth",
                 subtitle = "Применять задержку из слайдера только при выводе звука на Bluetooth-устройство. " +
                     "Если выключено — задержка действует на любом выходе",
                 checked = settings.lyricsBluetoothAuto,
                 onChange = viewModel::setLyricsBluetoothAuto,
+                statusText = if (bluetoothDelayActive) "активно" else "неактивно",
+                statusColor = if (bluetoothDelayActive) Color(0xFF4CAF50) else Color(0xFFF44336),
             )
             SliderRow(
                 title = "Задержка текста по Bluetooth",
@@ -943,6 +953,56 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )
+        }
+
+        SettingsSection(
+            title = "Оформление текста",
+            id = "lyrics_appearance",
+            collapsedSections = settings.collapsedSettingsSections,
+            onToggle = viewModel::toggleSettingsSection,
+        ) {
+            SwitchRow(
+                title = "Размытие строк текста",
+                subtitle = "Строки выше и ниже текущей плавно размываются по мере удаления от неё",
+                checked = settings.lyricsBlurEnabled,
+                onChange = viewModel::setLyricsBlurEnabled,
+            )
+            if (settings.lyricsBlurEnabled) {
+                SliderRow(
+                    title = "Сила размытия",
+                    valueText = "${settings.lyricsBlurStrength}%",
+                    value = settings.lyricsBlurStrength.toFloat(),
+                    range = 50f..200f,
+                    steps = 14,
+                    defaultValue = 100f,
+                    onChange = { viewModel.setLyricsBlurStrength(it.roundToInt()) },
+                    onReset = { viewModel.setLyricsBlurStrength(100) },
+                )
+                OptionRow(
+                    title = "Тип нарастания размытия",
+                    options = listOf(
+                        "linear" to "Линейный",
+                        "smooth" to "Плавный",
+                        "stepped" to "Ступенчатый",
+                    ),
+                    selected = settings.lyricsBlurCurve,
+                    onSelect = viewModel::setLyricsBlurCurve,
+                )
+                SliderRow(
+                    title = "Глубина размытия",
+                    valueText = "${settings.lyricsBlurDepth} " + when (settings.lyricsBlurDepth) {
+                        1 -> "строка"
+                        2, 3, 4 -> "строки"
+                        else -> "строк"
+                    },
+                    value = settings.lyricsBlurDepth.toFloat(),
+                    range = 1f..6f,
+                    steps = 4,
+                    defaultValue = 3f,
+                    onChange = { viewModel.setLyricsBlurDepth(it.roundToInt()) },
+                    onReset = { viewModel.setLyricsBlurDepth(3) },
+                )
+            }
         }
         }
 
@@ -1009,7 +1069,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
 
         // Версия приложения и разработчик.
         Text(
-            text = "Версия ${viewModel.currentVersionCode} (1.3.0)",
+            text = "Версия ${viewModel.currentVersionCode} (1.3.1)",
             style = MaterialTheme.typography.labelMedium,
             color = TextSecondary,
         )
@@ -1165,6 +1225,8 @@ private fun SwitchRow(
     subtitle: String,
     checked: Boolean,
     onChange: (Boolean) -> Unit,
+    statusText: String? = null,
+    statusColor: Color = Color.Unspecified,
 ) {
     Row(
         modifier = Modifier
@@ -1179,6 +1241,14 @@ private fun SwitchRow(
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary,
             )
+            if (statusText != null) {
+                Text(
+                    statusText,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = statusColor,
+                )
+            }
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }

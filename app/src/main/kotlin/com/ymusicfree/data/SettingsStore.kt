@@ -121,6 +121,14 @@ data class AppSettings(
     val lyricsBluetoothDelayMs: Int = 500,
     /** Автоматически включать задержку текста при выводе звука на Bluetooth-устройство. */
     val lyricsBluetoothAuto: Boolean = true,
+    /** Размывать строки текста по мере удаления от активной (по умолчанию включено). */
+    val lyricsBlurEnabled: Boolean = true,
+    /** Сила размытия в процентах (50..200, 100 — штатная). */
+    val lyricsBlurStrength: Int = 100,
+    /** Тип нарастания размытия: linear / smooth / stepped. */
+    val lyricsBlurCurve: String = "linear",
+    /** Сколько строк с каждой стороны от активной размывается (1..6). */
+    val lyricsBlurDepth: Int = 3,
     /**
      * Эффект при паузе/продолжении трека:
      * "none" — без эффекта, "fade" — затухание громкости, "slowdown" — замедление,
@@ -247,6 +255,10 @@ class SettingsStore(private val context: Context) {
         val LYRICS_SCROLL_RESET_MS = intPreferencesKey("lyrics_scroll_reset_ms")
         val LYRICS_BLUETOOTH_DELAY_MS = intPreferencesKey("lyrics_bluetooth_delay_ms")
         val LYRICS_BLUETOOTH_AUTO = booleanPreferencesKey("lyrics_bluetooth_auto")
+        val LYRICS_BLUR_ENABLED = booleanPreferencesKey("lyrics_blur_enabled")
+        val LYRICS_BLUR_STRENGTH = intPreferencesKey("lyrics_blur_strength")
+        val LYRICS_BLUR_CURVE = stringPreferencesKey("lyrics_blur_curve")
+        val LYRICS_BLUR_DEPTH = intPreferencesKey("lyrics_blur_depth")
         val PAUSE_RESUME_EFFECT = stringPreferencesKey("pause_resume_effect")
         val WAVE_COLOR_MODE = stringPreferencesKey("wave_color_mode")
         val WAVE_COLOR_BRIGHTNESS = intPreferencesKey("wave_color_brightness")
@@ -351,6 +363,12 @@ class SettingsStore(private val context: Context) {
             lyricsScrollResetMs = int(Keys.LYRICS_SCROLL_RESET_MS, 3000).coerceIn(0, 15000),
             lyricsBluetoothDelayMs = int(Keys.LYRICS_BLUETOOTH_DELAY_MS, 500).coerceIn(0, 2000),
             lyricsBluetoothAuto = bool(Keys.LYRICS_BLUETOOTH_AUTO, true),
+            lyricsBlurEnabled = bool(Keys.LYRICS_BLUR_ENABLED, true),
+            lyricsBlurStrength = int(Keys.LYRICS_BLUR_STRENGTH, 100).coerceIn(50, 200),
+            lyricsBlurCurve = str(Keys.LYRICS_BLUR_CURVE, "linear").let {
+                if (it in setOf("linear", "smooth", "stepped")) it else "linear"
+            },
+            lyricsBlurDepth = int(Keys.LYRICS_BLUR_DEPTH, 3).coerceIn(1, 6),
             pauseResumeEffect = str(Keys.PAUSE_RESUME_EFFECT, "none").let {
                 if (it in setOf("none", "fade", "slowdown", "underwater")) it else "none"
             },

@@ -56,10 +56,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -381,8 +384,10 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         onCreate = { newPlaylistName = ""; createDialogOpen = true },
                     )
                 }
-                if (!mainSectionCollapsed) {
-                    itemsIndexed(mainPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                // Строки секции всегда в списке, а сворачивание анимируется
+                // плавным изменением высоты и прозрачности (как в «Трендах»).
+                itemsIndexed(mainPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                    CollapsiblePlaylistItem(visible = !mainSectionCollapsed) {
                         PlaylistRow(
                             playlist = playlist,
                             onOpen = { viewModel.openPlaylist(playlist.kind) },
@@ -390,10 +395,16 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                             onMenu = { menuPlaylist = playlist },
                         )
                     }
-                    if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
-                        item(key = "playlists-divider-main-user") { PlaylistSectionDivider() }
+                }
+                if (mainPlaylists.isNotEmpty() && userPlaylists.isNotEmpty()) {
+                    item(key = "playlists-divider-main-user") {
+                        CollapsiblePlaylistItem(visible = !mainSectionCollapsed) {
+                            PlaylistSectionDivider()
+                        }
                     }
-                    itemsIndexed(userPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                }
+                itemsIndexed(userPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                    CollapsiblePlaylistItem(visible = !mainSectionCollapsed) {
                         PlaylistRow(
                             playlist = playlist,
                             onOpen = { viewModel.openPlaylist(playlist.kind) },
@@ -414,8 +425,8 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         onToggle = { viewModel.togglePlaylistSection("playlists_liked") },
                     )
                 }
-                if (!likedSectionCollapsed) {
-                    itemsIndexed(likedPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                itemsIndexed(likedPlaylists, key = { _, playlist -> playlist.kind }) { _, playlist ->
+                    CollapsiblePlaylistItem(visible = !likedSectionCollapsed) {
                         PlaylistRow(
                             playlist = playlist,
                             onOpen = { viewModel.openCollectionPlaylist(playlist) },
@@ -437,9 +448,9 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                         onToggle = { viewModel.togglePlaylistSection("playlists_bottom") },
                     )
                 }
-                if (!bottomSectionCollapsed) {
-                    downloadsPlaylist?.let { playlist ->
-                        item(key = playlist.kind) {
+                downloadsPlaylist?.let { playlist ->
+                    item(key = playlist.kind) {
+                        CollapsiblePlaylistItem(visible = !bottomSectionCollapsed) {
                             PlaylistRow(
                                 playlist = playlist,
                                 onOpen = { viewModel.openPlaylist(playlist.kind) },
@@ -448,8 +459,10 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                             )
                         }
                     }
-                    dislikedPlaylist?.let { playlist ->
-                        item(key = playlist.kind) {
+                }
+                dislikedPlaylist?.let { playlist ->
+                    item(key = playlist.kind) {
+                        CollapsiblePlaylistItem(visible = !bottomSectionCollapsed) {
                             PlaylistRow(
                                 playlist = playlist,
                                 onOpen = { viewModel.openPlaylist(playlist.kind) },
@@ -593,6 +606,40 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                 TextButton(onClick = { deleteConfirmPlaylist = null }) { Text("Отмена") }
             },
         )
+    }
+}
+
+/**
+ * Плавно разворачивает/сворачивает строку секции плейлистов: высота
+ * анимируется, соседние строки синхронно сдвигаются. При «Снижении движения»
+ * анимация отключается.
+ */
+@Composable
+private fun CollapsiblePlaylistItem(
+    visible: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val reduceMotion = LocalReduceMotion.current
+    AnimatedVisibility(
+        visible = visible,
+        enter = if (reduceMotion) {
+            fadeIn(tween(0))
+        } else {
+            expandVertically(
+                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(animationSpec = tween(durationMillis = 220))
+        },
+        exit = if (reduceMotion) {
+            fadeOut(tween(0))
+        } else {
+            shrinkVertically(
+                animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(animationSpec = tween(durationMillis = 150))
+        },
+    ) {
+        content()
     }
 }
 

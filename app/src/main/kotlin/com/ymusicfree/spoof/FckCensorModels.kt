@@ -42,6 +42,10 @@ data class RemoteAlbumSpoof(
     val title: String? = null,
     val coverUri: String? = null,
     val artists: List<Artist>? = null,
+    /** Содержимое альбома из списка FkCensorData: тома с id треков (объекты {id} или числа). */
+    val volumes: List<List<JsonElement>> = emptyList(),
+    /** Дата релиза ISO-8601, например 2019-02-01T00:00:00+03:00. */
+    val releaseDate: String? = null,
 )
 
 @Serializable

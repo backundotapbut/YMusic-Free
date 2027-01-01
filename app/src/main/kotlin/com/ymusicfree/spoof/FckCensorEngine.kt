@@ -278,9 +278,17 @@ class FckCensorEngine(
         var storages = emptyList<TracksStorage>()
         for (source in list.sources) {
             if (!sourceSupported(source)) continue
-            for ((k, v) in source.tracks) if (k !in tracks) tracks[k] = v
-            for ((k, v) in source.albums) if (k !in albums) albums[k] = v
-            for ((k, v) in source.artists) if (k !in artists) artists[k] = v
+            // Ссылки на обложки в списке бывают без схемы (raw.githubusercontent.com/...):
+            // без https:// Coil не может их загрузить.
+            for ((k, v) in source.tracks) if (k !in tracks) {
+                tracks[k] = v.copy(coverUri = v.coverUri?.takeIf { it.isNotBlank() }?.let(::httpsify))
+            }
+            for ((k, v) in source.albums) if (k !in albums) {
+                albums[k] = v.copy(coverUri = v.coverUri?.takeIf { it.isNotBlank() }?.let(::httpsify))
+            }
+            for ((k, v) in source.artists) if (k !in artists) {
+                artists[k] = v.copy(coverUri = v.coverUri?.takeIf { it.isNotBlank() }?.let(::httpsify))
+            }
             for ((k, v) in source.artistsInsertions) if (k !in insertions) insertions[k] = v
             if (source.tracksStorages.isNotEmpty()) {
                 storages = source.tracksStorages + storages
@@ -725,6 +733,140 @@ class FckCensorEngine(
         val artists: List<Artist> = emptyList(),
     ) {
         val isEmpty: Boolean get() = tracks.isEmpty() && albums.isEmpty() && artists.isEmpty()
+    }
+
+    // ── Страницы удалённых исполнителей и альбомов ──────────────────────
+
+    data class RemovedArtistData(
+        val artist: Artist,
+        val tracks: List<Track> = emptyList(),
+        val albums: List<Album> = emptyList(),
+    )
+
+    data class RemovedAlbumData(
+        val album: Album,
+        val tracks: List<Track> = emptyList(),
+    )
+
+    /**
+     * Восстанавливает страницу удалённого/недоступного исполнителя по базе
+     * FckCensor: треки, у которых в метаданных указан этот исполнитель, и его
+     * альбомы. Нужно, когда Яндекс не отдаёт треки/альбомы исполнителя.
+     */
+    fun removedArtistData(artistId: Long): RemovedArtistData? {
+        if (artistId <= 0L) return null
+        val key = artistId.toString()
+        val spoof = remoteArtists[key]
+        val artistAlbums = ArrayList<Album>()
+        for ((id, albumSpoof) in remoteAlbums) {
+            val albumId = id.toLongOrNull() ?: continue
+            val artists = albumSpoof.artists ?: continue
+            if (artists.none { it.id == artistId }) continue
+            val albumTracks = extractVolumeTrackIds(albumSpoof.volumes)
+            artistAlbums += Album(
+                id = albumId,
+                title = albumSpoof.title ?: "Альбом $id",
+                year = albumSpoof.releaseDate?.take(4)?.toIntOrNull(),
+                coverUri = albumSpoof.coverUri,
+                artists = artists,
+                trackCount = albumTracks.size,
+            )
+        }
+        val artistTracks = ArrayList<Track>()
+        for ((id, trackSpoof) in remoteTracks) {
+            val artists = trackSpoof.artists ?: continue
+            if (artists.none { it.id == artistId }) continue
+            val title = trackSpoof.title?.takeIf { it.isNotBlank() } ?: continue
+            val albumRef = artistAlbums.firstOrNull { album ->
+                extractVolumeTrackIds(remoteAlbums[album.id.toString()]?.volumes).contains(id)
+            }
+            artistTracks += Track(
+                id = id,
+                title = title,
+                artists = artists,
+                albums = if (albumRef != null) listOf(albumRef) else emptyList(),
+                coverUri = trackSpoof.coverUri ?: albumRef?.coverUri,
+                durationMs = trackSpoof.durationMs ?: remoteAudio[id]?.durationMs ?: 0L,
+                available = true,
+            )
+        }
+        val fallbackName = artistTracks.firstNotNullOfOrNull { track ->
+            track.artists.firstOrNull { it.id == artistId }?.name?.takeIf { it.isNotBlank() }
+        } ?: artistAlbums.firstNotNullOfOrNull { album ->
+            album.artists.firstOrNull { it.id == artistId }?.name?.takeIf { it.isNotBlank() }
+        }
+        val name = spoof?.name?.takeIf { it.isNotBlank() } ?: fallbackName
+        if (name == null && artistTracks.isEmpty() && artistAlbums.isEmpty()) return null
+        val cover = spoof?.coverUri
+            ?: artistAlbums.firstNotNullOfOrNull { it.cover }?.let(::httpsify)
+            ?: artistTracks.firstNotNullOfOrNull { it.cover }?.let(::httpsify)
+        val artist = Artist(
+            id = artistId,
+            name = name.orEmpty(),
+            cover = cover?.let { com.ymusicfree.data.model.Cover(it) },
+        )
+        return RemovedArtistData(
+            artist = artist,
+            tracks = artistTracks,
+            albums = artistAlbums,
+        )
+    }
+
+    /**
+     * Восстанавливает удалённый альбом из базы FckCensor: название, обложку,
+     * исполнителей и треки из его `volumes` (метаданные треков берутся из
+     * `tracks` того же списка).
+     */
+    fun removedAlbumData(albumId: Long): RemovedAlbumData? {
+        if (albumId <= 0L) return null
+        val key = albumId.toString()
+        val spoof = remoteAlbums[key] ?: return null
+        val artists = spoof.artists.orEmpty()
+        val albumTitle = spoof.title?.takeIf { it.isNotBlank() } ?: "Альбом $albumId"
+        val albumRef = Album(
+            id = albumId,
+            title = albumTitle,
+            year = spoof.releaseDate?.take(4)?.toIntOrNull(),
+            coverUri = spoof.coverUri,
+            artists = artists,
+        )
+        val tracks = ArrayList<Track>()
+        val seen = HashSet<String>()
+        for (trackId in extractVolumeTrackIds(spoof.volumes)) {
+            if (!seen.add(trackId)) continue
+            val trackSpoof = remoteTracks[trackId] ?: continue
+            val title = trackSpoof.title?.takeIf { it.isNotBlank() } ?: continue
+            tracks += Track(
+                id = trackId,
+                title = title,
+                artists = trackSpoof.artists?.takeIf { it.isNotEmpty() } ?: artists,
+                albums = listOf(albumRef),
+                coverUri = trackSpoof.coverUri ?: spoof.coverUri,
+                durationMs = trackSpoof.durationMs ?: remoteAudio[trackId]?.durationMs ?: 0L,
+                available = true,
+            )
+        }
+        return RemovedAlbumData(
+            album = albumRef.copy(trackCount = tracks.size),
+            tracks = tracks,
+        )
+    }
+
+    /** Достаёт id треков из `volumes` удалённого альбома (объекты {id} или строки/числа). */
+    private fun extractVolumeTrackIds(volumes: List<List<JsonElement>>?): List<String> {
+        if (volumes == null) return emptyList()
+        val result = ArrayList<String>()
+        for (volume in volumes) {
+            for (item in volume) {
+                val id = when (item) {
+                    is JsonObject -> item["id"]?.let { runCatching { jsString(it) }.getOrNull() }
+                    is JsonPrimitive -> item.takeIf { it !is JsonNull }?.content
+                    else -> null
+                }
+                if (!id.isNullOrBlank()) result += id
+            }
+        }
+        return result
     }
 
     // ── Подмена метаданных ──────────────────────────────────────────────
