@@ -877,6 +877,73 @@ class YandexApi(
         return response != null && !response.contains("error")
     }
 
+    /** Лайкнуть альбом: POST /users/{me}/likes/albums/add?album-id=. */
+    suspend fun likeAlbum(uid: Long, albumId: Long): Boolean {
+        val response = post(
+            "/users/$uid/likes/albums/add",
+            params = mapOf("album-id" to albumId.toString()),
+            noBody = true,
+        )
+        return response != null && !response.contains("error")
+    }
+
+    /** Убрать лайк с альбома: POST /users/{me}/likes/albums/{albumId}/remove. */
+    suspend fun unlikeAlbum(uid: Long, albumId: Long): Boolean {
+        val response = post(
+            "/users/$uid/likes/albums/$albumId/remove",
+            noBody = true,
+        )
+        return response != null && !response.contains("error")
+    }
+
+    /** Лайкнуть исполнителя: POST /users/{me}/likes/artists/add?artist-id=. */
+    suspend fun likeArtist(uid: Long, artistId: Long): Boolean {
+        val response = post(
+            "/users/$uid/likes/artists/add",
+            params = mapOf("artist-id" to artistId.toString()),
+            noBody = true,
+        )
+        return response != null && !response.contains("error")
+    }
+
+    /** Убрать лайк с исполнителя: POST /users/{me}/likes/artists/{artistId}/remove. */
+    suspend fun unlikeArtist(uid: Long, artistId: Long): Boolean {
+        val response = post(
+            "/users/$uid/likes/artists/$artistId/remove",
+            noBody = true,
+        )
+        return response != null && !response.contains("error")
+    }
+
+    /**
+     * Лайкнутые альбомы и исполнители из коллекции пользователя.
+     * Использует POST /collection/sync (тело с revision=0 возвращает полный
+     * список likedAlbums/likedArtists), как это делает веб-клиент.
+     */
+    suspend fun collectionLikes(): Pair<Set<Long>, Set<Long>>? {
+        val body = post(
+            "/collection/sync",
+            rawJson = "{\"likedAlbums\":{\"revision\":0},\"likedArtists\":{\"revision\":0}}",
+        ) ?: return null
+        val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+        val payload = root.optJSONObject("result") ?: root
+        val values = payload.optJSONObject("values") ?: payload
+        fun idsOf(section: String, field: String): Set<Long> {
+            val arr = values.optJSONObject(section)
+                ?.optJSONObject("values")
+                ?.optJSONArray("liked")
+                ?: return emptySet()
+            val result = HashSet<Long>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optLong(field, 0L)
+                if (id != 0L) result += id
+            }
+            return result
+        }
+        return idsOf("likedAlbums", "albumId") to idsOf("likedArtists", "artistId")
+    }
+
     /** Комнаты «Волны на двоих»: GET /wave/rooms. */
     suspend fun waveRooms(): List<WaveRoom> {
         val root = get("/wave/rooms") ?: return emptyList()

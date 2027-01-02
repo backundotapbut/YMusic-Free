@@ -942,9 +942,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                 value = settings.lyricsBluetoothDelayMs.toFloat(),
                 range = 0f..2000f,
                 steps = 39,
-                defaultValue = 0f,
+                defaultValue = 150f,
                 onChange = { viewModel.setLyricsBluetoothDelayMs(it.roundToInt()) },
-                onReset = { viewModel.setLyricsBluetoothDelayMs(0) },
+                onReset = { viewModel.setLyricsBluetoothDelayMs(150) },
             )
             Text(
                 "Компенсирует задержку звука: текст и подсветка строк/слов сдвигаются на выбранное время " +
@@ -998,9 +998,9 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
                     value = settings.lyricsBlurDepth.toFloat(),
                     range = 1f..6f,
                     steps = 4,
-                    defaultValue = 3f,
+                    defaultValue = 5f,
                     onChange = { viewModel.setLyricsBlurDepth(it.roundToInt()) },
-                    onReset = { viewModel.setLyricsBlurDepth(3) },
+                    onReset = { viewModel.setLyricsBlurDepth(5) },
                 )
             }
         }
@@ -1069,7 +1069,7 @@ fun SettingsScreen(viewModel: PlayerViewModel) {
 
         // Версия приложения и разработчик.
         Text(
-            text = "Версия ${viewModel.currentVersionCode} (1.3.1)",
+            text = "Версия ${viewModel.currentVersionCode} (1.3.2)",
             style = MaterialTheme.typography.labelMedium,
             color = TextSecondary,
         )

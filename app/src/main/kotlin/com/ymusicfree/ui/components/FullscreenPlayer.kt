@@ -1077,6 +1077,10 @@ private fun SyncedLyricsFullScreen(
         // Состояние ручной прокрутки: пока пользователь листает текст,
         // автопрокрутка приостановлена и возвращается через заданную задержку.
         var userPaused by remember(lyrics.trackId) { mutableStateOf(false) }
+        // Размытие строк отключено, пока пользователь листает текст, и
+        // возвращается только после того, как автопрокрутка доведёт список
+        // обратно к текущей строке.
+        var blurSuspended by remember(lyrics.trackId) { mutableStateOf(false) }
         var resumeToken by remember(lyrics.trackId) { mutableIntStateOf(0) }
         var lastUserActivityAt by remember(lyrics.trackId) { mutableLongStateOf(0L) }
 
@@ -1085,6 +1089,7 @@ private fun SyncedLyricsFullScreen(
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false)
                 userPaused = true
+                blurSuspended = true
                 lastUserActivityAt = System.currentTimeMillis()
                 resumeToken++
                 // Ждём отпускания пальца; инерцию отследит isScrollInProgress.
@@ -1119,6 +1124,8 @@ private fun SyncedLyricsFullScreen(
                     listState.animateScrollToItem(active + 1, -centerOffsetPx)
                 }
             }
+            // Возвращаем размытие синхронно с возвратом к текущей строке.
+            blurSuspended = false
         }
 
         LaunchedEffect(active, lyrics.trackId) {
@@ -1183,10 +1190,13 @@ private fun SyncedLyricsFullScreen(
                 // а высота строки скачет — переключение выглядит дёргано.
                 // Активную строку выделяем только плавной прозрачностью.
                 // Размытие растёт с расстоянием до текущей строки.
-                val blurTarget = remember(index, blurAnchor, blurEnabled, blurStrength, blurCurve, blurDepth) {
+                // Пока пользователь сам листает текст, размытие плавно
+                // отключается; после возврата автопрокрутки к текущей строке —
+                // так же плавно включается обратно.
+                val blurTarget = remember(index, blurAnchor, blurEnabled, blurStrength, blurCurve, blurDepth, userPaused, blurSuspended) {
                     lyricsLineBlur(
                         distance = kotlin.math.abs(index - blurAnchor),
-                        enabled = blurEnabled,
+                        enabled = blurEnabled && !userPaused && !blurSuspended,
                         strengthPercent = blurStrength,
                         curve = blurCurve,
                         depth = blurDepth,
@@ -1434,6 +1444,11 @@ private fun PlainLyricsFullScreen(
     val listState = rememberLazyListState()
     // Для несинхронизированного текста «текущей» считаем строку в центре экрана:
     // размытие нарастает от неё вверх и вниз.
+    // Во время ручной прокрутки обычного текста размытие отключается,
+    // после остановки — плавно возвращается.
+    val isUserScrolling by remember {
+        derivedStateOf { listState.isScrollInProgress }
+    }
     val centerLine by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -1466,10 +1481,10 @@ private fun PlainLyricsFullScreen(
                 Spacer(modifier = Modifier.height(8.dp))
             } else {
                 val distance = kotlin.math.abs(index - centerLine)
-                val blurTarget = remember(index, centerLine, blurEnabled, blurStrength, blurCurve, blurDepth) {
+                val blurTarget = remember(index, centerLine, blurEnabled, blurStrength, blurCurve, blurDepth, isUserScrolling) {
                     lyricsLineBlur(
                         distance = distance,
-                        enabled = blurEnabled,
+                        enabled = blurEnabled && !isUserScrolling,
                         strengthPercent = blurStrength,
                         curve = blurCurve,
                         depth = blurDepth,

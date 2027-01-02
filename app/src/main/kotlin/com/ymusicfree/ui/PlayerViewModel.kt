@@ -244,6 +244,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _likedPlaylists = MutableStateFlow<List<Playlist>>(emptyList())
     val likedPlaylists: StateFlow<List<Playlist>> = _likedPlaylists.asStateFlow()
 
+    /** UID текущего аккаунта (0 — ещё не известен): нужен для проверки «свой плейлист». */
+    private val _accountUid = MutableStateFlow(0L)
+    val accountUid: StateFlow<Long> = _accountUid.asStateFlow()
+
+    /** Лайкнутые альбомы и исполнители текущего пользователя (id из коллекции). */
+    private val _likedAlbumIds = MutableStateFlow<Set<Long>>(emptySet())
+    val likedAlbumIds: StateFlow<Set<Long>> = _likedAlbumIds.asStateFlow()
+    private val _likedArtistIds = MutableStateFlow<Set<Long>>(emptySet())
+    val likedArtistIds: StateFlow<Set<Long>> = _likedArtistIds.asStateFlow()
+    private var collectionLikesLoaded = false
+
     private val _playlistsLoading = MutableStateFlow(false)
     val playlistsLoading: StateFlow<Boolean> = _playlistsLoading.asStateFlow()
 
@@ -1125,10 +1136,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun accountUid(): Long? {
         if (!tokenStore.hasToken) return null
-        container.cache.account()?.uid?.takeIf { it != 0L }?.let { return it }
+        container.cache.account()?.uid?.takeIf { it != 0L }?.let {
+            if (_accountUid.value != it) _accountUid.value = it
+            return it
+        }
         if (isOffline.value) return null
         val uid = kotlin.runCatching { container.api.accountUid() }.getOrNull() ?: return null
         container.cache.saveAccount(uid)
+        _accountUid.value = uid
         return uid
     }
 
@@ -1272,6 +1287,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             return@launch
         }
         Log.d(TAG, "loadPlaylists() uid=$uid")
+        ensureCollectionLikes()
         _playlistsLoading.value = true
         try {
             val real = kotlin.runCatching { container.api.playlists(uid) }.getOrDefault(emptyList())
@@ -1380,7 +1396,78 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             } else p
         }
         _likedPlaylists.value = updated
+        // Если этот плейлист сейчас открыт, сразу обновляем сердечко на странице.
+        _openedPlaylist.value?.let { opened ->
+            if (opened.kind == playlist.kind && opened.uid == playlist.uid) {
+                _openedPlaylist.value = opened.copy(likedByMe = !isLikedNow)
+            }
+        }
         loadLikedPlaylists()
+    }
+
+    /** Однократно подгружает лайкнутые альбомы/исполнителей для отображения сердечек. */
+    private fun ensureCollectionLikes() {
+        if (collectionLikesLoaded) return
+        collectionLikesLoaded = true
+        viewModelScope.launch {
+            val likes = runCatching { container.api.collectionLikes() }.getOrNull()
+            if (likes == null) {
+                // Не сбрасываем флаг навсегда: при следующем открытии попробуем снова.
+                collectionLikesLoaded = false
+                return@launch
+            }
+            _likedAlbumIds.value = likes.first
+            _likedArtistIds.value = likes.second
+        }
+    }
+
+    /** Лайк/снятие лайка с альбома. */
+    fun toggleAlbumLike(album: Album) = viewModelScope.launch {
+        val albumId = album.id
+        if (albumId <= 0L) return@launch
+        val meUid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return@launch
+        }
+        val wasLiked = albumId in _likedAlbumIds.value
+        val ok = if (wasLiked) {
+            container.api.unlikeAlbum(meUid, albumId)
+        } else {
+            container.api.likeAlbum(meUid, albumId)
+        }
+        if (!ok) {
+            _banner.value = "не удалось изменить лайк альбома"
+            return@launch
+        }
+        _likedAlbumIds.value = if (wasLiked) {
+            _likedAlbumIds.value - albumId
+        } else {
+            _likedAlbumIds.value + albumId
+        }
+    }
+
+    /** Лайк/снятие лайка с исполнителя. */
+    fun toggleArtistLike(artistId: Long) = viewModelScope.launch {
+        if (artistId <= 0L) return@launch
+        val meUid = accountUid() ?: run {
+            _banner.value = "нужен вход в аккаунт"
+            return@launch
+        }
+        val wasLiked = artistId in _likedArtistIds.value
+        val ok = if (wasLiked) {
+            container.api.unlikeArtist(meUid, artistId)
+        } else {
+            container.api.likeArtist(meUid, artistId)
+        }
+        if (!ok) {
+            _banner.value = "не удалось изменить лайк исполнителя"
+            return@launch
+        }
+        _likedArtistIds.value = if (wasLiked) {
+            _likedArtistIds.value - artistId
+        } else {
+            _likedArtistIds.value + artistId
+        }
     }
 
     // ── История прослушиваний ──────────────────────────────────────────
@@ -2566,6 +2653,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     // ── Исполнители и альбомы ──────────────────────────────────────────
 
     fun openArtist(id: Long, name: String) {
+        ensureCollectionLikes()
         if (id <= 0) return
         // Переход на страницу исполнителя сворачивает полноэкранный плеер.
         _fullscreen.value = false
@@ -2683,6 +2771,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openAlbum(id: Long, title: String) {
+        ensureCollectionLikes()
         if (id <= 0) return
         _fullscreen.value = false
         _detail.value = DetailState(

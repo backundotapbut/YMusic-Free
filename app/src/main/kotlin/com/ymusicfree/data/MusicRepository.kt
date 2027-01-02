@@ -3717,11 +3717,11 @@ class MusicRepository(
                 // Локальный файл уже не работает: если текущий источник — именно
                 // скачанный файл, предлагать его снова бессмысленно (битый файл
                 // падает каждый раз: PARSING_CONTAINER_MALFORMED из-за дырки в
-                // загрузке). Идём в сеть и удаляем запись, чтобы трек
-                // перекачался заново.
+                // загрузке, либо DECODING_FAILED для подменённого файла). Идём в
+                // сеть и удаляем запись, чтобы трек перекачался заново.
                 val downloadRecord = downloads.downloadedTrack(trackId)
                 val localUrl = downloads.localUrlById(trackId)
-                val localFileFailed = downloadRecord != null && !downloadRecord.isSpoofed &&
+                val localFileFailed = downloadRecord != null &&
                     localUrl != null && localUrl == currentUri
 
                 // Оригинал — только если подмена вообще не настроена.

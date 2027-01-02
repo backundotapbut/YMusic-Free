@@ -4,6 +4,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
@@ -12,6 +14,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ymusicfree.data.model.Album
 import com.ymusicfree.ui.PlayerViewModel
 
@@ -37,6 +41,8 @@ fun AlbumMenuOverlay(
 ) {
     if (album == null) return
     val shown = album
+    val likedAlbumIds by viewModel.likedAlbumIds.collectAsStateWithLifecycle()
+    val isLiked = shown.id in likedAlbumIds
     AppMenuOverlay(
         expanded = true,
         onDismiss = onDismiss,
@@ -57,6 +63,15 @@ fun AlbumMenuOverlay(
             onClick = {
                 onDismiss()
                 viewModel.playAlbumFromMenu(shown, shuffled = true)
+            },
+        )
+        MenuAction(
+            icon = if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+            label = if (isLiked) "Убрать лайк" else "Лайкнуть альбом",
+            tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            onClick = {
+                onDismiss()
+                viewModel.toggleAlbumLike(shown)
             },
         )
         MenuAction(

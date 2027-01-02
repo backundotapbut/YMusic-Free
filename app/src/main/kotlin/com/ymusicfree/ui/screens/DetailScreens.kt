@@ -32,6 +32,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
@@ -104,6 +106,8 @@ fun DetailScreen(
     val detail by viewModel.detail.collectAsStateWithLifecycle()
     val current by viewModel.currentTrack.collectAsStateWithLifecycle()
     val liked by viewModel.likedIds.collectAsStateWithLifecycle()
+    val likedAlbumIds by viewModel.likedAlbumIds.collectAsStateWithLifecycle()
+    val likedArtistIds by viewModel.likedArtistIds.collectAsStateWithLifecycle()
     val downloadsInProgress by viewModel.downloadsInProgress.collectAsStateWithLifecycle()
     val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
     val downloadedIds by viewModel.downloadedIds.collectAsStateWithLifecycle()
@@ -352,6 +356,35 @@ fun DetailScreen(
                             )
                         }
                     }
+                    // Сердечко лайка рядом с обложкой/названием: для альбома
+                    // и исполнителя (каталоговые id > 0).
+                    if (route is DetailRoute.Artist && route.id > 0L) {
+                        val artistLiked = route.id in likedArtistIds
+                        IconButton(onClick = { viewModel.toggleArtistLike(route.id) }) {
+                            Icon(
+                                imageVector = if (artistLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                contentDescription = if (artistLiked) "Убрать лайк" else "Лайкнуть исполнителя",
+                                tint = if (artistLiked) MaterialTheme.colorScheme.primary else TextSecondary,
+                            )
+                        }
+                    } else if (route is DetailRoute.Album) {
+                        val album = detail.album
+                        val albumId = album?.id?.takeIf { it > 0L } ?: route.id
+                        if (albumId > 0L) {
+                            val albumLiked = albumId in likedAlbumIds
+                            IconButton(onClick = {
+                                viewModel.toggleAlbumLike(
+                                    album ?: com.ymusicfree.data.model.Album(id = albumId, title = detail.title),
+                                )
+                            }) {
+                                Icon(
+                                    imageVector = if (albumLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                                    contentDescription = if (albumLiked) "Убрать лайк" else "Лайкнуть альбом",
+                                    tint = if (albumLiked) MaterialTheme.colorScheme.primary else TextSecondary,
+                                )
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -551,6 +584,16 @@ fun DetailScreen(
         ) {
             val artistId = artistRoute?.id ?: 0L
             if (artistId > 0L) {
+                val artistLiked = artistId in likedArtistIds
+                MenuAction(
+                    icon = if (artistLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                    label = if (artistLiked) "Убрать лайк" else "Лайкнуть исполнителя",
+                    tint = if (artistLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    onClick = {
+                        artistMenuOpen = false
+                        viewModel.toggleArtistLike(artistId)
+                    },
+                )
                 MenuAction(
                     icon = Icons.Filled.Share,
                     label = "Поделиться",

@@ -118,7 +118,7 @@ data class AppSettings(
      * Задержка текста при выводе звука на Bluetooth (мс): компенсирует задержку
      * соединения. Действует только при активном Bluetooth-выходе.
      */
-    val lyricsBluetoothDelayMs: Int = 500,
+    val lyricsBluetoothDelayMs: Int = 150,
     /** Автоматически включать задержку текста при выводе звука на Bluetooth-устройство. */
     val lyricsBluetoothAuto: Boolean = true,
     /** Размывать строки текста по мере удаления от активной (по умолчанию включено). */
@@ -126,9 +126,9 @@ data class AppSettings(
     /** Сила размытия в процентах (50..200, 100 — штатная). */
     val lyricsBlurStrength: Int = 100,
     /** Тип нарастания размытия: linear / smooth / stepped. */
-    val lyricsBlurCurve: String = "linear",
+    val lyricsBlurCurve: String = "smooth",
     /** Сколько строк с каждой стороны от активной размывается (1..6). */
-    val lyricsBlurDepth: Int = 3,
+    val lyricsBlurDepth: Int = 5,
     /**
      * Эффект при паузе/продолжении трека:
      * "none" — без эффекта, "fade" — затухание громкости, "slowdown" — замедление,
@@ -361,14 +361,14 @@ class SettingsStore(private val context: Context) {
             compactLogin = bool(Keys.COMPACT_LOGIN, true),
             showTrendsTab = bool(Keys.SHOW_TRENDS_TAB, true),
             lyricsScrollResetMs = int(Keys.LYRICS_SCROLL_RESET_MS, 3000).coerceIn(0, 15000),
-            lyricsBluetoothDelayMs = int(Keys.LYRICS_BLUETOOTH_DELAY_MS, 500).coerceIn(0, 2000),
+            lyricsBluetoothDelayMs = int(Keys.LYRICS_BLUETOOTH_DELAY_MS, 150).coerceIn(0, 2000),
             lyricsBluetoothAuto = bool(Keys.LYRICS_BLUETOOTH_AUTO, true),
             lyricsBlurEnabled = bool(Keys.LYRICS_BLUR_ENABLED, true),
             lyricsBlurStrength = int(Keys.LYRICS_BLUR_STRENGTH, 100).coerceIn(50, 200),
-            lyricsBlurCurve = str(Keys.LYRICS_BLUR_CURVE, "linear").let {
-                if (it in setOf("linear", "smooth", "stepped")) it else "linear"
+            lyricsBlurCurve = str(Keys.LYRICS_BLUR_CURVE, "smooth").let {
+                if (it in setOf("linear", "smooth", "stepped")) it else "smooth"
             },
-            lyricsBlurDepth = int(Keys.LYRICS_BLUR_DEPTH, 3).coerceIn(1, 6),
+            lyricsBlurDepth = int(Keys.LYRICS_BLUR_DEPTH, 5).coerceIn(1, 6),
             pauseResumeEffect = str(Keys.PAUSE_RESUME_EFFECT, "none").let {
                 if (it in setOf("none", "fade", "slowdown", "underwater")) it else "none"
             },

@@ -45,6 +45,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
@@ -120,6 +122,7 @@ import kotlinx.coroutines.flow.collectLatest
 fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val likedPlaylists by viewModel.likedPlaylists.collectAsStateWithLifecycle()
+    val myUid by viewModel.accountUid.collectAsStateWithLifecycle()
     val historyState by viewModel.history.collectAsStateWithLifecycle()
     val tracks by viewModel.playlistTracks.collectAsStateWithLifecycle()
     val playlistAllTracks by viewModel.playlistAllTracksFlow.collectAsStateWithLifecycle()
@@ -215,7 +218,7 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
     val detail = opened
     // Плейлист из коллекции («Тренды») не входит в список своих плейлистов:
     // для него воспроизведение идёт по uid владельца, а правка недоступна.
-    val detailOwned = detail != null && playlists.any { it.kind == detail.kind }
+    val detailOwned = detail != null && !detail.isVirtual && detail.uid != 0L && detail.uid == myUid
     if (detail != null) {
         lastDetailSnapshot = PlaylistDetailSnapshot(
             playlist = detail,
@@ -483,7 +486,10 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
         ) {
             val shown = menuPlaylist ?: lastMenuPlaylist
             if (shown != null && (!shown.isVirtual || shown.isLiked)) {
-                val isOwn = shown.uid != 0L && !shown.isVirtual
+                // Свои плейлисты — только те, где владелец совпадает с текущим
+                // аккаунтом. Лайкнутые чужие/Яндекс.Музыки из «Вам понравилось»
+                // не должны показывать приватность и удаление.
+                val isOwn = shown.uid != 0L && shown.uid == myUid && !shown.isVirtual
                 if (!shown.isVirtual) {
                     MenuAction(
                         icon = Icons.AutoMirrored.Filled.QueueMusic,
@@ -495,6 +501,23 @@ fun PlaylistsScreen(viewModel: PlayerViewModel) {
                             // playCollectionPlaylist заменяет очередь; для «следующим»
                             // нужны треки плейлиста.
                             viewModel.openPlaylist(shown.kind)
+                        },
+                    )
+                }
+                // Лайк чужого плейлиста (в т.ч. из «Вам понравилось»):
+                // у своих и виртуальных плейлистов лайка нет.
+                if (!shown.isVirtual && shown.uid != 0L && shown.uid != myUid) {
+                    MenuAction(
+                        icon = if (shown.likedByMe) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                        label = if (shown.likedByMe) "Убрать лайк" else "Лайкнуть плейлист",
+                        tint = if (shown.likedByMe) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        onClick = {
+                            menuPlaylist = null
+                            viewModel.toggleLikePlaylist(shown)
                         },
                     )
                 }
@@ -898,6 +921,7 @@ private fun PlaylistDetail(
     viewModel: PlayerViewModel,
 ) {
     val cacheIds by viewModel.cachedIds.collectAsStateWithLifecycle()
+    val myUid by viewModel.accountUid.collectAsStateWithLifecycle()
     val cover = playlist.coverUri ?: tracks.firstNotNullOfOrNull { it.cover }
     var confirmDelete by remember { mutableStateOf(false) }
     val editable = owned && !playlist.isVirtual && playlist.uid != 0L
@@ -1122,6 +1146,18 @@ private fun PlaylistDetail(
                             color = TextSecondary,
                             maxLines = 4,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                // Сердечко лайка рядом с обложкой чужого плейлиста
+                // (например, из «Вам понравилось»).
+                if (!playlist.isVirtual && playlist.uid != 0L && playlist.uid != myUid) {
+                    val playlistLiked = playlist.likedByMe
+                    IconButton(onClick = { viewModel.toggleLikePlaylist(playlist) }) {
+                        Icon(
+                            imageVector = if (playlistLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                            contentDescription = if (playlistLiked) "Убрать лайк" else "Лайкнуть плейлист",
+                            tint = if (playlistLiked) MaterialTheme.colorScheme.primary else TextSecondary,
                         )
                     }
                 }
